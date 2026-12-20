@@ -2115,7 +2115,7 @@ impl Browser {
         if self.perm_animating() {
             return true;
         }
-        let target = if !self.sidebar_visible && self.mouse.0 < 12.0 { 1.0 } else { 0.0 };
+        let target = if !self.sidebar_visible && self.mouse.0 >= 0.0 && self.mouse.0 < 12.0 { 1.0 } else { 0.0 };
         if (self.sidebar_reveal - target).abs() > 0.01 && !self.sidebar_visible {
             return true;
         }

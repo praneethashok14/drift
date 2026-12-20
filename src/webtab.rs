@@ -47,6 +47,8 @@ pub struct WebSlot {
     pub r: R,
     pub url: String,
     pub profile: u64,
+    /// How much of the view's left side is covered by Drift (the floating sidebar).
+    pub cut: f32,
 }
 
 /// Find-in-page for a web view: counts matches, selects the first and reports the count.
@@ -159,7 +161,7 @@ impl Browser {
     pub fn web_slot(&mut self, win: Option<u64>, info: Option<(u64, String)>, r: R) {
         if let Some((page, url)) = info {
             let profile = self.space().id;
-            self.web_slots.push(WebSlot { win, page, r, url, profile });
+            self.web_slots.push(WebSlot { win, page, r, url, profile, cut: 0.0 });
         }
     }
 

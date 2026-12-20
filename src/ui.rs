@@ -63,7 +63,9 @@ impl Browser {
         if self.sidebar_visible {
             self.paint_sidebar(&mut cv, &th, 0.0, false);
         } else {
-            let target = if self.mouse.0 < 10.0 || (self.sidebar_reveal > 0.5 && self.mouse.0 < self.sidebar_w + 10.0) || self.drag.is_some() { 1.0 } else { 0.0 };
+            // (-1, -1) means the mouse left the window (or went onto a web page)
+            let inside = self.mouse.0 >= 0.0;
+            let target = if inside && (self.mouse.0 < 10.0 || (self.sidebar_reveal > 0.5 && self.mouse.0 < self.sidebar_w + 10.0)) || self.drag.is_some() { 1.0 } else { 0.0 };
             self.sidebar_reveal += (target - self.sidebar_reveal) * 0.35;
             if self.sidebar_reveal > 0.02 {
                 let off = -(1.0 - self.sidebar_reveal) * (self.sidebar_w + 20.0);
@@ -71,6 +73,12 @@ impl Browser {
                 cv.stops_rect(off + 6.0, 6.0, self.sidebar_w, self.h - 12.0, 12.0, &th.stops[..th.nstops as usize]);
                 cv.grain(&tile, off + 6.0, 6.0, self.sidebar_w, self.h - 12.0, 12.0, grain);
                 self.paint_sidebar(&mut cv, &th, off + 6.0, true);
+                // web views are native windows drawn over everything: cut the floating
+                // sidebar out of them (the page itself keeps its size)
+                let edge = off + 6.0 + self.sidebar_w + 2.0;
+                for s in self.web_slots.iter_mut().filter(|s| s.win.is_none() && s.r.x < edge) {
+                    s.cut = (edge - s.r.x).min(s.r.w);
+                }
             }
         }
         if self.boost_panel {

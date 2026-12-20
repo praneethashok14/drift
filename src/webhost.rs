@@ -49,6 +49,8 @@ struct View {
     win: Option<u64>,
     visible: bool,
     rect: (i32, i32, i32, i32),
+    /// The shape last given to the view's window: (width, height, left cut), physical px.
+    shape: (i32, i32, i32),
 }
 
 pub struct WebHost {
@@ -129,6 +131,93 @@ fn take_focus(window: &Window) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = window;
+}
+
+/// Corner radius of a web view, matching Drift's page panes.
+#[cfg(target_os = "linux")]
+const CORNER: f64 = 10.0;
+
+#[cfg(target_os = "linux")]
+fn bounds_w(b: &Rect) -> i32 {
+    match b.size {
+        wry::dpi::Size::Physical(p) => p.width as i32,
+        wry::dpi::Size::Logical(l) => l.width as i32,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bounds_h(b: &Rect) -> i32 {
+    match b.size {
+        wry::dpi::Size::Physical(p) => p.height as i32,
+        wry::dpi::Size::Logical(l) => l.height as i32,
+    }
+}
+
+/// Gives a web view's X window rounded corners and cuts its left `cut` pixels away, so
+/// Drift's floating sidebar shows (and takes clicks) on top of the page without the page
+/// being resized. Uses an XFixes region for both the drawn shape and the input shape.
+#[cfg(target_os = "linux")]
+fn shape_view(wv: &WebView, (w, h, cut): (i32, i32, i32), radius: i32) {
+    use gtk::glib::translate::ToGlibPtr;
+    use gtk::prelude::WidgetExt;
+    use wry::WebViewExtUnix;
+    use x11_dl::xlib::XRectangle;
+    extern "C" {
+        fn gdk_x11_window_get_xid(window: *mut gtk::gdk::ffi::GdkWindow) -> std::os::raw::c_ulong;
+    }
+    struct X {
+        xlib: x11_dl::xlib::Xlib,
+        fixes: x11_dl::xfixes::Xlib,
+        dpy: *mut x11_dl::xlib::Display,
+    }
+    thread_local! {
+        static X11: Option<X> = (|| {
+            let xlib = x11_dl::xlib::Xlib::open().ok()?;
+            let fixes = x11_dl::xfixes::Xlib::open().ok()?;
+            let dpy = unsafe { (xlib.XOpenDisplay)(std::ptr::null()) };
+            if dpy.is_null() {
+                return None;
+            }
+            Some(X { xlib, fixes, dpy })
+        })();
+    }
+    let Some(top) = wv.webview().toplevel() else { return };
+    let Some(gw) = top.window() else { return };
+    let ptr: *mut gtk::gdk::ffi::GdkWindow = gw.to_glib_none().0;
+    let xid = unsafe { gdk_x11_window_get_xid(ptr) };
+    if xid == 0 {
+        return;
+    }
+    let left = cut.clamp(0, w);
+    let r = radius.min((w - left) / 2).min(h / 2).max(0);
+    let mut rects: Vec<XRectangle> = Vec::new();
+    // corner rows: inset per row from the circle; the left corners stay square where
+    // the sidebar sits against them
+    for y in 0..r {
+        let d = (r - y) as f64 - 0.5;
+        let inset = (r as f64 - ((r * r) as f64 - d * d).max(0.0).sqrt()).round() as i32;
+        let li = if left > 0 { 0 } else { inset };
+        let x0 = left + li;
+        let x1 = w - inset;
+        if x1 > x0 {
+            rects.push(XRectangle { x: x0 as i16, y: y as i16, width: (x1 - x0) as u16, height: 1 });
+            rects.push(XRectangle { x: x0 as i16, y: (h - 1 - y) as i16, width: (x1 - x0) as u16, height: 1 });
+        }
+    }
+    if w > left && h > 2 * r {
+        rects.push(XRectangle { x: left as i16, y: r as i16, width: (w - left) as u16, height: (h - 2 * r) as u16 });
+    }
+    X11.with(|x| {
+        let Some(x) = x else { return };
+        unsafe {
+            let region = (x.fixes.XFixesCreateRegion)(x.dpy, rects.as_mut_ptr(), rects.len() as i32);
+            // ShapeBounding = 0, ShapeInput = 2
+            (x.fixes.XFixesSetWindowShapeRegion)(x.dpy, xid, 0, 0, 0, region);
+            (x.fixes.XFixesSetWindowShapeRegion)(x.dpy, xid, 2, 0, 0, region);
+            (x.fixes.XFixesDestroyRegion)(x.dpy, region);
+            (x.xlib.XFlush)(x.dpy);
+        }
+    });
 }
 
 impl WebHost {
@@ -245,7 +334,13 @@ impl WebHost {
                     self.pending_url.insert(s.page, url);
                 }
             }
-            let rect = (s.r.x.round() as i32, s.r.y.round() as i32, s.r.w.round().max(1.0) as i32, s.r.h.round().max(1.0) as i32);
+            let mut r = s.r;
+            // without window shapes the covered part has to go: the page gets narrower
+            if !cfg!(target_os = "linux") && s.cut > 0.0 {
+                r.x += s.cut;
+                r.w -= s.cut;
+            }
+            let rect = (r.x.round() as i32, r.y.round() as i32, r.w.round().max(1.0) as i32, r.h.round().max(1.0) as i32);
             // physical pixels: wry would otherwise guess the scale from the screen's DPI
             let sf = window.scale_factor();
             let bounds = Rect {
@@ -262,7 +357,7 @@ impl WebHost {
                         if let Some(z) = self.pending_zoom.remove(&s.page) {
                             let _ = wv.zoom(z);
                         }
-                        self.views.insert(s.page, View { wv, win, visible: true, rect });
+                        self.views.insert(s.page, View { wv, win, visible: true, rect, shape: (0, 0, -1) });
                     }
                     None => continue,
                 }
@@ -274,6 +369,14 @@ impl WebHost {
                 }
                 let _ = v.wv.set_bounds(bounds);
                 v.rect = rect;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let shape = (bounds_w(&bounds), bounds_h(&bounds), (s.cut as f64 * sf).round() as i32);
+                if v.shape != shape {
+                    v.shape = shape;
+                    shape_view(&v.wv, shape, (CORNER * sf).round() as i32);
+                }
             }
             if !v.visible {
                 let _ = v.wv.set_visible(true);
