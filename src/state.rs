@@ -1,0 +1,140 @@
+//! Persisted browser state (JSON on disk).
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct TabS {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+    #[serde(default)]
+    pub custom_title: Option<String>,
+    #[serde(default)]
+    pub last_active: u64,
+    #[serde(default)]
+    pub home_url: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub enum EntryS {
+    Tab(TabS),
+    Folder { id: u64, name: String, open: bool, tabs: Vec<TabS> },
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SpaceS {
+    pub id: u64,
+    pub name: String,
+    pub hue: f32,
+    #[serde(default)]
+    pub dark: bool,
+    pub pinned: Vec<EntryS>,
+    pub today: Vec<TabS>,
+    #[serde(default)]
+    pub active: Option<u64>,
+    #[serde(default)]
+    pub colors: Vec<(f32, f32)>,
+    #[serde(default = "half")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub grain: f32,
+    #[serde(default)]
+    pub cookies: HashMap<String, Vec<(String, String)>>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct HistS {
+    pub url: String,
+    pub title: String,
+    pub time: u64,
+    #[serde(default)]
+    pub visits: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ArchS {
+    pub url: String,
+    pub title: String,
+    pub time: u64,
+    #[serde(default)]
+    pub space: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct DownloadS {
+    pub path: String,
+    pub url: String,
+    pub time: u64,
+    pub bytes: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct BoostS {
+    #[serde(default)]
+    pub night: bool,
+    #[serde(default)]
+    pub font: u8,
+    #[serde(default)]
+    pub zaps: Vec<String>,
+    #[serde(default)]
+    pub zoom: f32,
+    #[serde(default)]
+    pub reader: bool,
+    /// Colour boost hue (degrees); None = off.
+    #[serde(default)]
+    pub tint: Option<f32>,
+    #[serde(default)]
+    pub tint_amt: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct StateS {
+    pub spaces: Vec<SpaceS>,
+    pub favorites: Vec<TabS>,
+    pub active_space: usize,
+    #[serde(default)]
+    pub history: Vec<HistS>,
+    #[serde(default)]
+    pub archive: Vec<ArchS>,
+    #[serde(default)]
+    pub downloads: Vec<DownloadS>,
+    #[serde(default)]
+    pub boosts: HashMap<String, BoostS>,
+    #[serde(default)]
+    pub routes: Vec<(String, u64)>,
+    #[serde(default = "default_archive")]
+    pub archive_hours: u64,
+    #[serde(default = "default_sidebar")]
+    pub sidebar_w: f32,
+    #[serde(default = "yes")]
+    pub sidebar_visible: bool,
+    #[serde(default)]
+    pub next_id: u64,
+}
+
+fn default_archive() -> u64 {
+    12
+}
+fn default_sidebar() -> f32 {
+    248.0
+}
+fn half() -> f32 {
+    0.5
+}
+fn yes() -> bool {
+    true
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn data_dir() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("DRIFT_PROFILE") {
+        return p.into();
+    }
+    let base = std::env::var("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".local/share")
+    });
+    base.join("drift")
+}

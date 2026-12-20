@@ -1,0 +1,1952 @@
+//! Browser model: Spaces, tabs, favorites, history, archive, commands.
+
+use crate::engine::layout::R;
+use crate::engine::style::Color;
+use crate::gfx::Fonts;
+use crate::icons::Icon;
+use crate::net::{CookieJar, Jar, Url};
+use crate::page::{self, Boost, LoadKind, LoadMsg, Page, Source, Waker};
+use crate::state::*;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tiny_skia::Pixmap;
+
+pub type TabId = u64;
+
+pub struct Tab {
+    pub id: TabId,
+    pub url: String,
+    pub title: String,
+    pub custom_title: Option<String>,
+    pub home_url: Option<String>,
+    pub page: Option<Page>,
+    pub back: Vec<(String, f32)>,
+    pub fwd: Vec<(String, f32)>,
+    pub last_active: u64,
+    pub favicon: Option<Arc<Pixmap>>,
+}
+
+impl Tab {
+    pub fn new(id: TabId, url: &str) -> Tab {
+        Tab { id, url: url.to_string(), title: String::new(), custom_title: None, home_url: None, page: None, back: vec![], fwd: vec![], last_active: now(), favicon: None }
+    }
+    pub fn display_title(&self) -> String {
+        if let Some(c) = &self.custom_title {
+            return c.clone();
+        }
+        if !self.title.is_empty() {
+            return self.title.clone();
+        }
+        Url::parse(&self.url).map(|u| if u.host.is_empty() { self.url.clone() } else { u.host }).unwrap_or_else(|| self.url.clone())
+    }
+    pub fn loading(&self) -> bool {
+        self.page.as_ref().map(|p| p.loading).unwrap_or(false)
+    }
+    fn to_s(&self) -> TabS {
+        TabS { id: self.id, url: self.url.clone(), title: self.title.clone(), custom_title: self.custom_title.clone(), last_active: self.last_active, home_url: self.home_url.clone() }
+    }
+    fn from_s(s: &TabS) -> Tab {
+        Tab { custom_title: s.custom_title.clone(), title: s.title.clone(), last_active: s.last_active, home_url: s.home_url.clone(), ..Tab::new(s.id, &s.url) }
+    }
+}
+
+pub struct Folder {
+    pub id: u64,
+    pub name: String,
+    pub open: bool,
+    pub tabs: Vec<Tab>,
+}
+
+pub enum Entry {
+    Tab(Tab),
+    Folder(Folder),
+}
+
+#[derive(Clone, Copy)]
+pub struct Split {
+    pub a: TabId,
+    pub b: TabId,
+    pub ratio: f32,
+    pub focus_b: bool,
+}
+
+pub struct Space {
+    pub id: u64,
+    pub name: String,
+    pub hue: f32,
+    pub dark: bool,
+    pub pinned: Vec<Entry>,
+    pub today: Vec<Tab>,
+    pub active: Option<TabId>,
+    pub jar: Jar,
+    pub split: Option<Split>,
+    /// Arc/Zen-style gradient: up to 3 (hue, saturation) points picked on the color wheel.
+    pub colors: Vec<(f32, f32)>,
+    /// 0 = soft/pastel, 1 = vivid.
+    pub intensity: f32,
+    /// Film-grain texture strength 0..1.
+    pub grain: f32,
+}
+
+impl Space {
+    pub fn colors(&self) -> Theme {
+        if self.colors.is_empty() {
+            return look(&[(self.hue, 0.65), (self.hue + 28.0, 0.6)], 0.5, self.dark);
+        }
+        look(&self.colors, self.intensity, self.dark)
+    }
+    pub fn points(&self) -> Vec<(f32, f32)> {
+        if self.colors.is_empty() { vec![(self.hue, 0.65), (self.hue + 28.0, 0.6)] } else { self.colors.clone() }
+    }
+}
+
+/// Build a full theme from wheel points, Arc/Zen style.
+pub fn look(pts: &[(f32, f32)], intensity: f32, dark: bool) -> Theme {
+    let i = intensity.clamp(0.0, 1.0);
+    let n = pts.len().clamp(1, 3);
+    let mut stops = [Color::BLACK; 3];
+    for k in 0..n {
+        let (h, s) = pts[k];
+        stops[k] = if dark {
+            Color::from_hsl(h, (s * (0.35 + 0.45 * i)).min(1.0), 0.10 + 0.13 * i - k as f32 * 0.02)
+        } else {
+            Color::from_hsl(h, (s * (0.55 + 0.45 * i)).min(1.0), 0.90 - 0.22 * i - k as f32 * 0.04)
+        };
+    }
+    if n == 1 {
+        let (h, s) = pts[0];
+        stops[1] = if dark { Color::from_hsl(h + 25.0, s * (0.35 + 0.45 * i), 0.08 + 0.1 * i) } else { Color::from_hsl(h + 25.0, s * (0.5 + 0.45 * i), 0.84 - 0.22 * i) };
+    }
+    let used = n.max(2);
+    let lum = (0..used).map(|k| stops[k].luminance()).sum::<f32>() / used as f32;
+    let light_text = lum < 0.5;
+    let (h0, s0) = pts[0];
+    let text = if light_text { Color::rgb(240, 240, 246) } else { Color::rgb(28, 26, 40) };
+    Theme {
+        top: stops[0],
+        bottom: stops[1],
+        stops,
+        nstops: used as u8,
+        text,
+        sub: text.with_alpha(0.55),
+        hover: if light_text { Color::rgba(255, 255, 255, 24) } else { Color::rgba(255, 255, 255, 70) },
+        active: if light_text { Color::rgba(255, 255, 255, 42) } else { Color::rgba(255, 255, 255, 175) },
+        accent: if light_text { Color::from_hsl(h0, s0.max(0.55), 0.66) } else { Color::from_hsl(h0, s0.max(0.55) * 0.9, 0.46) },
+        dark: light_text,
+    }
+}
+
+pub const PRESETS: [(&[(f32, f32)], f32, bool); 10] = [
+    (&[(255.0, 0.7), (290.0, 0.6)], 0.5, false),
+    (&[(200.0, 0.8), (170.0, 0.6)], 0.55, false),
+    (&[(25.0, 0.85), (340.0, 0.7)], 0.55, false),
+    (&[(95.0, 0.6), (150.0, 0.6)], 0.45, false),
+    (&[(45.0, 0.9), (15.0, 0.8), (330.0, 0.6)], 0.6, false),
+    (&[(320.0, 0.7), (260.0, 0.7), (200.0, 0.7)], 0.5, false),
+    (&[(230.0, 0.5), (260.0, 0.5)], 0.6, true),
+    (&[(160.0, 0.6), (200.0, 0.5)], 0.6, true),
+    (&[(10.0, 0.7), (340.0, 0.6)], 0.5, true),
+    (&[(0.0, 0.0), (0.0, 0.0)], 0.5, false),
+];
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub top: Color,
+    pub bottom: Color,
+    pub stops: [Color; 3],
+    pub nstops: u8,
+    pub text: Color,
+    pub sub: Color,
+    pub hover: Color,
+    pub active: Color,
+    pub accent: Color,
+    pub dark: bool,
+}
+
+pub fn theme(hue: f32, dark: bool) -> Theme {
+    look(&[(hue, 0.65), (hue + 28.0, 0.6)], 0.5, dark)
+}
+
+pub const HUES: [f32; 10] = [255.0, 210.0, 180.0, 150.0, 95.0, 45.0, 25.0, 350.0, 320.0, 285.0];
+
+// ---------------- editing ----------------
+#[derive(Clone, Default)]
+pub struct LineEdit {
+    pub text: String,
+    pub cursor: usize, // char index
+    pub select_all: bool,
+}
+
+impl LineEdit {
+    pub fn new(s: &str) -> LineEdit {
+        LineEdit { text: s.to_string(), cursor: s.chars().count(), select_all: !s.is_empty() }
+    }
+    fn byte(&self, ci: usize) -> usize {
+        self.text.char_indices().nth(ci).map(|(b, _)| b).unwrap_or(self.text.len())
+    }
+    pub fn insert(&mut self, s: &str) {
+        if self.select_all {
+            self.text.clear();
+            self.cursor = 0;
+            self.select_all = false;
+        }
+        let s: String = s.chars().filter(|c| !c.is_control()).collect();
+        let b = self.byte(self.cursor);
+        self.text.insert_str(b, &s);
+        self.cursor += s.chars().count();
+    }
+    /// Returns true if handled.
+    pub fn key(&mut self, k: &K, m: Mods, clip: &mut Option<arboard::Clipboard>) -> bool {
+        match k {
+            K::Back => {
+                if self.select_all {
+                    self.text.clear();
+                    self.cursor = 0;
+                    self.select_all = false;
+                } else if m.primary() || m.alt {
+                    // delete word
+                    let chars: Vec<char> = self.text.chars().collect();
+                    let mut i = self.cursor;
+                    while i > 0 && chars[i - 1].is_whitespace() {
+                        i -= 1;
+                    }
+                    while i > 0 && !chars[i - 1].is_whitespace() && chars[i - 1] != '/' && chars[i - 1] != '.' {
+                        i -= 1;
+                    }
+                    let (a, b) = (self.byte(i), self.byte(self.cursor));
+                    self.text.replace_range(a..b, "");
+                    self.cursor = i;
+                } else if self.cursor > 0 {
+                    let (a, b) = (self.byte(self.cursor - 1), self.byte(self.cursor));
+                    self.text.replace_range(a..b, "");
+                    self.cursor -= 1;
+                }
+            }
+            K::Del => {
+                if self.select_all {
+                    self.text.clear();
+                    self.cursor = 0;
+                    self.select_all = false;
+                } else if self.cursor < self.text.chars().count() {
+                    let (a, b) = (self.byte(self.cursor), self.byte(self.cursor + 1));
+                    self.text.replace_range(a..b, "");
+                }
+            }
+            K::Left => {
+                if self.select_all {
+                    self.cursor = 0;
+                } else {
+                    self.cursor = self.cursor.saturating_sub(1);
+                }
+                self.select_all = false;
+            }
+            K::Right => {
+                if self.select_all {
+                    self.cursor = self.text.chars().count();
+                } else {
+                    self.cursor = (self.cursor + 1).min(self.text.chars().count());
+                }
+                self.select_all = false;
+            }
+            K::Home => {
+                self.cursor = 0;
+                self.select_all = false;
+            }
+            K::End => {
+                self.cursor = self.text.chars().count();
+                self.select_all = false;
+            }
+            K::Char('a') if m.primary() => self.select_all = true,
+            K::Char('c') if m.primary() => {
+                if let Some(c) = clip {
+                    let _ = c.set_text(self.text.clone());
+                }
+            }
+            K::Char('x') if m.primary() => {
+                if let Some(c) = clip {
+                    let _ = c.set_text(self.text.clone());
+                }
+                self.text.clear();
+                self.cursor = 0;
+                self.select_all = false;
+            }
+            K::Char('v') if m.primary() => {
+                if let Some(c) = clip {
+                    if let Ok(t) = c.get_text() {
+                        let t = t.replace('\n', " ");
+                        self.insert(&t);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+// ---------------- input events ----------------
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+impl Mods {
+    pub fn primary(&self) -> bool {
+        self.ctrl || self.meta
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum K {
+    Enter,
+    Esc,
+    Back,
+    Del,
+    Tab,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PgUp,
+    PgDn,
+    Space,
+    F5,
+    F6,
+    Char(char),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Btn {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Debug)]
+pub enum Ev {
+    Move(f32, f32),
+    Down(Btn, f32, f32),
+    Up(Btn, f32, f32),
+    Wheel(f32, f32),
+    Key(K, Mods),
+    Text(String),
+    Leave,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum CursorKind {
+    Default,
+    Pointer,
+    Text,
+    ResizeH,
+    Grab,
+}
+
+pub enum Req {
+    Close,
+    Minimize,
+    Maximize,
+    Drag,
+    Resize(u8), // 0=E 1=W 2=N 3=S 4=NE 5=NW 6=SE 7=SW
+    OpenLittle(u64),
+    CloseLittle(u64),
+    LittleDrag(u64),
+    LittleResize(u64, u8),
+    LittleOnTop(u64, bool),
+    LittleTitle(u64, String),
+    /// Make sure the main window exists (Little Drift may run on its own).
+    ShowMain,
+    Title(String),
+    Fullscreen(bool),
+}
+
+// ---------------- overlays ----------------
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Cmd {
+    NewTab,
+    NewSpace,
+    NextSpace,
+    PrevSpace,
+    RenameSpace,
+    SpaceTheme,
+    ToggleDark,
+    DeleteSpace,
+    ToggleSidebar,
+    PinTab,
+    Favorite,
+    CloseTab,
+    ClearToday,
+    Duplicate,
+    CopyUrl,
+    Reload,
+    Back,
+    Forward,
+    SplitView,
+    CloseSplit,
+    LittleArc,
+    Boost,
+    Zap,
+    Night,
+    Reader,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Capture,
+    CaptureFull,
+    Find,
+    Library,
+    NewFolder,
+    RenameTab,
+    Shortcuts,
+    About,
+    ArchiveAfter,
+    Route,
+    ReopenArchived,
+    Welcome,
+    ResetPinned,
+    EditUrl,
+    NewBoost,
+}
+
+pub fn cmd_info(c: Cmd) -> (&'static str, &'static str, Icon) {
+    match c {
+        Cmd::NewTab => ("New Tab", "Ctrl+T", Icon::Plus),
+        Cmd::NewBoost => ("New Boost…", "", Icon::Boost),
+        Cmd::NewSpace => ("New Space", "", Icon::Space),
+        Cmd::NextSpace => ("Next Space", "Ctrl+Alt+→", Icon::Forward),
+        Cmd::PrevSpace => ("Previous Space", "Ctrl+Alt+←", Icon::Back),
+        Cmd::RenameSpace => ("Rename Space", "", Icon::Edit),
+        Cmd::SpaceTheme => ("Edit Space Theme", "", Icon::Palette),
+        Cmd::ToggleDark => ("Toggle Dark Space", "", Icon::Moon),
+        Cmd::DeleteSpace => ("Delete Space", "", Icon::Trash),
+        Cmd::ToggleSidebar => ("Toggle Sidebar", "Ctrl+S", Icon::Sidebar),
+        Cmd::PinTab => ("Pin / Unpin Tab", "Ctrl+D", Icon::Pin),
+        Cmd::Favorite => ("Add to Favorites", "", Icon::Star),
+        Cmd::CloseTab => ("Close Tab", "Ctrl+W", Icon::Close),
+        Cmd::ClearToday => ("Clear Today's Tabs", "Ctrl+Shift+K", Icon::ArrowDown),
+        Cmd::Duplicate => ("Duplicate Tab", "", Icon::Duplicate),
+        Cmd::CopyUrl => ("Copy URL", "Ctrl+Shift+C", Icon::Link),
+        Cmd::Reload => ("Reload Page", "Ctrl+R", Icon::Reload),
+        Cmd::Back => ("Go Back", "Alt+←", Icon::Back),
+        Cmd::Forward => ("Go Forward", "Alt+→", Icon::Forward),
+        Cmd::SplitView => ("Add Split View", "Ctrl+Shift+=", Icon::Split),
+        Cmd::CloseSplit => ("Close Split View", "Ctrl+Shift+-", Icon::Split),
+        Cmd::LittleArc => ("New Little Drift Window", "Ctrl+Alt+N", Icon::Little),
+        Cmd::Boost => ("Boost This Site", "Ctrl+Shift+B", Icon::Boost),
+        Cmd::Zap => ("Zap Elements", "", Icon::Zap),
+        Cmd::Night => ("Toggle Night Boost", "", Icon::Moon),
+        Cmd::Reader => ("Toggle Reader Mode", "Ctrl+Shift+R", Icon::Reader),
+        Cmd::ZoomIn => ("Zoom In", "Ctrl+=", Icon::ZoomIn),
+        Cmd::ZoomOut => ("Zoom Out", "Ctrl+-", Icon::ZoomOut),
+        Cmd::ZoomReset => ("Actual Size", "Ctrl+0", Icon::Search),
+        Cmd::Capture => ("Capture Visible Page", "Ctrl+Shift+2", Icon::Camera),
+        Cmd::CaptureFull => ("Capture Full Page", "", Icon::Camera),
+        Cmd::Find => ("Find in Page", "Ctrl+F", Icon::Search),
+        Cmd::Library => ("Open Library", "Ctrl+Y", Icon::Library),
+        Cmd::NewFolder => ("New Folder", "", Icon::Folder),
+        Cmd::RenameTab => ("Rename Tab", "", Icon::Edit),
+        Cmd::Shortcuts => ("Keyboard Shortcuts", "Ctrl+/", Icon::Keyboard),
+        Cmd::About => ("About Drift", "", Icon::Info),
+        Cmd::ArchiveAfter => ("Change Auto-Archive Time", "", Icon::Archive),
+        Cmd::Route => ("Always Open This Site in This Space", "", Icon::Route),
+        Cmd::ReopenArchived => ("Reopen Last Archived Tab", "Ctrl+Shift+T", Icon::Clock),
+        Cmd::Welcome => ("Welcome Tour", "", Icon::Info),
+        Cmd::ResetPinned => ("Go Back to Pinned URL", "", Icon::Pin),
+        Cmd::EditUrl => ("Edit URL", "Ctrl+L", Icon::Link),
+    }
+}
+
+pub const ALL_CMDS: &[Cmd] = &[
+    Cmd::NewTab, Cmd::NewBoost, Cmd::EditUrl, Cmd::SplitView, Cmd::CloseSplit, Cmd::LittleArc, Cmd::Boost, Cmd::Zap, Cmd::Night, Cmd::Reader,
+    Cmd::Capture, Cmd::CaptureFull, Cmd::Find, Cmd::PinTab, Cmd::Favorite, Cmd::Duplicate, Cmd::CopyUrl, Cmd::RenameTab,
+    Cmd::CloseTab, Cmd::ReopenArchived, Cmd::ClearToday, Cmd::NewFolder, Cmd::NewSpace, Cmd::RenameSpace, Cmd::SpaceTheme,
+    Cmd::ToggleDark, Cmd::NextSpace, Cmd::PrevSpace, Cmd::DeleteSpace, Cmd::Route, Cmd::ToggleSidebar, Cmd::Library,
+    Cmd::ArchiveAfter, Cmd::ZoomIn, Cmd::ZoomOut, Cmd::ZoomReset, Cmd::Reload, Cmd::Back, Cmd::Forward, Cmd::ResetPinned,
+    Cmd::Shortcuts, Cmd::Welcome, Cmd::About,
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TabOp {
+    Pin,
+    Unpin,
+    Rename,
+    Duplicate,
+    Favorite,
+    Unfavorite,
+    CopyUrl,
+    Close,
+    Split,
+    MoveToSpace(usize),
+    ResetPinned,
+    Little,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Open(String),
+    OpenNewTab(String),
+    OpenSplit(String),
+    Switch(TabId),
+    SplitWith(TabId),
+    Cmd(Cmd),
+    Tab(TabId, TabOp),
+    Peek(String),
+    CopyText(String),
+    SpaceGo(usize),
+    FolderRename(u64),
+    FolderDelete(u64),
+    SelectOption(usize, String),
+    LittleLink(String),
+    None,
+}
+
+pub struct CmdResult {
+    pub icon: Icon,
+    pub title: String,
+    pub sub: String,
+    pub hint: String,
+    pub action: Action,
+    pub favicon: Option<Arc<Pixmap>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum CmdMode {
+    NewTab,
+    EditUrl,
+    Split,
+}
+
+pub struct CmdBar {
+    pub edit: LineEdit,
+    pub mode: CmdMode,
+    pub sel: usize,
+    pub results: Vec<CmdResult>,
+    pub opened: Instant,
+}
+
+pub struct MenuItem {
+    pub label: String,
+    pub hint: String,
+    pub icon: Option<Icon>,
+    pub action: Action,
+}
+
+pub struct Menu {
+    pub x: f32,
+    pub y: f32,
+    pub items: Vec<MenuItem>, // label "-" = separator
+    pub hover: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum RenameTarget {
+    Tab(TabId),
+    Space(usize),
+    Folder(u64),
+}
+
+pub struct Rename {
+    pub target: RenameTarget,
+    pub edit: LineEdit,
+}
+
+pub struct Peek {
+    pub page: Page,
+    pub opened: Instant,
+    pub back: Vec<String>,
+}
+
+pub struct Little {
+    pub wid: u64,
+    pub page: Page,
+    pub w: f32,
+    pub h: f32,
+    pub scale: f32,
+    pub hits: Vec<(R, LHit)>,
+    pub mouse: (f32, f32),
+    pub hover_link: Option<String>,
+    pub back: Vec<String>,
+    pub fwd: Vec<String>,
+    /// Address bar being edited (Little Arc opens with it focused).
+    pub edit: Option<LineEdit>,
+    /// Float above other windows.
+    pub on_top: bool,
+    pub flash: Option<(String, Instant)>,
+}
+
+/// Clickable regions of a Little Drift window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum LHit {
+    Close,
+    Back,
+    Fwd,
+    Reload,
+    Url,
+    Copy,
+    Pin,
+    Promote,
+    Drag,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum DropTarget {
+    Fav(usize),
+    Pinned(usize),
+    Folder(u64, usize),
+    Today(usize),
+    Space(usize),
+}
+
+pub struct Drag {
+    pub tab: TabId,
+    pub start: (f32, f32),
+    pub active: bool,
+    pub drop: Option<DropTarget>,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hit {
+    Perm(crate::permui::PermHit),
+    WinClose,
+    WinMin,
+    WinMax,
+    Back,
+    Fwd,
+    Reload,
+    ToggleSidebar,
+    UrlPill,
+    Fav(TabId),
+    Tab(TabId),
+    TabClose(TabId),
+    Folder(u64),
+    NewTab,
+    Clear,
+    Space(usize),
+    AddSpace,
+    Library,
+    SpaceTitle,
+    SidebarEdge,
+    DragArea,
+    PeekExpand,
+    PeekClose,
+    PeekBack,
+    MenuItem(usize),
+    CmdRow(usize),
+    Swatch(usize),
+    ThemeDark,
+    BoostToggle(u8),
+    BoostClose,
+    FindClose,
+    FindNext,
+    FindPrev,
+    SplitDivider,
+    Pane(bool),
+    Page,
+    Overlay,
+    ZapDone,
+    BoostPill,
+    ThemeClose,
+    ThemeWheel,
+    ThemeSlider(u8),
+    ThemeDots(bool),
+    ThemeMode(bool),
+    ThemePreset(usize),
+    BoostHue(i16),
+    /// Colour wheel for boosts (true = in the New Boost editor).
+    BoostWheel(bool),
+    BoostAmt,
+    NewBoostSite,
+    NewBoostCode,
+    NewBoostHue(i16),
+    NewBoostAmt,
+    NewBoostFont(u8),
+    NewBoostSnippet(usize),
+    NewBoostSave,
+    NewBoostCancel,
+}
+
+pub struct Row {
+    pub r: R,
+    pub before: DropTarget,
+    pub after: DropTarget,
+    pub into: Option<DropTarget>,
+}
+
+pub struct Browser {
+    pub fonts: Rc<Fonts>,
+    pub spaces: Vec<Space>,
+    pub active_space: usize,
+    pub favorites: Vec<Tab>,
+    pub history: Vec<HistS>,
+    pub archive: Vec<ArchS>,
+    pub downloads: Vec<DownloadS>,
+    pub boosts: HashMap<String, BoostS>,
+    pub routes: Vec<(String, u64)>,
+    pub archive_hours: u64,
+    pub sidebar_w: f32,
+    pub sidebar_visible: bool,
+    pub sidebar_reveal: f32,
+    pub sidebar_scroll: f32,
+    pub next_id: u64,
+    pub cmd: Option<CmdBar>,
+    pub find: Option<LineEdit>,
+    pub menu: Option<Menu>,
+    pub peek: Option<Peek>,
+    pub rename: Option<Rename>,
+    pub theme_picker: bool,
+    pub boost_panel: bool,
+    pub zap_mode: bool,
+    pub zap_hover: Option<R>,
+    pub drag: Option<Drag>,
+    pub toast: Option<(String, Instant)>,
+    pub hits: Vec<(R, Hit)>,
+    pub rows: Vec<Row>,
+    pub mouse: (f32, f32),
+    pub hover: Option<Hit>,
+    pub hover_link: Option<String>,
+    pub mouse_down: Option<(Btn, f32, f32, Instant)>,
+    pub last_click: Option<(f32, f32, Instant)>,
+    pub resizing_sidebar: bool,
+    pub resizing_split: bool,
+    pub w: f32,
+    pub h: f32,
+    pub scale: f32,
+    pub tx: Sender<LoadMsg>,
+    pub rx: Receiver<LoadMsg>,
+    pub waker: Waker,
+    pub requests: Vec<Req>,
+    pub little: Vec<Little>,
+    pub dirty_state: bool,
+    pub last_save: Instant,
+    pub cursor: CursorKind,
+    pub clipboard: Option<arboard::Clipboard>,
+    pub page_pm: Option<Pixmap>,
+    pub page_pm2: Option<Pixmap>,
+    pub started: Instant,
+    pub decorations: bool,
+    pub select_popup: Option<(usize, R, Vec<String>)>,
+    pub mods: Mods,
+    pub theme_drag: Option<ThemeDrag>,
+    pub boost_editor: Option<crate::boostedit::BoostEditor>,
+    /// Waiting permission requests; the first one for the visible page is shown.
+    pub perm_prompts: Vec<crate::permui::PermPrompt>,
+    /// Site Settings popover open (from the address bar).
+    pub site_panel: bool,
+    /// A site setting that only applies on reload (JavaScript, images, cookies) changed.
+    pub site_reload: bool,
+    /// In-window notifications from sites: (host, title, body, shown at).
+    pub notes: Vec<(String, String, String, Instant)>,
+    /// A page is fullscreen; remembers whether the sidebar was showing.
+    pub page_fullscreen: Option<bool>,
+    pub boost_amt_track: (f32, f32),
+    pub boost_wheel_geom: (f32, f32, f32),
+    pub boost_ed_wheel: (f32, f32, f32),
+    pub tint_wheel_cache: Option<(u32, Pixmap)>,
+    pub wheel_cache: Option<(u32, bool, f32, Pixmap)>,
+    pub grain_tile: Option<Pixmap>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ThemeDrag {
+    Dot(usize),
+    Slider(u8),
+    /// New Boost editor colour strength.
+    BoostAmt,
+    /// Boost panel colour strength (track x, width).
+    PanelAmt(f32, f32),
+    TintWheel(bool),
+}
+
+impl Browser {
+    pub fn new(waker: Waker, decorations: bool) -> Browser {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut b = Browser {
+            fonts: Rc::new(Fonts::load()),
+            spaces: vec![],
+            active_space: 0,
+            favorites: vec![],
+            history: vec![],
+            archive: vec![],
+            downloads: vec![],
+            boosts: HashMap::new(),
+            routes: vec![],
+            archive_hours: 12,
+            sidebar_w: 248.0,
+            sidebar_visible: true,
+            sidebar_reveal: 0.0,
+            sidebar_scroll: 0.0,
+            next_id: 100,
+            cmd: None,
+            find: None,
+            menu: None,
+            peek: None,
+            rename: None,
+            theme_picker: false,
+            boost_panel: false,
+            zap_mode: false,
+            zap_hover: None,
+            drag: None,
+            toast: None,
+            hits: vec![],
+            rows: vec![],
+            mouse: (0.0, 0.0),
+            hover: None,
+            hover_link: None,
+            mouse_down: None,
+            last_click: None,
+            resizing_sidebar: false,
+            resizing_split: false,
+            w: 1280.0,
+            h: 800.0,
+            scale: 1.0,
+            tx,
+            rx,
+            waker,
+            requests: vec![],
+            little: vec![],
+            dirty_state: false,
+            last_save: Instant::now(),
+            cursor: CursorKind::Default,
+            clipboard: arboard::Clipboard::new().ok(),
+            page_pm: None,
+            page_pm2: None,
+            started: Instant::now(),
+            decorations,
+            select_popup: None,
+            mods: Mods::default(),
+            theme_drag: None,
+            boost_editor: None,
+            perm_prompts: vec![],
+            site_panel: false,
+            site_reload: false,
+            notes: vec![],
+            page_fullscreen: None,
+            boost_amt_track: (0.0, 1.0),
+            boost_wheel_geom: (0.0, 0.0, 1.0),
+            boost_ed_wheel: (0.0, 0.0, 1.0),
+            tint_wheel_cache: None,
+            wheel_cache: None,
+            grain_tile: None,
+        };
+        if !b.load_state() {
+            b.first_run();
+        }
+        b.auto_archive();
+        b
+    }
+
+    pub fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn first_run(&mut self) {
+        let jar = || Arc::new(Mutex::new(CookieJar::default()));
+        let mut personal = Space { id: 1, name: "Personal".into(), hue: 255.0, dark: false, pinned: vec![], today: vec![], active: None, jar: jar(), split: None, colors: vec![], intensity: 0.5, grain: 0.0 };
+        let t1 = Tab { title: "Welcome to Drift".into(), ..Tab::new(self.id(), "drift://welcome") };
+        let t2 = Tab { title: "Shortcuts".into(), ..Tab::new(self.id(), "drift://shortcuts") };
+        let mut f = Tab::new(self.id(), "https://pypi.org/");
+        f.title = "PyPI".into();
+        f.home_url = Some(f.url.clone());
+        let mut lib = Tab::new(self.id(), "drift://library");
+        lib.title = "Library".into();
+        lib.home_url = Some(lib.url.clone());
+        personal.pinned.push(Entry::Tab(lib));
+        let fid = self.id();
+        let mut wiki = Tab::new(self.id(), "https://en.wikipedia.org/wiki/Web_browser");
+        wiki.title = "Web browser - Wikipedia".into();
+        wiki.home_url = Some(wiki.url.clone());
+        personal.pinned.push(Entry::Folder(Folder { id: fid, name: "Reading".into(), open: true, tabs: vec![wiki] }));
+        personal.active = Some(t1.id);
+        personal.today.push(t1);
+        personal.today.push(t2);
+        let work = Space { id: 2, name: "Work".into(), hue: 150.0, dark: false, pinned: vec![], today: vec![], active: None, jar: jar(), split: None, colors: vec![], intensity: 0.5, grain: 0.0 };
+        let mut about = Tab::new(self.id(), "drift://about");
+        about.title = "About Drift".into();
+        let fav2 = Tab { title: "Hacker News".into(), home_url: Some("https://news.ycombinator.com/".into()), ..Tab::new(self.id(), "https://news.ycombinator.com/") };
+        let fav3 = Tab { title: "DuckDuckGo".into(), home_url: Some("https://html.duckduckgo.com/html/".into()), ..Tab::new(self.id(), "https://html.duckduckgo.com/html/") };
+        self.favorites = vec![f, fav2, fav3, about];
+        self.spaces = vec![personal, work];
+        self.dirty_state = true;
+    }
+
+    // ---------- persistence ----------
+    fn state_path() -> std::path::PathBuf {
+        data_dir().join("state.json")
+    }
+
+    fn load_state(&mut self) -> bool {
+        let Ok(data) = std::fs::read_to_string(Self::state_path()) else { return false };
+        let Ok(s) = serde_json::from_str::<StateS>(&data) else { return false };
+        if s.spaces.is_empty() {
+            return false;
+        }
+        self.spaces = s
+            .spaces
+            .iter()
+            .map(|sp| Space {
+                id: sp.id,
+                name: sp.name.clone(),
+                hue: sp.hue,
+                dark: sp.dark,
+                colors: sp.colors.clone(),
+                intensity: sp.intensity,
+                grain: sp.grain,
+                pinned: sp
+                    .pinned
+                    .iter()
+                    .map(|e| match e {
+                        EntryS::Tab(t) => Entry::Tab(Tab::from_s(t)),
+                        EntryS::Folder { id, name, open, tabs } => Entry::Folder(Folder { id: *id, name: name.clone(), open: *open, tabs: tabs.iter().map(Tab::from_s).collect() }),
+                    })
+                    .collect(),
+                today: sp.today.iter().map(Tab::from_s).collect(),
+                active: sp.active,
+                jar: Arc::new(Mutex::new(CookieJar { cookies: sp.cookies.clone() })),
+                split: None,
+            })
+            .collect();
+        self.favorites = s.favorites.iter().map(Tab::from_s).collect();
+        self.active_space = s.active_space.min(self.spaces.len() - 1);
+        self.history = s.history;
+        self.archive = s.archive;
+        self.downloads = s.downloads;
+        self.boosts = s.boosts;
+        self.routes = s.routes;
+        self.archive_hours = s.archive_hours;
+        self.sidebar_w = s.sidebar_w.clamp(180.0, 420.0);
+        self.sidebar_visible = s.sidebar_visible;
+        self.next_id = s.next_id.max(1000);
+        true
+    }
+
+    pub fn save_state(&mut self) {
+        let ts = |t: &Tab| t.to_s();
+        let s = StateS {
+            spaces: self
+                .spaces
+                .iter()
+                .map(|sp| SpaceS {
+                    id: sp.id,
+                    name: sp.name.clone(),
+                    hue: sp.hue,
+                    dark: sp.dark,
+                    pinned: sp
+                        .pinned
+                        .iter()
+                        .map(|e| match e {
+                            Entry::Tab(t) => EntryS::Tab(ts(t)),
+                            Entry::Folder(f) => EntryS::Folder { id: f.id, name: f.name.clone(), open: f.open, tabs: f.tabs.iter().map(ts).collect() },
+                        })
+                        .collect(),
+                    today: sp.today.iter().map(ts).collect(),
+                    active: sp.active,
+                    colors: sp.colors.clone(),
+                    intensity: sp.intensity,
+                    grain: sp.grain,
+                    cookies: sp.jar.lock().map(|j| j.cookies.clone()).unwrap_or_default(),
+                })
+                .collect(),
+            favorites: self.favorites.iter().map(ts).collect(),
+            active_space: self.active_space,
+            history: self.history.clone(),
+            archive: self.archive.clone(),
+            downloads: self.downloads.clone(),
+            boosts: self.boosts.clone(),
+            routes: self.routes.clone(),
+            archive_hours: self.archive_hours,
+            sidebar_w: self.sidebar_w,
+            sidebar_visible: self.sidebar_visible,
+            next_id: self.next_id,
+        };
+        let _ = std::fs::create_dir_all(data_dir());
+        if let Ok(j) = serde_json::to_string_pretty(&s) {
+            let tmp = Self::state_path().with_extension("tmp");
+            if std::fs::write(&tmp, j).is_ok() {
+                let _ = std::fs::rename(tmp, Self::state_path());
+            }
+        }
+        self.dirty_state = false;
+        self.last_save = Instant::now();
+    }
+
+    pub fn maybe_save(&mut self) {
+        if self.dirty_state && self.last_save.elapsed().as_secs_f32() > 2.0 {
+            self.save_state();
+        }
+    }
+
+    // ---------- archive ----------
+    pub fn auto_archive(&mut self) {
+        let cutoff = now().saturating_sub(self.archive_hours * 3600);
+        for si in 0..self.spaces.len() {
+            let active = self.spaces[si].active;
+            let mut keep = vec![];
+            let today = std::mem::take(&mut self.spaces[si].today);
+            for t in today {
+                if t.last_active < cutoff && Some(t.id) != active {
+                    self.archive.insert(0, ArchS { url: t.url.clone(), title: t.display_title(), time: now(), space: self.spaces[si].name.clone() });
+                } else {
+                    keep.push(t);
+                }
+            }
+            self.spaces[si].today = keep;
+        }
+        self.archive.truncate(500);
+    }
+
+    // ---------- tab lookup ----------
+    pub fn space(&self) -> &Space {
+        &self.spaces[self.active_space]
+    }
+    pub fn space_mut(&mut self) -> &mut Space {
+        &mut self.spaces[self.active_space]
+    }
+    pub fn theme(&self) -> Theme {
+        self.space().colors()
+    }
+
+    pub fn tab(&self, id: TabId) -> Option<&Tab> {
+        if let Some(t) = self.favorites.iter().find(|t| t.id == id) {
+            return Some(t);
+        }
+        for s in &self.spaces {
+            for e in &s.pinned {
+                match e {
+                    Entry::Tab(t) if t.id == id => return Some(t),
+                    Entry::Folder(f) => {
+                        if let Some(t) = f.tabs.iter().find(|t| t.id == id) {
+                            return Some(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(t) = s.today.iter().find(|t| t.id == id) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    pub fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        if let Some(t) = self.favorites.iter_mut().find(|t| t.id == id) {
+            return Some(t);
+        }
+        for s in &mut self.spaces {
+            for e in &mut s.pinned {
+                match e {
+                    Entry::Tab(t) if t.id == id => return Some(t),
+                    Entry::Folder(f) => {
+                        if let Some(t) = f.tabs.iter_mut().find(|t| t.id == id) {
+                            return Some(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(t) = s.today.iter_mut().find(|t| t.id == id) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    pub fn is_favorite(&self, id: TabId) -> bool {
+        self.favorites.iter().any(|t| t.id == id)
+    }
+    pub fn is_pinned(&self, id: TabId) -> bool {
+        self.space().pinned.iter().any(|e| match e {
+            Entry::Tab(t) => t.id == id,
+            Entry::Folder(f) => f.tabs.iter().any(|t| t.id == id),
+        })
+    }
+
+    /// Ids of tabs visible in the sidebar, in order.
+    pub fn visible_tabs(&self) -> Vec<TabId> {
+        let mut v: Vec<TabId> = self.favorites.iter().map(|t| t.id).collect();
+        for e in &self.space().pinned {
+            match e {
+                Entry::Tab(t) => v.push(t.id),
+                Entry::Folder(f) => v.extend(f.tabs.iter().map(|t| t.id)),
+            }
+        }
+        v.extend(self.space().today.iter().map(|t| t.id));
+        v
+    }
+
+    pub fn active_id(&self) -> Option<TabId> {
+        let sp = self.space();
+        if let Some(s) = sp.split {
+            return Some(if s.focus_b { s.b } else { s.a });
+        }
+        sp.active
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.active_id().and_then(|id| self.tab(id))
+    }
+    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        let id = self.active_id()?;
+        self.tab_mut(id)
+    }
+    pub fn active_page_mut(&mut self) -> Option<&mut Page> {
+        if self.peek.is_some() {
+            return self.peek.as_mut().map(|p| &mut p.page);
+        }
+        self.active_tab_mut().and_then(|t| t.page.as_mut())
+    }
+
+    /// Remove a tab from wherever it is (active space or favorites).
+    pub fn take_tab(&mut self, id: TabId) -> Option<Tab> {
+        if let Some(i) = self.favorites.iter().position(|t| t.id == id) {
+            return Some(self.favorites.remove(i));
+        }
+        for s in &mut self.spaces {
+            let mut found = None;
+            for (i, e) in s.pinned.iter_mut().enumerate() {
+                match e {
+                    Entry::Tab(t) if t.id == id => {
+                        found = Some((i, None));
+                        break;
+                    }
+                    Entry::Folder(f) => {
+                        if let Some(j) = f.tabs.iter().position(|t| t.id == id) {
+                            found = Some((i, Some(j)));
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match found {
+                Some((i, None)) => {
+                    if let Entry::Tab(t) = s.pinned.remove(i) {
+                        return Some(t);
+                    }
+                }
+                Some((i, Some(j))) => {
+                    if let Entry::Folder(f) = &mut s.pinned[i] {
+                        return Some(f.tabs.remove(j));
+                    }
+                }
+                None => {}
+            }
+            if let Some(i) = s.today.iter().position(|t| t.id == id) {
+                return Some(s.today.remove(i));
+            }
+        }
+        None
+    }
+
+    pub fn insert_tab(&mut self, mut tab: Tab, target: DropTarget) {
+        match target {
+            DropTarget::Fav(i) => {
+                if tab.home_url.is_none() {
+                    tab.home_url = Some(tab.url.clone());
+                }
+                let i = i.min(self.favorites.len());
+                self.favorites.insert(i, tab);
+            }
+            DropTarget::Pinned(i) => {
+                if tab.home_url.is_none() {
+                    tab.home_url = Some(tab.url.clone());
+                }
+                let p = &mut self.space_mut().pinned;
+                let i = i.min(p.len());
+                p.insert(i, Entry::Tab(tab));
+            }
+            DropTarget::Folder(fid, i) => {
+                if tab.home_url.is_none() {
+                    tab.home_url = Some(tab.url.clone());
+                }
+                let sp = self.space_mut();
+                for e in &mut sp.pinned {
+                    if let Entry::Folder(f) = e {
+                        if f.id == fid {
+                            let i = i.min(f.tabs.len());
+                            f.open = true;
+                            f.tabs.insert(i, tab);
+                            return;
+                        }
+                    }
+                }
+                sp.pinned.push(Entry::Tab(tab));
+            }
+            DropTarget::Today(i) => {
+                tab.home_url = None;
+                let t = &mut self.space_mut().today;
+                let i = i.min(t.len());
+                t.insert(i, tab);
+            }
+            DropTarget::Space(si) => {
+                tab.home_url = None;
+                if si < self.spaces.len() {
+                    self.spaces[si].today.insert(0, tab);
+                }
+            }
+        }
+        self.dirty_state = true;
+    }
+
+    // ---------- navigation ----------
+    pub fn view_size(&self) -> (f32, f32) {
+        let (x0, y0, w, h) = self.content_rect();
+        let _ = (x0, y0);
+        let sp = self.space();
+        if sp.split.is_some() {
+            (((w - 8.0) * 0.5).max(100.0), h)
+        } else {
+            (w, h)
+        }
+    }
+
+    pub fn content_rect(&self) -> (f32, f32, f32, f32) {
+        let x0 = if self.sidebar_visible { self.sidebar_w } else { 8.0 };
+        (x0, 8.0, (self.w - x0 - 8.0).max(50.0), (self.h - 16.0).max(50.0))
+    }
+
+    pub fn pane_rects(&self) -> Vec<(R, Option<TabId>, bool)> {
+        let (x, y, w, h) = self.content_rect();
+        let sp = self.space();
+        if let Some(s) = sp.split {
+            let lw = ((w - 8.0) * s.ratio).round();
+            vec![(R::new(x, y, lw, h), Some(s.a), !s.focus_b), (R::new(x + lw + 8.0, y, w - lw - 8.0, h), Some(s.b), s.focus_b)]
+        } else {
+            vec![(R::new(x, y, w, h), sp.active, true)]
+        }
+    }
+
+    pub fn jar(&self) -> Jar {
+        self.space().jar.clone()
+    }
+
+    fn boost_for(&self, host: &str) -> Boost {
+        let b = self.boosts.get(host).cloned().unwrap_or_default();
+        let custom = std::fs::read_to_string(data_dir().join("boosts").join(format!("{host}.css"))).unwrap_or_default();
+        Boost { night: b.night, font: b.font, zaps: b.zaps, custom_css: custom, zoom: b.zoom, reader: b.reader, tint: b.tint.map(|h| (h, if b.tint_amt > 0.0 { b.tint_amt } else { 0.6 })) }
+    }
+
+    pub fn start_load(&mut self, page: &mut Page, url: Url, method: &str, body: Option<Vec<u8>>, jar: Jar) {
+        page.load_id += 1;
+        page.loading = true;
+        page.progress = 0.15;
+        page.url = url.clone();
+        page.boost = self.boost_for(&url.host);
+        page.find.clear();
+        let (vw, _) = self.view_size();
+        let reader = self.boosts.get(&url.host).map(|b| b.reader).unwrap_or(false);
+        let src = if url.scheme == "drift" {
+            Source::Html { url: url.clone(), html: crate::internal::page(self, &url) }
+        } else {
+            Source::Net { url: url.clone(), method: method.into(), body }
+        };
+        page.js = None;
+        page.console.clear();
+        let run_js = url.scheme != "drift";
+        page::spawn_load(page.id, page.load_id, src, vw / page.zoom(), Some(jar), self.tx.clone(), self.waker.clone(), true, run_js);
+        let _ = reader;
+    }
+
+    pub fn ensure_page(&mut self, id: TabId) {
+        let jar = self.jar();
+        let Some(t) = self.tab_mut(id) else { return };
+        if t.page.is_some() {
+            return;
+        }
+        let url = Url::parse(&t.url).or_else(|| Url::parse("drift://welcome")).unwrap();
+        let mut p = Page::new(url.clone());
+        p.title = t.title.clone();
+        self.start_load(&mut p, url, "GET", None, jar);
+        if let Some(t) = self.tab_mut(id) {
+            t.page = Some(p);
+        }
+    }
+
+    pub fn activate(&mut self, id: TabId) {
+        // If tab belongs to another space, switch to it.
+        if !self.visible_tabs().contains(&id) {
+            if let Some(si) = (0..self.spaces.len()).find(|&si| {
+                let s = &self.spaces[si];
+                s.today.iter().any(|t| t.id == id) || s.pinned.iter().any(|e| match e { Entry::Tab(t) => t.id == id, Entry::Folder(f) => f.tabs.iter().any(|t| t.id == id) })
+            }) {
+                self.active_space = si;
+            }
+        }
+        let sp = self.space_mut();
+        if let Some(s) = &mut sp.split {
+            if s.a == id {
+                s.focus_b = false;
+            } else if s.b == id {
+                s.focus_b = true;
+            } else {
+                sp.split = None;
+            }
+        }
+        sp.active = Some(id);
+        if let Some(t) = self.tab_mut(id) {
+            t.last_active = now();
+        }
+        self.ensure_page(id);
+        if let Some(s) = self.space().split {
+            self.ensure_page(s.a);
+            self.ensure_page(s.b);
+        }
+        self.find = None;
+        let title = self.tab(id).map(|t| t.display_title()).unwrap_or_default();
+        self.requests.push(Req::Title(format!("{} — Drift", title)));
+        self.dirty_state = true;
+    }
+
+    pub fn new_tab(&mut self, url: &str) -> TabId {
+        let url = self.route(url);
+        let id = self.id();
+        let t = Tab::new(id, &url);
+        self.space_mut().today.insert(0, t);
+        self.activate(id);
+        id
+    }
+
+    fn route(&mut self, url: &str) -> String {
+        if let Some(u) = Url::parse(url) {
+            if let Some((_, sid)) = self.routes.iter().find(|(d, _)| u.host == *d || u.host.ends_with(&format!(".{d}"))) {
+                if let Some(si) = self.spaces.iter().position(|s| s.id == *sid) {
+                    if si != self.active_space {
+                        self.active_space = si;
+                        self.toast(&format!("Opened in {} (Air Traffic Control)", self.spaces[si].name));
+                    }
+                }
+            }
+        }
+        url.to_string()
+    }
+
+    pub fn navigate(&mut self, id: TabId, url: Url, method: &str, body: Option<Vec<u8>>) {
+        let jar = self.jar();
+        let Some(t) = self.tab_mut(id) else { return };
+        // same-document fragment navigation
+        if let Some(p) = &mut t.page {
+            if url.fragment.is_some() && url.without_fragment() == p.url.without_fragment() && method == "GET" && p.doc.is_some() {
+                if let Some(f) = &url.fragment {
+                    let f = f.clone();
+                    t.back.push((t.url.clone(), p.scroll));
+                    p.url = url.clone();
+                    t.url = url.to_string();
+                    p.scroll_to_fragment(&f);
+                    return;
+                }
+            }
+        }
+        let cur = t.url.clone();
+        let scroll = t.page.as_ref().map(|p| p.scroll).unwrap_or(0.0);
+        if cur != url.to_string() {
+            t.back.push((cur, scroll));
+        }
+        t.fwd.clear();
+        t.url = url.to_string();
+        let mut p = t.page.take().unwrap_or_else(|| Page::new(url.clone()));
+        self.start_load(&mut p, url, method, body, jar);
+        if let Some(t) = self.tab_mut(id) {
+            t.page = Some(p);
+        }
+        self.dirty_state = true;
+    }
+
+    pub fn go_back(&mut self) {
+        if let Some(pk) = &mut self.peek {
+            if let Some(u) = pk.back.pop() {
+                if let Some(url) = Url::parse(&u) {
+                    let jar = self.jar();
+                    let mut p = std::mem::replace(&mut self.peek.as_mut().unwrap().page, Page::new(url.clone()));
+                    self.start_load(&mut p, url, "GET", None, jar);
+                    self.peek.as_mut().unwrap().page = p;
+                }
+            }
+            return;
+        }
+        let Some(id) = self.active_id() else { return };
+        let jar = self.jar();
+        let Some(t) = self.tab_mut(id) else { return };
+        let Some((u, sc)) = t.back.pop() else { return };
+        let cur_scroll = t.page.as_ref().map(|p| p.scroll).unwrap_or(0.0);
+        t.fwd.push((t.url.clone(), cur_scroll));
+        t.url = u.clone();
+        let mut p = t.page.take().unwrap_or_else(|| Page::new(Url::parse(&u).unwrap()));
+        p.restore_scroll = Some(sc);
+        if let Some(url) = Url::parse(&u) {
+            self.start_load(&mut p, url, "GET", None, jar);
+        }
+        if let Some(t) = self.tab_mut(id) {
+            t.page = Some(p);
+        }
+    }
+
+    pub fn go_forward(&mut self) {
+        let Some(id) = self.active_id() else { return };
+        let jar = self.jar();
+        let Some(t) = self.tab_mut(id) else { return };
+        let Some((u, sc)) = t.fwd.pop() else { return };
+        let cur_scroll = t.page.as_ref().map(|p| p.scroll).unwrap_or(0.0);
+        t.back.push((t.url.clone(), cur_scroll));
+        t.url = u.clone();
+        let mut p = t.page.take().unwrap_or_else(|| Page::new(Url::parse(&u).unwrap()));
+        p.restore_scroll = Some(sc);
+        if let Some(url) = Url::parse(&u) {
+            self.start_load(&mut p, url, "GET", None, jar);
+        }
+        if let Some(t) = self.tab_mut(id) {
+            t.page = Some(p);
+        }
+    }
+
+    pub fn reload(&mut self) {
+        if let Some(pk) = &self.peek {
+            let url = pk.page.url.clone();
+            let jar = self.jar();
+            let mut p = std::mem::replace(&mut self.peek.as_mut().unwrap().page, Page::new(url.clone()));
+            p.restore_scroll = Some(p.scroll);
+            self.start_load(&mut p, url, "GET", None, jar);
+            self.peek.as_mut().unwrap().page = p;
+            return;
+        }
+        let Some(id) = self.active_id() else { return };
+        let jar = self.jar();
+        let Some(t) = self.tab_mut(id) else { return };
+        let Some(url) = Url::parse(&t.url) else { return };
+        let mut p = t.page.take().unwrap_or_else(|| Page::new(url.clone()));
+        p.restore_scroll = Some(p.scroll);
+        self.start_load(&mut p, url, "GET", None, jar);
+        if let Some(t) = self.tab_mut(id) {
+            t.page = Some(p);
+        }
+    }
+
+    pub fn close_tab(&mut self, id: TabId) {
+        // Pinned/favorite tabs: closing just unloads (Arc behavior)
+        if self.is_favorite(id) || self.is_pinned(id) {
+            if let Some(t) = self.tab_mut(id) {
+                t.page = None;
+                if let Some(h) = t.home_url.clone() {
+                    t.url = h;
+                }
+            }
+            if self.space().active == Some(id) {
+                let next = self.space().today.first().map(|t| t.id);
+                self.space_mut().active = next;
+                if let Some(n) = next {
+                    self.activate(n);
+                }
+            }
+            self.space_mut().split = None;
+            return;
+        }
+        let vis = self.space().today.iter().map(|t| t.id).collect::<Vec<_>>();
+        let pos = vis.iter().position(|&t| t == id);
+        if let Some(t) = self.take_tab(id) {
+            self.archive.insert(0, ArchS { url: t.url.clone(), title: t.display_title(), time: now(), space: self.space().name.clone() });
+        }
+        let sp = self.space_mut();
+        if let Some(s) = sp.split {
+            if s.a == id || s.b == id {
+                sp.split = None;
+                sp.active = Some(if s.a == id { s.b } else { s.a });
+                self.dirty_state = true;
+                return;
+            }
+        }
+        if sp.active == Some(id) {
+            let today: Vec<TabId> = sp.today.iter().map(|t| t.id).collect();
+            let next = pos.and_then(|p| today.get(p).or(today.get(p.saturating_sub(1))).copied()).or(today.first().copied());
+            sp.active = None;
+            if let Some(n) = next {
+                self.activate(n);
+            }
+        }
+        self.dirty_state = true;
+    }
+
+    pub fn toast(&mut self, s: &str) {
+        self.toast = Some((s.to_string(), Instant::now()));
+    }
+
+    pub fn record_history(&mut self, url: &str, title: &str) {
+        if url.starts_with("drift://") || url.is_empty() {
+            return;
+        }
+        if let Some(h) = self.history.iter_mut().find(|h| h.url == url) {
+            h.time = now();
+            h.visits += 1;
+            if !title.is_empty() {
+                h.title = title.to_string();
+            }
+            let i = self.history.iter().position(|h| h.url == url).unwrap();
+            let h = self.history.remove(i);
+            self.history.insert(0, h);
+        } else {
+            self.history.insert(0, HistS { url: url.into(), title: title.into(), time: now(), visits: 1 });
+        }
+        self.history.truncate(3000);
+        self.dirty_state = true;
+    }
+
+    /// Drain loader messages.
+    pub fn pump(&mut self) -> bool {
+        let mut changed = false;
+        let (vw, _) = self.view_size();
+        while let Ok(msg) = self.rx.try_recv() {
+            changed = true;
+            let pid = msg.page;
+            // Find page
+            let mut handled = false;
+            if let Some(pk) = &mut self.peek {
+                if pk.page.id == pid {
+                    if pk.page.load_id == msg.load {
+                        pk.page.accept(msg.kind, vw);
+                    }
+                    continue;
+                }
+            }
+            if let Some(l) = self.little.iter_mut().find(|l| l.page.id == pid) {
+                if l.page.load_id == msg.load {
+                    l.page.accept(msg.kind, l.w);
+                }
+                continue;
+            }
+            let _ = &mut handled;
+            let ids: Vec<TabId> = self.all_tab_ids();
+            for id in ids {
+                let Some(t) = self.tab_mut(id) else { continue };
+                let Some(p) = &mut t.page else { continue };
+                if p.id != pid {
+                    continue;
+                }
+                if p.load_id != msg.load {
+                    break;
+                }
+                let is_doc = matches!(msg.kind, LoadKind::Doc { .. } | LoadKind::Error { .. });
+                let is_dom = matches!(msg.kind, LoadKind::Dom { title: Some(_), .. });
+                let dl = if let LoadKind::Download { path, url, bytes } = &msg.kind { Some((path.clone(), url.clone(), *bytes)) } else { None };
+                let fav = matches!(msg.kind, LoadKind::Favicon(_));
+                p.accept(msg.kind, vw);
+                if fav {
+                    t.favicon = p.favicon.clone();
+                }
+                if is_dom && !t.title.eq(&p.title) {
+                    t.title = p.title.clone();
+                }
+                if is_doc {
+                    t.url = p.url.to_string();
+                    t.title = p.title.clone();
+                    let (u, ti) = (t.url.clone(), t.title.clone());
+                    self.record_history(&u, &ti);
+                    if self.active_id() == Some(id) {
+                        self.requests.push(Req::Title(format!("{} — Drift", ti)));
+                    }
+                }
+                if let Some((path, url, bytes)) = dl {
+                    // revert url to previous page
+                    if let Some(t) = self.tab_mut(id) {
+                        if let Some((prev, _)) = t.back.pop() {
+                            t.url = prev.clone();
+                            if let Some(p) = &mut t.page {
+                                if let Some(u) = Url::parse(&prev) {
+                                    p.url = u;
+                                }
+                            }
+                        }
+                        let empty = t.page.as_ref().map(|p| p.doc.is_none()).unwrap_or(true);
+                        let _ = empty;
+                    }
+                    self.downloads.insert(0, DownloadS { path: path.clone(), url, time: now(), bytes });
+                    self.toast(&format!("Downloaded {}", std::path::Path::new(&path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
+                    self.dirty_state = true;
+                }
+                break;
+            }
+        }
+        if changed {
+            self.run_js_actions();
+        }
+        changed
+    }
+
+    pub fn all_tab_ids(&self) -> Vec<TabId> {
+        let mut v: Vec<TabId> = self.favorites.iter().map(|t| t.id).collect();
+        for s in &self.spaces {
+            for e in &s.pinned {
+                match e {
+                    Entry::Tab(t) => v.push(t.id),
+                    Entry::Folder(f) => v.extend(f.tabs.iter().map(|t| t.id)),
+                }
+            }
+            v.extend(s.today.iter().map(|t| t.id));
+        }
+        v
+    }
+
+    pub fn input_to_url(&self, q: &str) -> String {
+        let q = q.trim();
+        if q.is_empty() {
+            return "drift://welcome".into();
+        }
+        if q.starts_with("drift://") || q.starts_with("file://") || q.starts_with("data:") || q.starts_with("http://") || q.starts_with("https://") || q.starts_with("about:") {
+            return q.to_string();
+        }
+        if q.starts_with('/') && std::path::Path::new(q).exists() {
+            return format!("file://{q}");
+        }
+        let looks_host = !q.contains(' ') && (q.contains('.') || q.starts_with("localhost")) && !q.ends_with('.');
+        if looks_host {
+            if q.starts_with("localhost") || q.split(['/', ':']).next().map(|h| h.chars().all(|c| c.is_ascii_digit() || c == '.')).unwrap_or(false) {
+                return format!("http://{q}");
+            }
+            return format!("https://{q}");
+        }
+        format!("https://html.duckduckgo.com/html/?q={}", crate::net::url_encode(q))
+    }
+
+    pub fn current_host(&self) -> String {
+        if let Some(p) = &self.peek {
+            return p.page.url.host.clone();
+        }
+        self.active_tab().and_then(|t| Url::parse(&t.url)).map(|u| u.host).unwrap_or_default()
+    }
+
+    pub fn boost_mut(&mut self) -> Option<(String, &mut BoostS)> {
+        let host = self.current_host();
+        if host.is_empty() {
+            return None;
+        }
+        Some((host.clone(), self.boosts.entry(host).or_default()))
+    }
+
+    pub fn apply_boost(&mut self) {
+        let host = self.current_host();
+        self.apply_boost_host(&host);
+    }
+
+    pub fn apply_boost_host(&mut self, host: &str) {
+        let host = host.to_string();
+        let b = self.boost_for(&host);
+        let (vw, _) = self.view_size();
+        let ids = self.all_tab_ids();
+        for id in ids {
+            if let Some(t) = self.tab_mut(id) {
+                if let Some(p) = &mut t.page {
+                    if p.url.host == host {
+                        p.boost = b.clone();
+                        p.restyle(vw / p.zoom());
+                    }
+                }
+            }
+        }
+        if let Some(pk) = &mut self.peek {
+            if pk.page.url.host == host {
+                pk.page.boost = b.clone();
+                pk.page.restyle(vw);
+            }
+        }
+        self.dirty_state = true;
+    }
+
+    pub fn build_results(&mut self) {
+        let Some(cb) = &self.cmd else { return };
+        let q = cb.edit.text.trim().to_string();
+        let ql = q.to_lowercase();
+        let mode = cb.mode;
+        let mut res: Vec<CmdResult> = vec![];
+        if !q.is_empty() {
+            let url = self.input_to_url(&q);
+            let is_search = url.starts_with("https://html.duckduckgo.com/html/?q=") && !q.contains("duckduckgo");
+            let action = match mode {
+                CmdMode::NewTab => Action::OpenNewTab(url.clone()),
+                CmdMode::EditUrl => Action::Open(url.clone()),
+                CmdMode::Split => Action::OpenSplit(url.clone()),
+            };
+            res.push(CmdResult {
+                icon: if is_search { Icon::Search } else { Icon::Globe },
+                title: q.clone(),
+                sub: if is_search { "Search with DuckDuckGo".into() } else { url.clone() },
+                hint: "Enter".into(),
+                action,
+                favicon: None,
+            });
+        }
+        // Tabs
+        if mode != CmdMode::EditUrl || !q.is_empty() {
+            let mut n = 0;
+            for si in 0..self.spaces.len() {
+                let s = &self.spaces[si];
+                let mut tabs: Vec<&Tab> = s.today.iter().collect();
+                for e in &s.pinned {
+                    match e {
+                        Entry::Tab(t) => tabs.push(t),
+                        Entry::Folder(f) => tabs.extend(f.tabs.iter()),
+                    }
+                }
+                if si == self.active_space {
+                    tabs.extend(self.favorites.iter());
+                }
+                for t in tabs {
+                    if n >= 4 {
+                        break;
+                    }
+                    let title = t.display_title();
+                    if !ql.is_empty() && !title.to_lowercase().contains(&ql) && !t.url.to_lowercase().contains(&ql) {
+                        continue;
+                    }
+                    if ql.is_empty() && si != self.active_space {
+                        continue;
+                    }
+                    if Some(t.id) == self.active_id() && mode != CmdMode::Split {
+                        continue;
+                    }
+                    let action = if mode == CmdMode::Split { Action::SplitWith(t.id) } else { Action::Switch(t.id) };
+                    res.push(CmdResult { icon: Icon::Globe, title, sub: format!("{} · {}", if mode == CmdMode::Split { "Split with tab" } else { "Switch to Tab" }, s.name), hint: String::new(), action, favicon: t.favicon.clone() });
+                    n += 1;
+                }
+            }
+        }
+        // Commands
+        if !ql.is_empty() && mode != CmdMode::Split {
+            let mut n = 0;
+            for &c in ALL_CMDS {
+                let (name, key, icon) = cmd_info(c);
+                let nl = name.to_lowercase();
+                if nl.contains(&ql) || nl.split_whitespace().any(|w| w.starts_with(&ql)) || (ql.len() >= 2 && acronym(&nl).starts_with(&ql)) {
+                    res.push(CmdResult { icon, title: name.into(), sub: "Command".into(), hint: key.into(), action: Action::Cmd(c), favicon: None });
+                    n += 1;
+                    if n >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        // History
+        if !ql.is_empty() {
+            let mut n = 0;
+            let open: Vec<String> = res.iter().filter_map(|r| if let Action::Switch(id) = r.action { self.tab(id).map(|t| t.url.clone()) } else { None }).collect();
+            for h in &self.history {
+                if n >= 4 {
+                    break;
+                }
+                if (h.title.to_lowercase().contains(&ql) || h.url.to_lowercase().contains(&ql)) && !open.contains(&h.url) {
+                    let action = match mode {
+                        CmdMode::NewTab => Action::OpenNewTab(h.url.clone()),
+                        CmdMode::EditUrl => Action::Open(h.url.clone()),
+                        CmdMode::Split => Action::OpenSplit(h.url.clone()),
+                    };
+                    res.push(CmdResult { icon: Icon::Clock, title: if h.title.is_empty() { h.url.clone() } else { h.title.clone() }, sub: h.url.clone(), hint: String::new(), action, favicon: None });
+                    n += 1;
+                }
+            }
+        } else if mode == CmdMode::NewTab {
+            for c in [Cmd::NewBoost, Cmd::LittleArc] {
+                let (name, key, icon) = cmd_info(c);
+                res.push(CmdResult { icon, title: name.into(), sub: "Create".into(), hint: key.into(), action: Action::Cmd(c), favicon: None });
+            }
+            for h in self.history.iter().take(4) {
+                res.push(CmdResult { icon: Icon::Clock, title: if h.title.is_empty() { h.url.clone() } else { h.title.clone() }, sub: h.url.clone(), hint: String::new(), action: Action::OpenNewTab(h.url.clone()), favicon: None });
+            }
+        }
+        res.truncate(9);
+        let cb = self.cmd.as_mut().unwrap();
+        cb.sel = cb.sel.min(res.len().saturating_sub(1));
+        cb.results = res;
+    }
+
+    pub fn open_cmd(&mut self, mode: CmdMode) {
+        let text = if mode == CmdMode::EditUrl {
+            if let Some(p) = &self.peek { p.page.url.to_string() } else { self.active_tab().map(|t| t.url.clone()).unwrap_or_default() }
+        } else {
+            String::new()
+        };
+        self.menu = None;
+        self.cmd = Some(CmdBar { edit: LineEdit::new(&text), mode, sel: 0, results: vec![], opened: Instant::now() });
+        self.build_results();
+    }
+
+    pub fn new_space(&mut self) {
+        let id = self.id();
+        let hue = HUES[self.spaces.len() % HUES.len()];
+        let n = self.spaces.len() + 1;
+        self.spaces.push(Space { id, name: format!("Space {n}"), hue, dark: false, pinned: vec![], today: vec![], active: None, jar: Arc::new(Mutex::new(CookieJar::default())), split: None, colors: vec![], intensity: 0.5, grain: 0.0 });
+        self.active_space = self.spaces.len() - 1;
+        let si = self.active_space;
+        self.rename = Some(Rename { target: RenameTarget::Space(si), edit: LineEdit::new(&format!("Space {n}")) });
+        self.toast("New Space created — each Space has its own profile (cookies)");
+        self.dirty_state = true;
+    }
+
+    pub fn switch_space(&mut self, i: usize) {
+        if i >= self.spaces.len() {
+            return;
+        }
+        self.active_space = i;
+        self.find = None;
+        self.peek = None;
+        if let Some(a) = self.space().active {
+            self.activate(a);
+        } else if let Some(t) = self.space().today.first().map(|t| t.id) {
+            self.activate(t);
+        }
+        self.dirty_state = true;
+    }
+
+    pub fn capture(&mut self, full: bool) {
+        let fonts = self.fonts.clone();
+        let (vw, vh) = self.view_size();
+        let Some(p) = self.active_page_mut() else { return };
+        p.ensure_layout(vw, &fonts);
+        let h = if full { p.content_height().min(16000.0).max(1.0) } else { vh };
+        let s = 2.0;
+        let Some(mut pm) = Pixmap::new((vw * s) as u32, (h * s) as u32) else { return };
+        let saved = p.scroll;
+        if full {
+            p.scroll = 0.0;
+        }
+        {
+            let mut cv = crate::gfx::Canvas::new(&mut pm, &fonts, s);
+            cv.clear(p.bg());
+            p.paint(&mut cv, h, None);
+        }
+        p.scroll = saved;
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let dir = std::path::PathBuf::from(home).join("Pictures").join("Drift Captures");
+        let _ = std::fs::create_dir_all(&dir);
+        let name = format!("Capture {}.png", now());
+        let path = dir.join(&name);
+        match pm.save_png(&path) {
+            Ok(_) => {
+                if let Some(c) = &mut self.clipboard {
+                    let _ = c.set_text(path.to_string_lossy().to_string());
+                }
+                self.downloads.insert(0, DownloadS { path: path.to_string_lossy().to_string(), url: "capture".into(), time: now(), bytes: 0 });
+                self.toast(&format!("Capture saved to Pictures/Drift Captures/{name}"));
+            }
+            Err(e) => self.toast(&format!("Capture failed: {e}")),
+        }
+    }
+
+    /// Open a Little Drift window. An empty url opens it with the address bar focused,
+    /// like Little Arc's quick-lookup prompt.
+    pub fn open_little(&mut self, url: &str) {
+        let wid = self.id();
+        let blank = url.trim().is_empty();
+        let target = if blank { "drift://little".to_string() } else { self.input_to_url(url) };
+        let u = Url::parse(&target).unwrap_or_else(|| Url::parse("drift://little").unwrap());
+        let mut p = Page::new(u.clone());
+        let jar = self.jar();
+        self.start_load(&mut p, u, "GET", None, jar);
+        self.little.push(Little {
+            wid,
+            page: p,
+            w: 600.0,
+            h: 700.0,
+            scale: self.scale,
+            hits: vec![],
+            mouse: (0.0, 0.0),
+            hover_link: None,
+            back: vec![],
+            fwd: vec![],
+            edit: if blank { Some(LineEdit::new("")) } else { None },
+            on_top: false,
+            flash: None,
+        });
+        self.requests.push(Req::OpenLittle(wid));
+    }
+
+    /// Navigate a Little Drift window.
+    pub fn little_go(&mut self, idx: usize, u: Url, record: bool) {
+        if idx >= self.little.len() {
+            return;
+        }
+        let jar = self.jar();
+        if record {
+            let cur = self.little[idx].page.url.to_string();
+            if !cur.starts_with("drift://little") {
+                self.little[idx].back.push(cur);
+            }
+            self.little[idx].fwd.clear();
+        }
+        let mut p = std::mem::replace(&mut self.little[idx].page, Page::new(u.clone()));
+        self.start_load(&mut p, u, "GET", None, jar);
+        self.little[idx].page = p;
+        self.little[idx].edit = None;
+    }
+
+    /// Promote a Little Drift window into the main window as a tab in the current Space.
+    pub fn promote_little(&mut self, idx: usize) {
+        let l = self.little.remove(idx);
+        let wid = l.wid;
+        let id = self.id();
+        let mut t = Tab::new(id, &l.page.url.to_string());
+        t.title = l.page.title.clone();
+        t.favicon = l.page.favicon.clone();
+        if !l.page.url.to_string().starts_with("drift://little") {
+            t.page = Some(l.page);
+        }
+        t.back = l.back.iter().map(|u| (u.clone(), 0.0)).collect();
+        self.space_mut().today.insert(0, t);
+        self.activate(id);
+        self.requests.push(Req::CloseLittle(wid));
+        self.requests.push(Req::ShowMain);
+        self.toast("Moved from Little Drift");
+        self.dirty_state = true;
+    }
+
+    pub fn wants_animation(&self) -> bool {
+        let anim_page = |p: &Page| (p.target_scroll - p.scroll).abs() > 0.5;
+        if let Some(t) = self.active_tab() {
+            if let Some(p) = &t.page {
+                if anim_page(p) || p.loading {
+                    return true;
+                }
+            }
+        }
+        if let Some(s) = self.space().split {
+            for id in [s.a, s.b] {
+                if let Some(p) = self.tab(id).and_then(|t| t.page.as_ref()) {
+                    if anim_page(p) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(pk) = &self.peek {
+            if anim_page(&pk.page) || pk.opened.elapsed().as_secs_f32() < 0.25 || pk.page.loading {
+                return true;
+            }
+        }
+        if let Some(c) = &self.cmd {
+            if c.opened.elapsed().as_secs_f32() < 0.2 {
+                return true;
+            }
+        }
+        if let Some((_, t)) = &self.toast {
+            if t.elapsed().as_secs_f32() < 3.2 {
+                return true;
+            }
+        }
+        if self.perm_animating() {
+            return true;
+        }
+        let target = if !self.sidebar_visible && self.mouse.0 < 12.0 { 1.0 } else { 0.0 };
+        if (self.sidebar_reveal - target).abs() > 0.01 && !self.sidebar_visible {
+            return true;
+        }
+        self.little.iter().any(|l| anim_page(&l.page) || l.page.loading)
+    }
+}
+
+fn acronym(s: &str) -> String {
+    s.split_whitespace().filter_map(|w| w.chars().next()).collect()
+}

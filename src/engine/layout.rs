@@ -1,0 +1,1654 @@
+//! Layout: block, inline, table, flex → display list with absolute page coordinates.
+
+use super::dom::*;
+use super::style::*;
+use crate::gfx::{pick_font, FontId, Fonts};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct R {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+impl R {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> R {
+        R { x, y, w, h }
+    }
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+    fn shift(&mut self, dx: f32, dy: f32) {
+        self.x += dx;
+        self.y += dy;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Item {
+    Rect { r: R, color: Color, radius: f32 },
+    Border { r: R, w: [f32; 4], c: [Color; 4], radius: f32 },
+    Text { x: f32, y: f32, text: String, font: FontId, size: f32, color: Color, underline: bool, strike: bool, node: NodeId },
+    Image { r: R, src: String, radius: f32 },
+    Bullet { cx: f32, cy: f32, r: f32, color: Color, kind: u8 },
+    Check { r: R, checked: bool, radio: bool },
+    Caret { x: f32, y: f32, h: f32, node: NodeId },
+}
+
+impl Item {
+    fn shift(&mut self, dx: f32, dy: f32) {
+        match self {
+            Item::Rect { r, .. } | Item::Border { r, .. } | Item::Image { r, .. } | Item::Check { r, .. } => r.shift(dx, dy),
+            Item::Text { x, y, .. } | Item::Caret { x, y, .. } => {
+                *x += dx;
+                *y += dy;
+            }
+            Item::Bullet { cx, cy, .. } => {
+                *cx += dx;
+                *cy += dy;
+            }
+        }
+    }
+    pub fn bounds(&self) -> (f32, f32) {
+        // vertical extent for culling
+        match self {
+            Item::Rect { r, .. } | Item::Border { r, .. } | Item::Image { r, .. } | Item::Check { r, .. } => (r.y, r.y + r.h),
+            Item::Text { y, size, .. } => (y - size * 1.2, y + size * 0.5),
+            Item::Caret { y, h, .. } => (*y, y + h),
+            Item::Bullet { cy, r, .. } => (cy - r, cy + r),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputKind {
+    Text,
+    Password,
+    Checkbox,
+    Radio,
+    Submit,
+    Select,
+    TextArea,
+}
+
+#[derive(Default, Clone)]
+pub struct Output {
+    pub items: Vec<Item>,
+    pub links: Vec<(R, Rc<str>)>,
+    pub inputs: Vec<(R, NodeId, InputKind)>,
+    pub boxes: Vec<(R, NodeId)>,
+}
+
+#[derive(Clone, Copy)]
+struct Mark(usize, usize, usize, usize);
+
+impl Output {
+    fn mark(&self) -> Mark {
+        Mark(self.items.len(), self.links.len(), self.inputs.len(), self.boxes.len())
+    }
+    fn shift_from(&mut self, m: Mark, dx: f32, dy: f32) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        for i in &mut self.items[m.0..] {
+            i.shift(dx, dy);
+        }
+        for l in &mut self.links[m.1..] {
+            l.0.shift(dx, dy);
+        }
+        for l in &mut self.inputs[m.2..] {
+            l.0.shift(dx, dy);
+        }
+        for l in &mut self.boxes[m.3..] {
+            l.0.shift(dx, dy);
+        }
+    }
+    fn append(&mut self, mut o: Output, dx: f32, dy: f32) {
+        let m = self.mark();
+        self.items.append(&mut o.items);
+        self.links.append(&mut o.links);
+        self.inputs.append(&mut o.inputs);
+        self.boxes.append(&mut o.boxes);
+        self.shift_from(m, dx, dy);
+    }
+}
+
+pub struct FormState {
+    pub values: HashMap<NodeId, String>,
+    pub checked: HashMap<NodeId, bool>,
+    pub focused: Option<NodeId>,
+}
+
+pub struct LayoutResult {
+    pub out: Output,
+    pub height: f32,
+    pub width: f32,
+    pub bg: Color,
+}
+
+pub struct Layout<'a> {
+    pub doc: &'a Document,
+    pub styles: &'a [Arc<Style>],
+    pub fonts: &'a Fonts,
+    pub images: &'a HashMap<String, (u32, u32)>,
+    pub form: &'a FormState,
+    pub out: Output,
+    baseline_probe: Option<f32>,
+    intrinsic_cache: HashMap<(NodeId, bool), f32>,
+    depth: u32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WMode {
+    Fill,
+    Shrink,
+    Forced(f32),
+}
+
+// ---------- inline items ----------
+#[derive(Clone)]
+struct Deco {
+    bg: Color,
+    bw: [f32; 4],
+    bc: [Color; 4],
+    radius: f32,
+    pad_t: f32,
+    pad_b: f32,
+    asc: f32,
+    desc: f32,
+}
+
+enum AtomKind {
+    Image(String, f32),
+    Laid(Output),
+    Empty,
+}
+
+enum II {
+    Text { text: String, w: f32, font: FontId, size: f32, color: Color, under: bool, strike: bool, lh: f32, asc: f32, desc: f32, link: Option<Rc<str>>, node: NodeId, boxes: Rc<[usize]>, nowrap: bool },
+    Space { w: f32, lh: f32, boxes: Rc<[usize]>, link: Option<Rc<str>>, keep: bool },
+    Break { lh: f32 },
+    Atom { w: f32, h: f32, baseline: f32, kind: AtomKind, link: Option<Rc<str>>, boxes: Rc<[usize]>, node: NodeId, input: Option<InputKind> },
+    Edge { w: f32, boxes: Rc<[usize]> },
+}
+
+impl II {
+    fn width(&self) -> f32 {
+        match self {
+            II::Text { w, .. } | II::Space { w, .. } | II::Atom { w, .. } | II::Edge { w, .. } => *w,
+            II::Break { .. } => 0.0,
+        }
+    }
+}
+
+fn len_px(l: Len, base: f32) -> f32 {
+    l.resolve(base)
+}
+
+fn is_hidden(st: &Style) -> bool {
+    if st.display == Display::None {
+        return true;
+    }
+    if st.overflow_hidden {
+        if let Len::Px(w) = st.width {
+            if w <= 1.5 {
+                return true;
+            }
+        }
+        if let Len::Px(h) = st.height {
+            if h <= 1.5 {
+                return true;
+            }
+        }
+    }
+    if matches!(st.position, Position::Absolute | Position::Fixed) {
+        for o in [st.offsets[0], st.offsets[3], st.offsets[1]] {
+            if let Len::Px(v) = o {
+                if v < -500.0 {
+                    return true;
+                }
+            }
+        }
+    }
+    st.opacity <= 0.01
+}
+
+fn roman(mut n: usize, upper: bool) -> String {
+    let t = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")];
+    let mut s = String::new();
+    for (v, r) in t {
+        while n >= v {
+            s.push_str(r);
+            n -= v;
+        }
+    }
+    if upper { s.to_uppercase() } else { s }
+}
+
+impl<'a> Layout<'a> {
+    pub fn new(doc: &'a Document, styles: &'a [Arc<Style>], fonts: &'a Fonts, images: &'a HashMap<String, (u32, u32)>, form: &'a FormState) -> Self {
+        Layout { doc, styles, fonts, images, form, out: Output::default(), baseline_probe: None, intrinsic_cache: HashMap::new(), depth: 0 }
+    }
+
+    fn st(&self, n: NodeId) -> &Arc<Style> {
+        &self.styles[n]
+    }
+
+    pub fn run(mut self, width: f32) -> LayoutResult {
+        let html = self.doc.find_tag(0, "html").unwrap_or(0);
+        let body = self.doc.find_tag(0, "body");
+        // canvas background: html bg, else body bg
+        let mut bg = self.st(html).background;
+        if bg.is_transparent() {
+            if let Some(b) = body {
+                bg = self.st(b).background;
+            }
+        }
+        if bg.is_transparent() {
+            bg = Color::WHITE;
+        }
+        let (_, h) = self.block(html, 0.0, 0.0, width, WMode::Fill);
+        LayoutResult { out: self.out, height: h, width, bg }
+    }
+
+    fn element_children(&self, n: NodeId, out: &mut Vec<NodeId>) {
+        for &c in &self.doc.nodes[n].children {
+            match &self.doc.nodes[c].kind {
+                NodeKind::Element(_) => {
+                    let st = self.st(c);
+                    if st.display == Display::Contents {
+                        self.element_children(c, out);
+                    } else if !is_hidden(st) {
+                        out.push(c);
+                    }
+                }
+                NodeKind::Text(_) => out.push(c),
+                _ => {}
+            }
+        }
+    }
+
+    fn is_block_child(&self, n: NodeId) -> bool {
+        match &self.doc.nodes[n].kind {
+            NodeKind::Element(_) => {
+                let st = self.st(n);
+                st.display.is_block_level() || (st.float != Float::None && self.doc.tag(n) != "img") || (matches!(st.position, Position::Absolute | Position::Fixed) && st.display != Display::Inline)
+            }
+            _ => false,
+        }
+    }
+
+    fn text_is_blank(&self, n: NodeId) -> bool {
+        match &self.doc.nodes[n].kind {
+            NodeKind::Text(t) => t.chars().all(|c| c.is_whitespace() && c != '\u{a0}') && self.st(n).white_space != WhiteSpace::Pre,
+            _ => false,
+        }
+    }
+
+    /// Lay out a block-level box. (x,y) is the margin-box top-left. Returns (margin-box width, margin-box height).
+    fn block(&mut self, n: NodeId, x: f32, y: f32, cb_w: f32, mode: WMode) -> (f32, f32) {
+        self.depth += 1;
+        if self.depth > 120 {
+            self.depth -= 1;
+            return (0.0, 0.0);
+        }
+        let st = self.st(n).clone();
+        let ml = len_px(st.margin[3], cb_w);
+        let mr = len_px(st.margin[1], cb_w);
+        let mt = len_px(st.margin[0], cb_w);
+        let mb = len_px(st.margin[2], cb_w);
+        let pl = len_px(st.padding[3], cb_w);
+        let pr = len_px(st.padding[1], cb_w);
+        let pt = len_px(st.padding[0], cb_w);
+        let pb = len_px(st.padding[2], cb_w);
+        let [bt, br, bb, bl] = st.border_w;
+        let hpad = pl + pr + bl + br;
+        let tag = self.doc.tag(n).to_string();
+        let replaced = tag == "img";
+
+        let avail = (cb_w - ml - mr - hpad).max(0.0);
+        let mut w = match st.width.resolve_opt(cb_w) {
+            Some(v) => {
+                if st.border_box { (v - hpad).max(0.0) } else { v }
+            }
+            None => match mode {
+                WMode::Fill => avail,
+                WMode::Shrink => {
+                    let ic = self.intrinsic(n, true) - ml - mr - hpad;
+                    ic.min(avail).max(0.0)
+                }
+                WMode::Forced(fw) => (fw - ml - mr - hpad).max(0.0),
+            },
+        };
+        if replaced && st.width.is_auto() {
+            let (iw, _) = self.image_size(n, &st, avail);
+            w = iw;
+        }
+        if let WMode::Forced(fw) = mode {
+            if !st.width.is_auto() {
+                w = w.min((fw - ml - mr - hpad).max(0.0));
+            }
+        }
+        if let Some(mx) = st.max_width.resolve_opt(cb_w) {
+            let mx = if st.border_box { mx - hpad } else { mx };
+            w = w.min(mx.max(0.0));
+        }
+        if let Some(mn) = st.min_width.resolve_opt(cb_w) {
+            let mn = if st.border_box { mn - hpad } else { mn };
+            w = w.max(mn);
+        }
+        // auto margins centering
+        let mut ml = ml;
+        if mode == WMode::Fill || matches!(mode, WMode::Forced(_)) {
+            let space = cb_w - w - hpad - ml - mr;
+            if space > 0.5 {
+                let la = st.margin[3].is_auto();
+                let ra = st.margin[1].is_auto();
+                if la && ra {
+                    ml += space / 2.0;
+                } else if la {
+                    ml += space;
+                }
+            }
+        }
+        let bx = x + ml;
+        let by = y + mt;
+        let cx = bx + bl + pl;
+        let cy = by + bt + pt;
+        // reserve background
+        let bg_idx = self.out.items.len();
+        let has_bg = !st.background.is_transparent() || st.bg_image.is_some();
+        let has_border = bt + br + bb + bl > 0.0;
+        if has_bg {
+            self.out.items.push(Item::Rect { r: R::default(), color: st.background, radius: st.radius });
+        }
+        let border_idx = self.out.items.len();
+        if has_border {
+            self.out.items.push(Item::Rect { r: R::default(), color: Color::TRANSPARENT, radius: 0.0 });
+        }
+        let mark = self.out.mark();
+        let content_h = if replaced {
+            let (_, ih) = self.image_size(n, &st, w);
+            let h = st.height.resolve_opt(0.0).unwrap_or(ih * if st.width.is_auto() { 1.0 } else { w / self.image_size(n, &st, avail).0.max(1.0) });
+            let src = self.doc.element(n).and_then(|e| e.attr("src")).unwrap_or("").to_string();
+            self.out.items.push(Item::Image { r: R::new(cx, cy, w, h), src, radius: st.radius });
+            h
+        } else {
+            match st.display {
+                Display::Table => self.table(n, cx, cy, w, mode != WMode::Fill || st.width.is_auto()),
+                Display::Flex | Display::InlineFlex if !st.flex_column => self.flex_row(n, cx, cy, w),
+                Display::Flex | Display::InlineFlex => self.flex_column(n, cx, cy, w),
+                _ => self.block_contents(n, cx, cy, w),
+            }
+        };
+        let mut h = match st.height {
+            Len::Px(v) => {
+                if st.border_box { (v - pt - pb - bt - bb).max(0.0) } else { v }
+            }
+            _ => content_h,
+        };
+        if let Some(mn) = st.min_height.resolve_opt(0.0) {
+            let mn = if st.border_box { mn - pt - pb - bt - bb } else { mn };
+            h = h.max(mn);
+        }
+        if let Len::Px(mx) = st.max_height {
+            h = h.min(mx);
+        }
+        let bw = w + hpad;
+        let bh = h + pt + pb + bt + bb;
+        if has_bg {
+            self.out.items[bg_idx] = Item::Rect { r: R::new(bx, by, bw, bh), color: st.background, radius: st.radius };
+        }
+        if has_border {
+            self.out.items[border_idx] = Item::Border { r: R::new(bx, by, bw, bh), w: st.border_w, c: st.border_c, radius: st.radius };
+        }
+        // list marker
+        if st.display == Display::ListItem && st.list_style != ListStyle::None {
+            self.marker(n, &st, cx, cy);
+        }
+        if st.position == Position::Relative {
+            let dx = st.offsets[3].resolve_opt(cb_w).or(st.offsets[1].resolve_opt(cb_w).map(|v| -v)).unwrap_or(0.0);
+            let dy = st.offsets[0].resolve_opt(0.0).unwrap_or(0.0);
+            if dx != 0.0 || dy != 0.0 {
+                self.out.shift_from(Mark(bg_idx, mark.1, mark.2, mark.3), dx, dy);
+            }
+        }
+        if !st.visible {
+            for it in &mut self.out.items[bg_idx..] {
+                if let Item::Rect { color, .. } = it {
+                    *color = Color::TRANSPARENT;
+                }
+            }
+        }
+        if !matches!(tag.as_str(), "html" | "body") {
+            self.out.boxes.push((R::new(bx, by, bw, bh), n));
+        }
+        self.depth -= 1;
+        (ml + bw + mr, mt + bh + mb)
+    }
+
+    fn marker(&mut self, n: NodeId, st: &Style, cx: f32, cy: f32) {
+        let font = pick_font(st.family, 400, false);
+        let lh = st.line_height_px();
+        let asc = self.fonts.ascent(font, st.font_size);
+        let desc = self.fonts.descent(font, st.font_size);
+        let baseline = cy + (lh - (asc + desc)) / 2.0 + asc;
+        match st.list_style {
+            ListStyle::Disc | ListStyle::Circle | ListStyle::Square => {
+                let r = (st.font_size * 0.18).max(2.0);
+                let kind = match st.list_style { ListStyle::Disc => 0, ListStyle::Circle => 1, _ => 2 };
+                self.out.items.push(Item::Bullet { cx: cx - st.font_size * 0.8, cy: baseline - st.font_size * 0.32, r, color: st.color, kind });
+            }
+            ListStyle::None => {}
+            ls => {
+                // index among li siblings
+                let parent = self.doc.nodes[n].parent.unwrap_or(0);
+                let start = self.doc.element(parent).and_then(|e| e.attr("start")).and_then(|s| s.parse::<i64>().ok()).unwrap_or(1);
+                let idx = self.doc.nodes[parent].children.iter().filter(|&&c| self.doc.tag(c) == "li").position(|&c| c == n).unwrap_or(0) as i64;
+                let num = (start + idx).max(1) as usize;
+                let label = match ls {
+                    ListStyle::LowerAlpha => ((b'a' + ((num - 1) % 26) as u8) as char).to_string(),
+                    ListStyle::UpperAlpha => ((b'A' + ((num - 1) % 26) as u8) as char).to_string(),
+                    ListStyle::LowerRoman => roman(num, false),
+                    ListStyle::UpperRoman => roman(num, true),
+                    _ => num.to_string(),
+                } + ".";
+                let w = self.fonts.measure(font, st.font_size, &label);
+                self.out.items.push(Item::Text { x: cx - w - st.font_size * 0.4, y: baseline, text: label, font, size: st.font_size, color: st.color, underline: false, strike: false, node: n });
+            }
+        }
+    }
+
+    fn image_size(&self, n: NodeId, st: &Style, avail: f32) -> (f32, f32) {
+        let e = self.doc.element(n);
+        let src = e.and_then(|e| e.attr("src")).unwrap_or("");
+        let nat = self.images.get(src).map(|&(w, h)| (w as f32, h as f32));
+        let (nw, nh) = nat.unwrap_or((0.0, 0.0));
+        let cw = st.width.resolve_opt(avail);
+        let ch = st.height.resolve_opt(0.0);
+        let (mut w, mut h) = match (cw, ch) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, if nw > 0.0 { w * nh / nw } else { w.min(0.0) }),
+            (None, Some(h)) => (if nh > 0.0 { h * nw / nh } else { 0.0 }, h),
+            (None, None) => (nw, nh),
+        };
+        if let Some(mx) = st.max_width.resolve_opt(avail) {
+            if w > mx && w > 0.0 {
+                h *= mx / w;
+                w = mx;
+            }
+        }
+        if let Len::Px(mh) = st.max_height {
+            if h > mh && h > 0.0 {
+                w *= mh / h;
+                h = mh;
+            }
+        }
+        (w, h)
+    }
+
+    /// Lay out the children of a block container into content box at (x,y) with width w. Returns content height.
+    fn block_contents(&mut self, n: NodeId, x: f32, y: f32, w: f32) -> f32 {
+        let mut kids = vec![];
+        self.element_children(n, &mut kids);
+        let any_block = kids.iter().any(|&c| self.is_block_child(c));
+        if !any_block {
+            if kids.iter().all(|&c| self.text_is_blank(c)) {
+                return 0.0;
+            }
+            let st = self.st(n).clone();
+            return self.inline_layout(&kids, x, y, w, &st);
+        }
+        let parent_st = self.st(n).clone();
+        let mut cy = y;
+        let mut pending_margin = 0.0f32;
+        let mut run: Vec<NodeId> = vec![];
+        let mut i = 0;
+        while i <= kids.len() {
+            let flush = i == kids.len() || self.is_block_child(kids[i]);
+            if flush && !run.is_empty() {
+                if !run.iter().all(|&c| self.text_is_blank(c)) {
+                    cy += pending_margin;
+                    pending_margin = 0.0;
+                    let h = self.inline_layout(&run, x, cy, w, &parent_st);
+                    cy += h;
+                }
+                run.clear();
+            }
+            if i == kids.len() {
+                break;
+            }
+            let c = kids[i];
+            if !flush {
+                run.push(c);
+                i += 1;
+                continue;
+            }
+            let cst = self.st(c).clone();
+            if matches!(cst.position, Position::Absolute | Position::Fixed) {
+                let ox = cst.offsets[3].resolve_opt(w).unwrap_or(0.0);
+                let oy = cst.offsets[0].resolve_opt(0.0).unwrap_or(0.0);
+                let m = self.out.mark();
+                let mode = if cst.width.is_auto() { WMode::Shrink } else { WMode::Fill };
+                self.block(c, x, cy + pending_margin, w, mode);
+                self.out.shift_from(m, ox, oy);
+                i += 1;
+                continue;
+            }
+            if cst.float != Float::None {
+                // gather consecutive floats into a row
+                let mut floats = vec![];
+                while i < kids.len() && (self.st(kids[i]).float != Float::None || self.text_is_blank(kids[i])) {
+                    if !self.text_is_blank(kids[i]) {
+                        floats.push(kids[i]);
+                    }
+                    i += 1;
+                }
+                cy += pending_margin;
+                pending_margin = 0.0;
+                cy += self.float_row(&floats, x, cy, w);
+                continue;
+            }
+            let mt = len_px(cst.margin[0], w);
+            let mb = len_px(cst.margin[2], w);
+            // collapse adjacent vertical margins
+            let collapsed = pending_margin.max(mt) - mt;
+            let top = cy + collapsed;
+            let (_, h) = self.block(c, x, top, w, WMode::Fill);
+            cy = top + h - mb;
+            pending_margin = mb;
+            i += 1;
+        }
+        cy += pending_margin;
+        cy - y
+    }
+
+    fn float_row(&mut self, floats: &[NodeId], x: f32, y: f32, w: f32) -> f32 {
+        let mut left_x = x;
+        let mut right_x = x + w;
+        let mut row_y = y;
+        let mut row_h = 0.0f32;
+        for &f in floats {
+            let st = self.st(f).clone();
+            let fw = if st.width.is_auto() { self.intrinsic(f, true).min(w) } else { st.width.resolve(w) + len_px(st.margin[1], w) + len_px(st.margin[3], w) + if st.border_box { 0.0 } else { st.border_w[1] + st.border_w[3] + len_px(st.padding[1], w) + len_px(st.padding[3], w) } };
+            let fw = fw.min(w);
+            if right_x - left_x < fw - 0.5 && (left_x > x || right_x < x + w) {
+                row_y += row_h;
+                row_h = 0.0;
+                left_x = x;
+                right_x = x + w;
+            }
+            let px = if st.float == Float::Right { right_x - fw } else { left_x };
+            let (_, h) = self.block(f, px, row_y, fw, WMode::Forced(fw));
+            if st.float == Float::Right {
+                right_x -= fw;
+            } else {
+                left_x += fw;
+            }
+            row_h = row_h.max(h);
+        }
+        row_y + row_h - y
+    }
+
+    // ---------- inline formatting ----------
+    fn gather(&mut self, n: NodeId, items: &mut Vec<II>, decos: &mut Vec<Deco>, link: Option<Rc<str>>, boxes: Rc<[usize]>, avail: f32) {
+        match &self.doc.nodes[n].kind {
+            NodeKind::Text(t) => {
+                let st = self.st(n).clone();
+                let font = pick_font(st.family, st.font_weight, st.italic);
+                let size = st.font_size;
+                let lh = st.line_height_px();
+                let asc = self.fonts.ascent(font, size);
+                let desc = self.fonts.descent(font, size);
+                let color = if st.visible { st.color } else { Color::TRANSPARENT };
+                let under = st.underline || st.decoration_inherited.0;
+                let strike = st.line_through || st.decoration_inherited.1;
+                let mut text = match st.text_transform {
+                    TextTransform::Upper => t.to_uppercase(),
+                    TextTransform::Lower => t.to_lowercase(),
+                    TextTransform::Capitalize => {
+                        let mut s = String::new();
+                        let mut prev_ws = true;
+                        for c in t.chars() {
+                            if prev_ws { s.extend(c.to_uppercase()) } else { s.push(c) }
+                            prev_ws = c.is_whitespace();
+                        }
+                        s
+                    }
+                    TextTransform::None => t.clone(),
+                };
+                text = text.replace('\u{ad}', "").replace('\r', "");
+                let space_w = self.fonts.char_width(font, size, ' ') + st.letter_spacing;
+                let measure = |s: &str| self.fonts.measure(font, size, s) + st.letter_spacing * s.chars().count() as f32;
+                let mk = |s: String, w: f32, nowrap: bool| II::Text { text: s, w, font, size, color, under, strike, lh, asc, desc, link: link.clone(), node: n, boxes: boxes.clone(), nowrap };
+                match st.white_space {
+                    WhiteSpace::Normal | WhiteSpace::NoWrap => {
+                        let nowrap = st.white_space == WhiteSpace::NoWrap;
+                        let mut word = String::new();
+                        let push_space = |items: &mut Vec<II>| {
+                            if !matches!(items.last(), Some(II::Space { .. }) | None | Some(II::Break { .. })) {
+                                items.push(II::Space { w: space_w, lh, boxes: boxes.clone(), link: link.clone(), keep: nowrap });
+                            }
+                        };
+                        for c in text.chars() {
+                            if c.is_whitespace() && c != '\u{a0}' {
+                                if !word.is_empty() {
+                                    let w = measure(&word);
+                                    items.push(mk(std::mem::take(&mut word), w, nowrap));
+                                }
+                                push_space(items);
+                            } else {
+                                word.push(c);
+                            }
+                        }
+                        if !word.is_empty() {
+                            let w = measure(&word);
+                            items.push(mk(word, w, nowrap));
+                        }
+                    }
+                    WhiteSpace::Pre | WhiteSpace::PreWrap => {
+                        let wrap = st.white_space == WhiteSpace::PreWrap;
+                        let lines: Vec<&str> = text.split('\n').collect();
+                        for (li, line) in lines.iter().enumerate() {
+                            if li > 0 {
+                                items.push(II::Break { lh });
+                            }
+                            let line = line.replace('\t', "    ");
+                            if wrap {
+                                let mut first = true;
+                                for part in line.split(' ') {
+                                    if !first {
+                                        items.push(II::Space { w: space_w, lh, boxes: boxes.clone(), link: link.clone(), keep: true });
+                                    }
+                                    first = false;
+                                    if !part.is_empty() {
+                                        let w = measure(part);
+                                        items.push(mk(part.to_string(), w, false));
+                                    }
+                                }
+                            } else if !line.is_empty() {
+                                let w = measure(&line);
+                                items.push(mk(line, w, true));
+                            }
+                        }
+                    }
+                }
+            }
+            NodeKind::Element(e) => {
+                let st = self.st(n).clone();
+                if is_hidden(&st) {
+                    return;
+                }
+                let tag = e.tag.as_str();
+                let lh = st.line_height_px();
+                let link = if tag == "a" { e.attr("href").map(|h| Rc::from(h.trim())).or(link) } else { link };
+                if tag == "br" {
+                    items.push(II::Break { lh });
+                    return;
+                }
+                if tag == "img" {
+                    let (w, h) = self.image_size(n, &st, avail);
+                    if w <= 0.0 || h <= 0.0 {
+                        // alt text fallback
+                        if let Some(alt) = e.attr("alt") {
+                            if !alt.trim().is_empty() && !self.images.contains_key(e.attr("src").unwrap_or("")) {
+                                let font = pick_font(st.family, st.font_weight, true);
+                                let alt = alt.trim().to_string();
+                                let w = self.fonts.measure(font, st.font_size, &alt);
+                                items.push(II::Text { text: alt, w, font, size: st.font_size, color: Color::rgb(120, 120, 120), under: false, strike: false, lh, asc: self.fonts.ascent(font, st.font_size), desc: self.fonts.descent(font, st.font_size), link: link.clone(), node: n, boxes: boxes.clone(), nowrap: false });
+                            }
+                        }
+                        return;
+                    }
+                    let ml = len_px(st.margin[3], avail);
+                    let mr = len_px(st.margin[1], avail);
+                    let src = e.attr("src").unwrap_or("").to_string();
+                    if ml > 0.0 {
+                        items.push(II::Edge { w: ml, boxes: boxes.clone() });
+                    }
+                    items.push(II::Atom { w, h, baseline: h, kind: AtomKind::Image(src, st.radius), link, boxes: boxes.clone(), node: n, input: None });
+                    if mr > 0.0 {
+                        items.push(II::Edge { w: mr, boxes });
+                    }
+                    return;
+                }
+                if matches!(tag, "input" | "select" | "textarea") {
+                    self.form_control(n, e, &st, items, link, boxes, avail);
+                    return;
+                }
+                let atomic = matches!(st.display, Display::InlineBlock | Display::InlineFlex) || st.float != Float::None || tag == "button";
+                if atomic || st.display.is_block_level() {
+                    let mode = if st.display.is_block_level() && st.float == Float::None { WMode::Fill } else { WMode::Shrink };
+                    if mode == WMode::Fill {
+                        items.push(II::Break { lh: 0.0 });
+                    }
+                    let saved = std::mem::take(&mut self.out);
+                    let probe = self.baseline_probe.take();
+                    let (w, h) = self.block(n, 0.0, 0.0, avail, mode);
+                    let base = self.baseline_probe.unwrap_or(h);
+                    self.baseline_probe = probe;
+                    let sub = std::mem::replace(&mut self.out, saved);
+                    let input = if tag == "button" { Some(InputKind::Submit) } else { None };
+                    items.push(II::Atom { w, h, baseline: base.min(h), kind: AtomKind::Laid(sub), link, boxes: boxes.clone(), node: n, input });
+                    if mode == WMode::Fill {
+                        items.push(II::Break { lh: 0.0 });
+                    }
+                    return;
+                }
+                // plain inline element
+                let pl = len_px(st.padding[3], avail) + st.border_w[3] + len_px(st.margin[3], avail);
+                let pr = len_px(st.padding[1], avail) + st.border_w[1] + len_px(st.margin[1], avail);
+                let decorated = !st.background.is_transparent() || st.border_w.iter().any(|&b| b > 0.0);
+                let boxes = if decorated {
+                    let font = pick_font(st.family, st.font_weight, st.italic);
+                    decos.push(Deco {
+                        bg: st.background,
+                        bw: st.border_w,
+                        bc: st.border_c,
+                        radius: st.radius,
+                        pad_t: len_px(st.padding[0], avail) + st.border_w[0],
+                        pad_b: len_px(st.padding[2], avail) + st.border_w[2],
+                        asc: self.fonts.ascent(font, st.font_size),
+                        desc: self.fonts.descent(font, st.font_size),
+                    });
+                    let mut b: Vec<usize> = boxes.to_vec();
+                    b.push(decos.len() - 1);
+                    Rc::from(b)
+                } else {
+                    boxes
+                };
+                if pl > 0.0 {
+                    items.push(II::Edge { w: pl, boxes: boxes.clone() });
+                }
+                let kids: Vec<NodeId> = self.doc.nodes[n].children.clone();
+                for c in kids {
+                    self.gather(c, items, decos, link.clone(), boxes.clone(), avail);
+                }
+                if pr > 0.0 {
+                    items.push(II::Edge { w: pr, boxes });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn form_control(&mut self, n: NodeId, e: &Element, st: &Style, items: &mut Vec<II>, link: Option<Rc<str>>, boxes: Rc<[usize]>, avail: f32) {
+        let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
+        let tag = e.tag.as_str();
+        let kind = match (tag, ty.as_str()) {
+            ("select", _) => InputKind::Select,
+            ("textarea", _) => InputKind::TextArea,
+            (_, "checkbox") => InputKind::Checkbox,
+            (_, "radio") => InputKind::Radio,
+            (_, "submit" | "button" | "reset" | "image") => InputKind::Submit,
+            (_, "password") => InputKind::Password,
+            (_, "hidden") => return,
+            _ => InputKind::Text,
+        };
+        let font = pick_font(st.family, st.font_weight, st.italic);
+        let size = st.font_size;
+        let asc = self.fonts.ascent(font, size);
+        let desc = self.fonts.descent(font, size);
+        let pad = [len_px(st.padding[0], avail), len_px(st.padding[1], avail), len_px(st.padding[2], avail), len_px(st.padding[3], avail)];
+        let bw = st.border_w;
+        let mut o = Output::default();
+        let (w, h);
+        if matches!(kind, InputKind::Checkbox | InputKind::Radio) {
+            w = 14.0;
+            h = 14.0;
+            let checked = self.form.checked.get(&n).copied().unwrap_or(e.attr("checked").is_some());
+            o.items.push(Item::Check { r: R::new(0.0, 0.0, w, h), checked, radio: kind == InputKind::Radio });
+            o.inputs.push((R::new(0.0, 0.0, w, h), n, kind));
+            items.push(II::Edge { w: 3.0, boxes: boxes.clone() });
+            items.push(II::Atom { w, h, baseline: h - 1.0, kind: AtomKind::Laid(o), link, boxes: boxes.clone(), node: n, input: Some(kind) });
+            items.push(II::Edge { w: 3.0, boxes });
+            return;
+        }
+        let text: String;
+        let mut placeholder = false;
+        match kind {
+            InputKind::Submit => {
+                text = e.attr("value").map(|s| s.to_string()).unwrap_or_else(|| if ty == "reset" { "Reset".into() } else { "Submit".into() });
+            }
+            InputKind::Select => {
+                let opts: Vec<NodeId> = self.doc.find_all("option").into_iter().filter(|&o| self.doc.ancestors(o).any(|a| a == n)).collect();
+                let sel = self.form.values.get(&n).cloned().or_else(|| {
+                    let o = opts.iter().find(|&&o| self.doc.element(o).unwrap().attr("selected").is_some()).or(opts.first())?;
+                    Some(self.doc.text_content(*o).trim().to_string())
+                });
+                text = format!("{}  ▾", sel.unwrap_or_default());
+            }
+            _ => {
+                let v = self.form.values.get(&n).cloned().unwrap_or_else(|| if tag == "textarea" { self.doc.text_content(n) } else { e.attr("value").unwrap_or("").to_string() });
+                if v.is_empty() {
+                    placeholder = true;
+                    text = e.attr("placeholder").unwrap_or("").to_string();
+                } else if kind == InputKind::Password {
+                    text = "•".repeat(v.chars().count());
+                } else {
+                    text = v;
+                }
+            }
+        }
+        let tw = self.fonts.measure(font, size, &text);
+        let lh = (asc + desc) * 1.15;
+        let content_w = match st.width.resolve_opt(avail) {
+            Some(v) => if st.border_box { v - pad[1] - pad[3] - bw[1] - bw[3] } else { v },
+            None => match kind {
+                InputKind::Submit | InputKind::Select => tw,
+                InputKind::TextArea => e.attr("cols").and_then(|c| c.parse::<f32>().ok()).unwrap_or(30.0) * size * 0.6,
+                _ => e.attr("size").and_then(|c| c.parse::<f32>().ok()).map(|s| s * size * 0.55).unwrap_or(size * 13.0),
+            },
+        }
+        .min(avail - pad[1] - pad[3] - bw[1] - bw[3])
+        .max(8.0);
+        let content_h = match kind {
+            InputKind::TextArea => e.attr("rows").and_then(|c| c.parse::<f32>().ok()).unwrap_or(2.0) * lh,
+            _ => match st.height {
+                Len::Px(v) => if st.border_box { (v - pad[0] - pad[2] - bw[0] - bw[2]).max(lh) } else { v },
+                _ => lh,
+            },
+        };
+        w = content_w + pad[1] + pad[3] + bw[1] + bw[3];
+        h = content_h + pad[0] + pad[2] + bw[0] + bw[2];
+        let r = R::new(0.0, 0.0, w, h);
+        o.items.push(Item::Rect { r, color: st.background, radius: st.radius });
+        o.items.push(Item::Border { r, w: bw, c: st.border_c, radius: st.radius });
+        let focused = self.form.focused == Some(n);
+        if focused {
+            o.items.push(Item::Border { r: R::new(-2.0, -2.0, w + 4.0, h + 4.0), w: [2.0; 4], c: [Color::rgb(80, 120, 255); 4], radius: st.radius + 2.0 });
+        }
+        let tx = bw[3] + pad[3];
+        let base = bw[0] + pad[0] + (lh - (asc + desc)) / 2.0 + asc;
+        let shown = self.fonts.ellipsize(font, size, &text, content_w + 1.0);
+        let tx = if kind == InputKind::Submit { tx + (content_w - self.fonts.measure(font, size, &shown)).max(0.0) / 2.0 } else { tx };
+        let color = if placeholder { Color::rgb(140, 140, 140) } else { st.color };
+        let tw2 = self.fonts.measure(font, size, &shown);
+        o.items.push(Item::Text { x: tx, y: base, text: shown, font, size, color, underline: false, strike: false, node: n });
+        if focused && matches!(kind, InputKind::Text | InputKind::Password | InputKind::TextArea) {
+            let cx = if placeholder { tx } else { (tx + tw2).min(w - 2.0) };
+            o.items.push(Item::Caret { x: cx, y: base - asc, h: asc + desc, node: n });
+        }
+        o.inputs.push((r, n, kind));
+        let ml = len_px(st.margin[3], avail);
+        let mr = len_px(st.margin[1], avail);
+        if ml > 0.0 {
+            items.push(II::Edge { w: ml, boxes: boxes.clone() });
+        }
+        items.push(II::Atom { w, h, baseline: base + desc * 0.0, kind: AtomKind::Laid(o), link, boxes: boxes.clone(), node: n, input: Some(kind) });
+        if mr > 0.0 {
+            items.push(II::Edge { w: mr, boxes });
+        }
+    }
+
+    fn inline_layout(&mut self, nodes: &[NodeId], x: f32, y: f32, w: f32, cst: &Style) -> f32 {
+        let mut items = vec![];
+        let mut decos = vec![];
+        let empty: Rc<[usize]> = Rc::from(Vec::new());
+        // Link context from block-level <a> ancestors.
+        let anc_link: Option<Rc<str>> = nodes.first().and_then(|&n| {
+            self.doc.ancestors(n).find_map(|a| self.doc.element(a).filter(|e| e.tag == "a").and_then(|e| e.attr("href")).map(|h| Rc::from(h.trim())))
+        });
+        for &n in nodes {
+            self.gather(n, &mut items, &mut decos, anc_link.clone(), empty.clone(), w);
+        }
+        // strip leading/trailing spaces
+        while matches!(items.last(), Some(II::Space { keep: false, .. })) {
+            items.pop();
+        }
+        if items.is_empty() {
+            return 0.0;
+        }
+        let strut_font = pick_font(cst.family, cst.font_weight, cst.italic);
+        let s_asc = self.fonts.ascent(strut_font, cst.font_size);
+        let s_desc = self.fonts.descent(strut_font, cst.font_size);
+        let s_lh = cst.line_height_px();
+        let strut = (s_asc + (s_lh - s_asc - s_desc) / 2.0, s_lh - (s_asc + (s_lh - s_asc - s_desc) / 2.0));
+
+        // break into lines
+        let mut lines: Vec<Vec<(usize, f32)>> = vec![vec![]];
+        let mut line_breaks_lh: Vec<f32> = vec![0.0];
+        let mut cur_x = 0.0f32;
+        let mut pending_space: Option<(usize, f32)> = None;
+        let mut idx = 0;
+        let mut split_items: Vec<II> = vec![];
+        // Pre-split overly long words
+        for it in items.into_iter() {
+            if let II::Text { ref text, w: tw, nowrap: false, .. } = it {
+                if tw > w && w > 20.0 && text.chars().count() > 1 {
+                    if let II::Text { text, font, size, color, under, strike, lh, asc, desc, link, node, boxes, .. } = it {
+                        let mut chunk = String::new();
+                        let mut cw = 0.0;
+                        for c in text.chars() {
+                            let a = self.fonts.char_width(font, size, c);
+                            if cw + a > w && !chunk.is_empty() {
+                                split_items.push(II::Text { text: std::mem::take(&mut chunk), w: cw, font, size, color, under, strike, lh, asc, desc, link: link.clone(), node, boxes: boxes.clone(), nowrap: false });
+                                cw = 0.0;
+                            }
+                            chunk.push(c);
+                            cw += a;
+                        }
+                        if !chunk.is_empty() {
+                            split_items.push(II::Text { text: chunk, w: cw, font, size, color, under, strike, lh, asc, desc, link, node, boxes, nowrap: false });
+                        }
+                    }
+                    continue;
+                }
+            }
+            split_items.push(it);
+        }
+        let items = split_items;
+        let nowrap_container = cst.white_space == WhiteSpace::NoWrap || cst.white_space == WhiteSpace::Pre;
+        let mut prev_keep = false;
+        while idx < items.len() {
+            let it = &items[idx];
+            match it {
+                II::Break { lh } => {
+                    let l = lines.len() - 1;
+                    line_breaks_lh[l] = *lh;
+                    lines.push(vec![]);
+                    line_breaks_lh.push(0.0);
+                    cur_x = 0.0;
+                    pending_space = None;
+                }
+                II::Space { w: sw, keep, .. } => {
+                    if *keep {
+                        lines.last_mut().unwrap().push((idx, cur_x));
+                        cur_x += sw;
+                        prev_keep = true;
+                    } else if !lines.last().unwrap().is_empty() {
+                        pending_space = Some((idx, *sw));
+                    }
+                }
+                _ => {
+                    let iw = it.width();
+                    let ps = pending_space.map(|p| p.1).unwrap_or(0.0);
+                    let can_wrap = match it {
+                        II::Text { nowrap, .. } => !*nowrap && !nowrap_container,
+                        _ => !nowrap_container,
+                    } && !(prev_keep && pending_space.is_none() && matches!(it, II::Text { nowrap: true, .. }));
+                    // CSS break opportunities exist only at spaces (long words are pre-split above).
+                    let prev_split = matches!((items.get(idx.wrapping_sub(1)), it), (Some(II::Text { node: a, .. }), II::Text { node: b, .. }) if a == b);
+                    let break_ok = pending_space.is_some() || prev_keep || prev_split || matches!(items.get(idx.wrapping_sub(1)), Some(II::Atom { .. })) && matches!(it, II::Atom { .. });
+                    // width of the unbreakable run starting here
+                    let mut run_w = iw;
+                    if break_ok {
+                        let mut j = idx + 1;
+                        while j < items.len() {
+                            match &items[j] {
+                                II::Space { .. } | II::Break { .. } => break,
+                                II::Atom { .. } if matches!(it, II::Atom { .. }) => break,
+                                other => run_w += other.width(),
+                            }
+                            j += 1;
+                        }
+                    }
+                    if can_wrap && break_ok && cur_x + ps + run_w > w + 0.01 && !lines.last().unwrap().is_empty() {
+                        lines.push(vec![]);
+                        line_breaks_lh.push(0.0);
+                        cur_x = 0.0;
+                        pending_space = None;
+                    }
+                    if let Some((si, sw)) = pending_space.take() {
+                        lines.last_mut().unwrap().push((si, cur_x));
+                        cur_x += sw;
+                    }
+                    lines.last_mut().unwrap().push((idx, cur_x));
+                    cur_x += iw;
+                    prev_keep = false;
+                }
+            }
+            idx += 1;
+        }
+        // place lines
+        let mut ly = y;
+        for (li, line) in lines.iter().enumerate() {
+            let mut above = 0.0f32;
+            let mut below = 0.0f32;
+            let mut has_content = false;
+            for &(i, _) in line {
+                match &items[i] {
+                    II::Text { lh, asc, desc, .. } => {
+                        let half = (lh - (asc + desc)) / 2.0;
+                        above = above.max(asc + half);
+                        below = below.max(desc + half);
+                        has_content = true;
+                    }
+                    II::Atom { h, baseline, .. } => {
+                        above = above.max(*baseline);
+                        below = below.max(h - baseline);
+                        has_content = true;
+                    }
+                    II::Space { .. } | II::Edge { .. } => has_content = true,
+                    _ => {}
+                }
+            }
+            let line_has_text = line.iter().any(|&(i, _)| matches!(items[i], II::Text { .. } | II::Space { .. }));
+            if line_has_text || (!has_content && line_breaks_lh[li] > 0.0) {
+                above = above.max(strut.0);
+                below = below.max(strut.1);
+            }
+            if !has_content && line_breaks_lh[li] == 0.0 {
+                continue;
+            }
+            let lw = line
+                .iter()
+                .rev()
+                .find(|&&(i, _)| !matches!(items[i], II::Space { keep: false, .. }))
+                .map(|&(i, lx)| lx + items[i].width())
+                .unwrap_or(0.0);
+            let shift = match cst.text_align {
+                TextAlign::Left => 0.0,
+                TextAlign::Center => ((w - lw) / 2.0).max(0.0),
+                TextAlign::Right => (w - lw).max(0.0),
+            };
+            let baseline = ly + above;
+            if self.baseline_probe.is_none() {
+                self.baseline_probe = Some(baseline);
+            }
+            let line_h = above + below;
+            // decoration backgrounds
+            if !decos.is_empty() {
+                let mut ext: HashMap<usize, (f32, f32)> = HashMap::new();
+                for &(i, lx) in line {
+                    let (bx, iw) = match &items[i] {
+                        II::Text { boxes, w, .. } | II::Atom { boxes, w, .. } => (boxes, *w),
+                        II::Space { boxes, w, .. } => (boxes, *w),
+                        II::Edge { boxes, w } => (boxes, *w),
+                        _ => continue,
+                    };
+                    for &b in bx.iter() {
+                        let e = ext.entry(b).or_insert((f32::MAX, f32::MIN));
+                        e.0 = e.0.min(lx);
+                        e.1 = e.1.max(lx + iw);
+                    }
+                }
+                let mut keys: Vec<_> = ext.into_iter().collect();
+                keys.sort_by_key(|k| k.0);
+                for (b, (x0, x1)) in keys {
+                    let d = &decos[b];
+                    let r = R::new(x + shift + x0, baseline - d.asc - d.pad_t, x1 - x0, d.asc + d.desc + d.pad_t + d.pad_b);
+                    if !d.bg.is_transparent() {
+                        self.out.items.push(Item::Rect { r, color: d.bg, radius: d.radius });
+                    }
+                    if d.bw.iter().any(|&v| v > 0.0) {
+                        self.out.items.push(Item::Border { r, w: d.bw, c: d.bc, radius: d.radius });
+                    }
+                }
+            }
+            for &(i, lx) in line {
+                let ix = x + shift + lx;
+                match &items[i] {
+                    II::Text { text, w: tw, font, size, color, under, strike, link, node, .. } => {
+                        self.out.items.push(Item::Text { x: ix, y: baseline, text: text.clone(), font: *font, size: *size, color: *color, underline: *under, strike: *strike, node: *node });
+                        if let Some(l) = link {
+                            self.out.links.push((R::new(ix, ly, *tw, line_h), l.clone()));
+                        }
+                    }
+                    II::Space { w: sw, link, .. } => {
+                        if let Some(l) = link {
+                            self.out.links.push((R::new(ix, ly, *sw, line_h), l.clone()));
+                        }
+                    }
+                    II::Atom { w: aw, h, baseline: ab, kind, link, node, input, .. } => {
+                        let top = baseline - ab;
+                        match kind {
+                            AtomKind::Image(src, radius) => {
+                                self.out.items.push(Item::Image { r: R::new(ix, top, *aw, *h), src: src.clone(), radius: *radius });
+                                self.out.boxes.push((R::new(ix, top, *aw, *h), *node));
+                            }
+                            AtomKind::Laid(_) => {}
+                            AtomKind::Empty => {}
+                        }
+                        if let Some(l) = link {
+                            self.out.links.push((R::new(ix, top, *aw, *h), l.clone()));
+                        }
+                        if *input == Some(InputKind::Submit) {
+                            self.out.inputs.push((R::new(ix, top, *aw, *h), *node, InputKind::Submit));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // move laid-out atoms (need ownership) — done in second pass below
+            ly += line_h;
+        }
+        // Second pass to append laid-out sub outputs (requires moving out of items)
+        let mut items = items;
+        let mut ly2 = y;
+        for (li, line) in lines.iter().enumerate() {
+            let mut above = 0.0f32;
+            let mut below = 0.0f32;
+            let mut has_content = false;
+            for &(i, _) in line {
+                match &items[i] {
+                    II::Text { lh, asc, desc, .. } => {
+                        let half = (lh - (asc + desc)) / 2.0;
+                        above = above.max(asc + half);
+                        below = below.max(desc + half);
+                        has_content = true;
+                    }
+                    II::Atom { h, baseline, .. } => {
+                        above = above.max(*baseline);
+                        below = below.max(h - baseline);
+                        has_content = true;
+                    }
+                    II::Space { .. } | II::Edge { .. } => has_content = true,
+                    _ => {}
+                }
+            }
+            let line_has_text = line.iter().any(|&(i, _)| matches!(items[i], II::Text { .. } | II::Space { .. }));
+            if line_has_text || (!has_content && line_breaks_lh[li] > 0.0) {
+                above = above.max(strut.0);
+                below = below.max(strut.1);
+            }
+            if !has_content && line_breaks_lh[li] == 0.0 {
+                continue;
+            }
+            let lw = line
+                .iter()
+                .rev()
+                .find(|&&(i, _)| !matches!(items[i], II::Space { keep: false, .. }))
+                .map(|&(i, lx)| lx + items[i].width())
+                .unwrap_or(0.0);
+            let shift = match cst.text_align {
+                TextAlign::Left => 0.0,
+                TextAlign::Center => ((w - lw) / 2.0).max(0.0),
+                TextAlign::Right => (w - lw).max(0.0),
+            };
+            let baseline = ly2 + above;
+            for &(i, lx) in line {
+                if let II::Atom { kind, baseline: ab, .. } = &mut items[i] {
+                    if let AtomKind::Laid(_) = kind {
+                        let ab = *ab;
+                        let AtomKind::Laid(sub) = std::mem::replace(kind, AtomKind::Empty) else { unreachable!() };
+                        self.out.append(sub, x + shift + lx, baseline - ab);
+                    }
+                }
+            }
+            ly2 += above + below;
+        }
+        ly - y
+    }
+
+    // ---------- intrinsic sizes ----------
+    pub fn intrinsic(&mut self, n: NodeId, max: bool) -> f32 {
+        if let Some(v) = self.intrinsic_cache.get(&(n, max)) {
+            return *v;
+        }
+        self.depth += 1;
+        let v = if self.depth > 100 { 0.0 } else { self.intrinsic_inner(n, max) };
+        self.depth -= 1;
+        self.intrinsic_cache.insert((n, max), v);
+        v
+    }
+
+    fn intrinsic_inner(&mut self, n: NodeId, max: bool) -> f32 {
+        match &self.doc.nodes[n].kind {
+            NodeKind::Text(t) => {
+                let st = self.st(n).clone();
+                let font = pick_font(st.family, st.font_weight, st.italic);
+                let size = st.font_size;
+                let text = if st.text_transform == TextTransform::Upper { t.to_uppercase() } else { t.clone() };
+                let pre = matches!(st.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
+                if max || st.white_space == WhiteSpace::NoWrap || st.white_space == WhiteSpace::Pre {
+                    if pre {
+                        text.split('\n').map(|l| self.fonts.measure(font, size, &l.replace('\t', "    "))).fold(0.0, f32::max)
+                    } else {
+                        let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let lead = if text.starts_with(char::is_whitespace) { self.fonts.char_width(font, size, ' ') } else { 0.0 };
+                        let trail = if text.ends_with(char::is_whitespace) && !collapsed.is_empty() { self.fonts.char_width(font, size, ' ') } else { 0.0 };
+                        self.fonts.measure(font, size, &collapsed) + lead + trail + st.letter_spacing * collapsed.chars().count() as f32
+                    }
+                } else {
+                    text.split_whitespace().map(|wd| self.fonts.measure(font, size, wd)).fold(0.0, f32::max)
+                }
+            }
+            NodeKind::Element(e) => {
+                let st = self.st(n).clone();
+                if is_hidden(&st) {
+                    return 0.0;
+                }
+                let tag = e.tag.clone();
+                let hp = |l: Len| if let Len::Px(v) = l { v } else { 0.0 };
+                let edges = hp(st.margin[1]) + hp(st.margin[3]) + hp(st.padding[1]) + hp(st.padding[3]) + st.border_w[1] + st.border_w[3];
+                if let Len::Px(wv) = st.width {
+                    let inner = if st.border_box { wv } else { wv + hp(st.padding[1]) + hp(st.padding[3]) + st.border_w[1] + st.border_w[3] };
+                    return inner + hp(st.margin[1]) + hp(st.margin[3]);
+                }
+                if tag == "img" {
+                    let (w, _) = self.image_size(n, &st, 10000.0);
+                    return if !max && matches!(st.max_width, Len::Percent(_)) { 0.0f32.max(w.min(50.0)) } else { w } + edges;
+                }
+                if matches!(tag.as_str(), "input" | "select" | "textarea") {
+                    let mut items = vec![];
+                    let mut decos = vec![];
+                    self.gather(n, &mut items, &mut decos, None, Rc::from(Vec::new()), 10000.0);
+                    return items.iter().map(|i| i.width()).sum();
+                }
+                let mut kids = vec![];
+                self.element_children(n, &mut kids);
+                let mut result;
+                match st.display {
+                    Display::Table | Display::TableRowGroup => {
+                        // sum of cell widths across a row, max across rows
+                        result = 0.0;
+                        for r in self.table_rows(n) {
+                            let cells = self.row_cells(r);
+                            let s: f32 = cells.iter().map(|&c| self.intrinsic(c, max)).sum();
+                            result = f32::max(result, s + 2.0 * (cells.len() as f32 + 1.0));
+                        }
+                    }
+                    Display::Flex | Display::InlineFlex if !st.flex_column && (max || !st.flex_wrap) => {
+                        let ws: Vec<f32> = kids.iter().map(|&c| self.intrinsic(c, max)).collect();
+                        result = if max { ws.iter().sum::<f32>() + st.gap * (ws.len().saturating_sub(1)) as f32 } else { ws.iter().cloned().fold(0.0, f32::max) };
+                    }
+                    _ => {
+                        let any_block = kids.iter().any(|&c| self.is_block_child(c));
+                        if max && !any_block {
+                            // inline run: sum, splitting at <br>
+                            let mut best = 0.0f32;
+                            let mut cur = 0.0f32;
+                            self.inline_max(&kids, &mut cur, &mut best);
+                            result = best.max(cur);
+                        } else if max {
+                            result = 0.0;
+                            let mut run = 0.0f32;
+                            for &c in &kids {
+                                if self.is_block_child(c) {
+                                    result = result.max(run);
+                                    run = 0.0;
+                                    result = result.max(self.intrinsic(c, true));
+                                } else {
+                                    run += self.intrinsic(c, true);
+                                }
+                            }
+                            result = result.max(run);
+                        } else {
+                            result = kids.iter().map(|&c| self.intrinsic(c, false)).fold(0.0, f32::max);
+                        }
+                    }
+                }
+                if let Some(mx) = st.max_width.resolve_opt(f32::MAX) {
+                    if let Len::Px(_) = st.max_width {
+                        result = result.min(mx);
+                    }
+                }
+                if let Len::Px(mn) = st.min_width {
+                    result = result.max(mn);
+                }
+                result + edges
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn inline_max(&mut self, kids: &[NodeId], cur: &mut f32, best: &mut f32) {
+        for &c in kids {
+            if self.doc.tag(c) == "br" {
+                *best = best.max(*cur);
+                *cur = 0.0;
+                continue;
+            }
+            let is_plain_inline = matches!(self.doc.nodes[c].kind, NodeKind::Element(_)) && self.st(c).display == Display::Inline && !matches!(self.doc.tag(c), "img" | "input" | "select" | "textarea" | "button");
+            if is_plain_inline {
+                let st = self.st(c).clone();
+                let hp = |l: Len| if let Len::Px(v) = l { v } else { 0.0 };
+                *cur += hp(st.padding[1]) + hp(st.padding[3]) + hp(st.margin[1]) + hp(st.margin[3]) + st.border_w[1] + st.border_w[3];
+                let mut gk = vec![];
+                self.element_children(c, &mut gk);
+                self.inline_max(&gk, cur, best);
+            } else {
+                *cur += self.intrinsic(c, true);
+            }
+        }
+    }
+
+    // ---------- tables ----------
+    fn table_rows(&self, n: NodeId) -> Vec<NodeId> {
+        let mut rows = vec![];
+        let mut kids = vec![];
+        self.element_children(n, &mut kids);
+        for c in kids {
+            if self.doc.element(c).is_none() {
+                continue;
+            }
+            match self.st(c).display {
+                Display::TableRow => rows.push(c),
+                Display::TableRowGroup => rows.extend(self.table_rows(c)),
+                _ => {}
+            }
+        }
+        rows
+    }
+    fn row_cells(&self, r: NodeId) -> Vec<NodeId> {
+        let mut kids = vec![];
+        self.element_children(r, &mut kids);
+        kids.into_iter().filter(|&c| self.doc.element(c).is_some()).collect()
+    }
+
+    fn table(&mut self, n: NodeId, x: f32, y: f32, w: f32, auto_w: bool) -> f32 {
+        let rows = self.table_rows(n);
+        let e = self.doc.element(n).unwrap();
+        let spacing = if self.st(n).collapse { 0.0 } else { e.attr("cellspacing").and_then(|s| s.parse::<f32>().ok()).unwrap_or(2.0) };
+        let cellpad = e.attr("cellpadding").and_then(|s| s.parse::<f32>().ok());
+        let mut grid: Vec<Vec<(NodeId, usize)>> = vec![];
+        let mut ncols = 0;
+        for &r in &rows {
+            let cells: Vec<(NodeId, usize)> = self
+                .row_cells(r)
+                .into_iter()
+                .map(|c| (c, self.doc.element(c).and_then(|e| e.attr("colspan")).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).clamp(1, 50)))
+                .collect();
+            ncols = ncols.max(cells.iter().map(|c| c.1).sum());
+            grid.push(cells);
+        }
+        // caption & other non-row children
+        let mut cy = y;
+        let mut kids = vec![];
+        self.element_children(n, &mut kids);
+        for c in kids {
+            if self.doc.element(c).is_some() && self.st(c).display == Display::Block {
+                let (_, h) = self.block(c, x, cy, w, WMode::Fill);
+                cy += h;
+            }
+        }
+        if ncols == 0 {
+            return cy - y;
+        }
+        let mut cmin = vec![0.0f32; ncols];
+        let mut cmax = vec![0.0f32; ncols];
+        let mut fixed = vec![None::<f32>; ncols];
+        let pad_extra = cellpad.map(|p| 2.0 * p).unwrap_or(0.0);
+        for row in &grid {
+            let mut col = 0;
+            for &(c, span) in row {
+                if col >= ncols {
+                    break;
+                }
+                let mn = self.intrinsic(c, false) + pad_extra;
+                let mx = self.intrinsic(c, true) + pad_extra;
+                if span == 1 {
+                    cmin[col] = cmin[col].max(mn);
+                    cmax[col] = cmax[col].max(mx);
+                    match self.st(c).width {
+                        Len::Px(v) => fixed[col] = Some(fixed[col].unwrap_or(0.0).max(v)),
+                        Len::Percent(p) => fixed[col] = Some(fixed[col].unwrap_or(0.0).max(w * p / 100.0)),
+                        _ => {}
+                    }
+                } else {
+                    let end = (col + span).min(ncols);
+                    let cur_min: f32 = cmin[col..end].iter().sum();
+                    let cur_max: f32 = cmax[col..end].iter().sum();
+                    let k = (end - col) as f32;
+                    if mn > cur_min {
+                        for v in &mut cmin[col..end] {
+                            *v += (mn - cur_min) / k;
+                        }
+                    }
+                    if mx > cur_max {
+                        for v in &mut cmax[col..end] {
+                            *v += (mx - cur_max) / k;
+                        }
+                    }
+                }
+                col += span;
+            }
+        }
+        for i in 0..ncols {
+            if let Some(f) = fixed[i] {
+                cmax[i] = f.max(cmin[i]);
+            }
+            cmax[i] = cmax[i].max(cmin[i]);
+        }
+        let avail = w - spacing * (ncols as f32 + 1.0);
+        let smin: f32 = cmin.iter().sum();
+        let smax: f32 = cmax.iter().sum();
+        let mut cols: Vec<f32> = if smax <= avail {
+            if auto_w {
+                cmax.clone()
+            } else {
+                // stretch to fill
+                let extra = avail - smax;
+                let tot = smax.max(1.0);
+                cmax.iter().map(|v| v + extra * v / tot).collect()
+            }
+        } else if smin >= avail {
+            cmin.clone()
+        } else {
+            let t = (avail - smin) / (smax - smin).max(1.0);
+            (0..ncols).map(|i| cmin[i] + (cmax[i] - cmin[i]) * t).collect()
+        };
+        if cols.iter().all(|&c| c == 0.0) {
+            cols = vec![avail / ncols as f32; ncols];
+        }
+        cy += spacing;
+        for row in &grid {
+            let row_mark = self.out.items.len();
+            let mut cx = x + spacing;
+            let mut col = 0;
+            let mut cells_info = vec![];
+            for &(c, span) in row {
+                if col >= ncols {
+                    break;
+                }
+                let end = (col + span).min(ncols);
+                let cw: f32 = cols[col..end].iter().sum::<f32>() + spacing * (end - col - 1) as f32;
+                let m = self.out.mark();
+                let (_, h) = self.cell(c, cx, cy, cw, cellpad);
+                cells_info.push((c, m, h, cx, cw));
+                cx += cw + spacing;
+                col = end;
+            }
+            let row_h = cells_info.iter().map(|c| c.2).fold(0.0, f32::max);
+            // row background
+            if let Some(&r) = rows.get(grid.iter().position(|g| std::ptr::eq(g, row)).unwrap_or(0)) {
+                let rbg = self.st(r).background;
+                if !rbg.is_transparent() {
+                    self.out.items.insert(row_mark, Item::Rect { r: R::new(x, cy, w, row_h), color: rbg, radius: 0.0 });
+                    for ci in &mut cells_info {
+                        ci.1 .0 += 1;
+                    }
+                }
+            }
+            for (c, m, h, cx, cw) in cells_info {
+                // stretch cell background/border to row height
+                let st = self.st(c).clone();
+                if h < row_h {
+                    if st.vertical_middle {
+                        let dy = (row_h - h) / 2.0;
+                        let skip = (!st.background.is_transparent()) as usize + (st.border_w.iter().any(|&b| b > 0.0)) as usize;
+                        self.out.shift_from(Mark(m.0 + skip, m.1, m.2, m.3), 0.0, dy);
+                    }
+                    let mut k = m.0;
+                    if !st.background.is_transparent() {
+                        if let Some(Item::Rect { r, .. }) = self.out.items.get_mut(k) {
+                            *r = R::new(cx, cy, cw, row_h);
+                        }
+                        k += 1;
+                    }
+                    if st.border_w.iter().any(|&b| b > 0.0) {
+                        if let Some(Item::Border { r, .. }) = self.out.items.get_mut(k) {
+                            *r = R::new(cx, cy, cw, row_h);
+                        }
+                    }
+                }
+            }
+            cy += row_h + spacing;
+        }
+        cy - y
+    }
+
+    fn cell(&mut self, c: NodeId, x: f32, y: f32, w: f32, cellpad: Option<f32>) -> (f32, f32) {
+        if let Some(p) = cellpad {
+            // emulate cellpadding by temporarily wrapping
+            let st = self.st(c).clone();
+            if st.padding.iter().all(|&l| l == Len::Px(0.0) || l == Len::Px(1.0) || l == Len::Px(2.0) || l == Len::Px(4.0)) {
+                let m = self.out.mark();
+                let (bw, bh) = self.block(c, x + p, y + p, w - 2.0 * p, WMode::Forced(w - 2.0 * p));
+                // background should cover padding area
+                if let Some(Item::Rect { r, .. }) = self.out.items.get_mut(m.0) {
+                    if !st.background.is_transparent() {
+                        *r = R::new(x, y, w, bh + 2.0 * p);
+                    }
+                }
+                return (bw + 2.0 * p, bh + 2.0 * p);
+            }
+        }
+        self.block(c, x, y, w, WMode::Forced(w))
+    }
+
+    // ---------- flex ----------
+    fn flex_row(&mut self, n: NodeId, x: f32, y: f32, w: f32) -> f32 {
+        let st = self.st(n).clone();
+        let mut kids = vec![];
+        self.element_children(n, &mut kids);
+        let kids: Vec<NodeId> = kids.into_iter().filter(|&c| !self.text_is_blank(c)).collect();
+        // text children become anonymous items: lay them out inline
+        let gap = st.gap;
+        let mut bases = vec![];
+        for &c in &kids {
+            let b = if self.doc.element(c).is_some() {
+                let cs = self.st(c).clone();
+                match cs.width {
+                    Len::Px(_) | Len::Percent(_) => {
+                        let inner = cs.width.resolve(w);
+                        let hp = len_px(cs.padding[1], w) + len_px(cs.padding[3], w) + cs.border_w[1] + cs.border_w[3];
+                        (if cs.border_box { inner } else { inner + hp }) + len_px(cs.margin[1], w) + len_px(cs.margin[3], w)
+                    }
+                    Len::Auto => self.intrinsic(c, true),
+                }
+            } else {
+                self.intrinsic(c, true)
+            };
+            let mn = if self.doc.element(c).is_some() { self.intrinsic(c, false) } else { 0.0 };
+            let grow = if self.doc.element(c).is_some() { self.st(c).flex_grow } else { 0.0 };
+            bases.push((b, mn.min(b), grow));
+        }
+        // split into lines
+        let mut lines: Vec<Vec<usize>> = vec![vec![]];
+        let mut acc = 0.0;
+        for (i, b) in bases.iter().enumerate() {
+            let add = if lines.last().unwrap().is_empty() { b.0 } else { b.0 + gap };
+            if st.flex_wrap && acc + add > w + 0.5 && !lines.last().unwrap().is_empty() {
+                lines.push(vec![]);
+                acc = b.0;
+            } else {
+                acc += add;
+            }
+            lines.last_mut().unwrap().push(i);
+        }
+        let mut cy = y;
+        for (li, line) in lines.iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let total_gap = gap * (line.len() - 1) as f32;
+            let mut widths: Vec<f32> = line.iter().map(|&i| bases[i].0).collect();
+            let sum: f32 = widths.iter().sum::<f32>() + total_gap;
+            if sum > w {
+                // shrink proportionally down to min-content
+                let over = sum - w;
+                let shrinkable: f32 = line.iter().map(|&i| (bases[i].0 - bases[i].1).max(0.0)).sum();
+                if shrinkable > 0.0 {
+                    let k = (over / shrinkable).min(1.0);
+                    for (j, &i) in line.iter().enumerate() {
+                        widths[j] -= (bases[i].0 - bases[i].1).max(0.0) * k;
+                    }
+                }
+            } else {
+                let grow: f32 = line.iter().map(|&i| bases[i].2).sum();
+                if grow > 0.0 {
+                    let free = w - sum;
+                    for (j, &i) in line.iter().enumerate() {
+                        widths[j] += free * bases[i].2 / grow;
+                    }
+                }
+            }
+            let used: f32 = widths.iter().sum::<f32>() + total_gap;
+            let free = (w - used).max(0.0);
+            let k = line.len() as f32;
+            let (mut cx, between) = match st.justify {
+                Justify::Start => (x, gap),
+                Justify::End => (x + free, gap),
+                Justify::Center => (x + free / 2.0, gap),
+                Justify::SpaceBetween => (x, gap + if k > 1.0 { free / (k - 1.0) } else { 0.0 }),
+                Justify::SpaceAround => (x + free / k / 2.0, gap + free / k),
+                Justify::SpaceEvenly => (x + free / (k + 1.0), gap + free / (k + 1.0)),
+            };
+            let mut placed = vec![];
+            for (j, &i) in line.iter().enumerate() {
+                let c = kids[i];
+                let m = self.out.mark();
+                let h = if self.doc.element(c).is_some() && self.st(c).display != Display::Inline {
+                    self.block(c, cx, cy, widths[j], WMode::Forced(widths[j])).1
+                } else {
+                    self.inline_layout(&[c], cx, cy, widths[j] + 1.0, &st)
+                };
+                placed.push((m, h));
+                cx += widths[j] + between;
+            }
+            let line_h = placed.iter().map(|p| p.1).fold(0.0, f32::max);
+            let line_h = if lines.len() == 1 && li == 0 { match st.height { Len::Px(hh) if st.align_items == Align::Center => line_h.max(hh - len_px(st.padding[0], w) - len_px(st.padding[2], w)), _ => line_h } } else { line_h };
+            for (m, h) in placed {
+                let dy = match st.align_items {
+                    Align::Center => (line_h - h) / 2.0,
+                    Align::End => line_h - h,
+                    _ => 0.0,
+                };
+                if dy > 0.0 {
+                    self.out.shift_from(m, 0.0, dy);
+                } else if st.align_items == Align::Stretch && h < line_h {
+                    // stretch background + border of the item
+                    for k in m.0..(m.0 + 2).min(self.out.items.len()) {
+                        match self.out.items.get_mut(k) {
+                            Some(Item::Rect { r, .. }) | Some(Item::Border { r, .. }) if (r.y - cy).abs() < 50.0 && (r.h - h).abs() < 60.0 => {
+                                r.h += line_h - h;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            cy += line_h + if li + 1 < lines.len() { gap } else { 0.0 };
+        }
+        cy - y
+    }
+
+    fn flex_column(&mut self, n: NodeId, x: f32, y: f32, w: f32) -> f32 {
+        let st = self.st(n).clone();
+        let mut kids = vec![];
+        self.element_children(n, &mut kids);
+        let mut cy = y;
+        let mut first = true;
+        for c in kids {
+            if self.text_is_blank(c) {
+                continue;
+            }
+            if !first {
+                cy += st.gap;
+            }
+            first = false;
+            if self.doc.element(c).is_none() || self.st(c).display == Display::Inline && !matches!(self.doc.tag(c), "img" | "input" | "button" | "select") {
+                cy += self.inline_layout(&[c], x, cy, w, &st);
+                continue;
+            }
+            let mode = if st.align_items == Align::Stretch { WMode::Fill } else { WMode::Shrink };
+            let m = self.out.mark();
+            let (bw, h) = self.block(c, x, cy, w, mode);
+            if mode == WMode::Shrink {
+                let dx = match st.align_items {
+                    Align::Center => (w - bw) / 2.0,
+                    Align::End => w - bw,
+                    _ => 0.0,
+                };
+                self.out.shift_from(m, dx.max(0.0), 0.0);
+            }
+            cy += h;
+        }
+        cy - y
+    }
+}

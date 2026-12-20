@@ -1,0 +1,1095 @@
+//! JavaScript for Drift, built on Boa (an independent JavaScript engine written in Rust).
+//!
+//! Each page with scripts gets its own JS thread that owns a Boa `Context` and a working
+//! copy of the page's DOM. Scripts mutate that copy through a small set of native
+//! operations (`__n.*`, see `prelude.js` for the Web APIs built on top). Whenever the DOM
+//! changes the thread sends a fresh snapshot back to the page, which restyles and lays
+//! it out again. Clicks, typing and form submits are delivered to the thread as events.
+
+use crate::engine::css;
+use crate::engine::dom::{Document, Element, NodeId, NodeKind};
+use crate::net::{self, Jar, Url};
+use crate::page::{LoadKind, LoadMsg, Waker};
+use boa_engine::object::builtins::JsArray;
+use boa_engine::object::ObjectInitializer;
+use boa_engine::property::Attribute;
+use boa_engine::{Context, JsArgs, JsResult, JsString, JsValue, NativeFunction, Source};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const PRELUDE: &str = include_str!("prelude.js");
+
+/// Layout facts the page shares with its script thread.
+#[derive(Default)]
+pub struct Shared {
+    pub rects: HashMap<NodeId, (f32, f32, f32, f32)>,
+    pub vw: f32,
+    pub vh: f32,
+    /// (node id or -2 for window, event type) pairs with listeners.
+    pub listeners: HashSet<(i64, String)>,
+}
+
+/// What the page holds to talk to its script thread.
+#[derive(Clone)]
+pub struct JsHandle {
+    pub tx: Sender<JsIn>,
+    pub shared: Arc<Mutex<Shared>>,
+}
+
+pub enum JsIn {
+    Event {
+        node: i64,
+        ty: String,
+        init: String,
+        values: HashMap<NodeId, String>,
+        checked: HashMap<NodeId, bool>,
+        focused: Option<NodeId>,
+        reply: Option<Sender<bool>>,
+    },
+    /// Run code in the page (javascript: URLs).
+    Eval(String),
+    /// Settle a pending promise created by a request to the browser (JSON value).
+    Resolve { id: u32, value: String },
+}
+
+/// Things scripts ask the browser to do.
+#[derive(Clone, Debug)]
+pub enum JsAction {
+    Nav(String),
+    Open(String),
+    SetUrl(String),
+    Hist(i32),
+    Clip(String),
+    Log(String, String),
+    Focus(NodeId),
+    Scroll(NodeId),
+    Submit(NodeId),
+    /// A script asks for a permission; answer with `JsIn::Resolve { id, .. }`.
+    PermRequest { key: String, id: u32 },
+    /// A permitted notification.
+    Notify { title: String, body: String },
+    /// Read the clipboard for a permitted page; answer with `JsIn::Resolve`.
+    ClipRead { id: u32 },
+    Fullscreen(bool),
+    /// window.open; `gesture` = during a click/keypress.
+    Popup { url: String, gesture: bool },
+}
+
+impl JsHandle {
+    /// Does anything on the path from `node` up to the window listen for `ty`?
+    pub fn listens(&self, doc: &Document, node: NodeId, ty: &str) -> bool {
+        let s = self.shared.lock().unwrap();
+        let on = format!("on{ty}");
+        std::iter::once(node).chain(doc.ancestors(node)).any(|n| s.listeners.contains(&(n as i64, ty.to_string())) || doc.element(n).map(|e| e.attr(&on).is_some()).unwrap_or(false))
+            || s.listeners.contains(&(-2, ty.to_string()))
+    }
+}
+
+struct St {
+    doc: Document,
+    dirty: bool,
+    url: Url,
+    jar: Option<Jar>,
+    shared: Arc<Mutex<Shared>>,
+    actions: Vec<JsAction>,
+    current_script: Option<NodeId>,
+    write_after: Option<NodeId>,
+    ready: &'static str,
+    start: Instant,
+    local: HashMap<String, String>,
+    local_path: std::path::PathBuf,
+    session: HashMap<String, String>,
+    values: HashMap<NodeId, String>,
+    checked: HashMap<NodeId, bool>,
+    form_dirty: bool,
+    focused: Option<NodeId>,
+    css_sig: String,
+    css_cache: HashMap<String, String>,
+    seen_imgs: HashSet<String>,
+    policy: crate::perms::Policy,
+    /// Transient user activation (Chrome keeps it for 5 s after a click or key press).
+    activation: Option<Instant>,
+    images: bool,
+}
+
+fn has_gesture(st: &St) -> bool {
+    st.activation.map(|t| t.elapsed() < Duration::from_secs(5)).unwrap_or(false)
+}
+
+thread_local! {
+    static ST: RefCell<Option<St>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut St) -> R) -> R {
+    ST.with(|s| f(s.borrow_mut().as_mut().expect("js state")))
+}
+
+// ---------------- argument helpers ----------------
+fn s(a: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<String> {
+    let v = a.get_or_undefined(i);
+    if v.is_null_or_undefined() {
+        return Ok(String::new());
+    }
+    Ok(v.to_string(ctx)?.to_std_string_escaped())
+}
+fn n(a: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<i64> {
+    Ok(a.get_or_undefined(i).to_number(ctx)? as i64)
+}
+fn id(a: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<Option<NodeId>> {
+    let v = n(a, i, ctx)?;
+    Ok(with(|st| if v >= 0 && (v as usize) < st.doc.nodes.len() { Some(v as usize) } else { None }))
+}
+fn jstr(s: &str) -> JsValue {
+    JsValue::from(JsString::from(s))
+}
+fn ids(v: Vec<NodeId>, ctx: &mut Context) -> JsValue {
+    JsArray::from_iter(v.into_iter().map(|i| JsValue::from(i as f64)), ctx).into()
+}
+fn strs(v: Vec<String>, ctx: &mut Context) -> JsValue {
+    JsArray::from_iter(v.into_iter().map(|s| jstr(&s)), ctx).into()
+}
+
+fn sel_matches(doc: &Document, node: NodeId, sel: &str) -> bool {
+    css::split_top(sel, ',').iter().any(|p| css::parse_selector(p.trim()).map(|s| css::selector_matches(doc, node, &s)).unwrap_or(false))
+}
+fn descendants(doc: &Document, root: NodeId) -> Vec<NodeId> {
+    let mut out = vec![];
+    let mut stack: Vec<NodeId> = doc.nodes[root].children.iter().rev().copied().collect();
+    while let Some(x) = stack.pop() {
+        if doc.element(x).is_some() {
+            out.push(x);
+        }
+        for &c in doc.nodes[x].children.iter().rev() {
+            stack.push(c);
+        }
+    }
+    out
+}
+
+// ---------------- natives ----------------
+macro_rules! native {
+    ($name:ident, |$a:ident, $ctx:ident| $body:block) => {
+        fn $name(_this: &JsValue, $a: &[JsValue], $ctx: &mut Context) -> JsResult<JsValue> $body
+    };
+}
+
+native!(n_ntype, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    Ok(JsValue::from(with(|st| match i.map(|i| &st.doc.nodes[i].kind) {
+        Some(NodeKind::Document) => 9,
+        Some(NodeKind::Text(_)) => 3,
+        Some(NodeKind::Element(e)) if e.tag == "#fragment" => 11,
+        Some(_) => 1,
+        None => 0,
+    })))
+});
+native!(n_tag, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    Ok(jstr(&with(|st| i.map(|i| st.doc.tag(i).to_string()).unwrap_or_default())))
+});
+native!(n_parent, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    Ok(JsValue::from(with(|st| i.and_then(|i| st.doc.nodes[i].parent).map(|p| p as f64).unwrap_or(-1.0))))
+});
+native!(n_kids, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let k = with(|st| i.map(|i| st.doc.nodes[i].children.clone()).unwrap_or_default());
+    Ok(ids(k, ctx))
+});
+native!(n_connected, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    Ok(JsValue::from(with(|st| i.map(|i| i == 0 || st.doc.ancestors(i).any(|x| x == 0)).unwrap_or(false))))
+});
+native!(n_text, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    Ok(jstr(&with(|st| i.map(|i| st.doc.text_content(i)).unwrap_or_default())))
+});
+native!(n_set_text, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let t = s(a, 1, ctx)?;
+    with(|st| {
+        if let Some(i) = i {
+            st.doc.set_text(i, &t);
+            st.dirty = true;
+        }
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_insert, |a, ctx| {
+    let p = id(a, 0, ctx)?;
+    let c = id(a, 1, ctx)?;
+    let r = id(a, 2, ctx)?;
+    with(|st| {
+        if let (Some(p), Some(c)) = (p, c) {
+            if st.doc.element(c).map(|e| e.tag == "#fragment").unwrap_or(false) {
+                for k in st.doc.nodes[c].children.clone() {
+                    st.doc.insert_before(p, k, r);
+                }
+            } else {
+                st.doc.insert_before(p, c, r);
+            }
+            st.dirty = true;
+        }
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_detach, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    with(|st| {
+        if let Some(i) = i {
+            st.doc.detach(i);
+            st.dirty = true;
+        }
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_clone, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let deep = a.get_or_undefined(1).to_boolean();
+    Ok(JsValue::from(with(|st| {
+        i.map(|i| {
+            let copy = st.doc.clone();
+            st.doc.import(&copy, i, deep) as f64
+        })
+        .unwrap_or(-1.0)
+    })))
+});
+native!(n_contains, |a, ctx| {
+    let x = id(a, 0, ctx)?;
+    let y = id(a, 1, ctx)?;
+    Ok(JsValue::from(with(|st| matches!((x, y), (Some(x), Some(y)) if st.doc.contains(x, y)))))
+});
+native!(n_get_a, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let k = s(a, 1, ctx)?;
+    Ok(with(|st| i.and_then(|i| st.doc.element(i)).and_then(|e| e.attr(&k)).map(jstr).unwrap_or(JsValue::null())))
+});
+native!(n_set_a, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let k = s(a, 1, ctx)?;
+    let v = s(a, 2, ctx)?;
+    with(|st| {
+        if let Some(i) = i {
+            st.doc.set_attr(i, &k, &v);
+            if k == "value" && !st.values.contains_key(&i) {
+                st.values.insert(i, v.clone());
+                st.form_dirty = true;
+            }
+            st.dirty = true;
+        }
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_rem_a, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let k = s(a, 1, ctx)?;
+    with(|st| {
+        if let Some(i) = i {
+            st.doc.remove_attr(i, &k);
+            st.dirty = true;
+        }
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_attrs, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let v = with(|st| i.and_then(|i| st.doc.element(i)).map(|e| e.attrs.iter().flat_map(|(k, v)| [k.clone(), v.clone()]).collect()).unwrap_or_default());
+    Ok(strs(v, ctx))
+});
+native!(n_html, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let outer = a.get_or_undefined(1).to_boolean();
+    Ok(jstr(&with(|st| i.map(|i| st.doc.serialize(i, outer)).unwrap_or_default())))
+});
+native!(n_set_html, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let h = s(a, 1, ctx)?;
+    with(|st| {
+        if let Some(i) = i {
+            st.doc.set_inner_html(i, &h);
+            st.dirty = true;
+        }
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_qs, |a, ctx| {
+    let r = id(a, 0, ctx)?.unwrap_or(0);
+    let sel = s(a, 1, ctx)?;
+    Ok(JsValue::from(with(|st| descendants(&st.doc, r).into_iter().find(|&x| sel_matches(&st.doc, x, &sel)).map(|x| x as f64).unwrap_or(-1.0))))
+});
+native!(n_qsa, |a, ctx| {
+    let r = id(a, 0, ctx)?.unwrap_or(0);
+    let sel = s(a, 1, ctx)?;
+    let v = with(|st| descendants(&st.doc, r).into_iter().filter(|&x| sel_matches(&st.doc, x, &sel)).collect());
+    Ok(ids(v, ctx))
+});
+native!(n_matches, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let sel = s(a, 1, ctx)?;
+    Ok(JsValue::from(with(|st| i.map(|i| sel_matches(&st.doc, i, &sel)).unwrap_or(false))))
+});
+native!(n_by_id, |a, ctx| {
+    let k = s(a, 0, ctx)?;
+    Ok(JsValue::from(with(|st| {
+        descendants(&st.doc, 0).into_iter().find(|&x| st.doc.element(x).and_then(|e| e.id.as_deref()) == Some(k.as_str())).map(|x| x as f64).unwrap_or(-1.0)
+    })))
+});
+native!(n_by_tag, |a, ctx| {
+    let t = s(a, 0, ctx)?;
+    Ok(JsValue::from(with(|st| st.doc.find_tag(0, &t).map(|x| x as f64).unwrap_or(-1.0))))
+});
+native!(n_doc_el, |_a, _ctx| { Ok(JsValue::from(with(|st| st.doc.find_tag(0, "html").map(|x| x as f64).unwrap_or(-1.0)))) });
+native!(n_create, |a, ctx| {
+    let t = s(a, 0, ctx)?;
+    Ok(JsValue::from(with(|st| st.doc.add_detached(NodeKind::Element(Element::new(t, vec![]))) as f64)))
+});
+native!(n_create_text, |a, ctx| {
+    let t = s(a, 0, ctx)?;
+    Ok(JsValue::from(with(|st| st.doc.add_detached(NodeKind::Text(t)) as f64)))
+});
+native!(n_rect, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let r = with(|st| i.and_then(|i| st.shared.lock().unwrap().rects.get(&i).copied()).unwrap_or((0.0, 0.0, 0.0, 0.0)));
+    Ok(JsArray::from_iter([r.0, r.1, r.2, r.3].into_iter().map(|x| JsValue::from(x as f64)), ctx).into())
+});
+native!(n_scroll_to, |a, ctx| {
+    if let Some(i) = id(a, 0, ctx)? {
+        with(|st| st.actions.push(JsAction::Scroll(i)));
+    }
+    Ok(JsValue::undefined())
+});
+native!(n_focus, |a, ctx| {
+    if let Some(i) = id(a, 0, ctx)? {
+        with(|st| {
+            st.focused = Some(i);
+            st.actions.push(JsAction::Focus(i))
+        });
+    }
+    Ok(JsValue::undefined())
+});
+native!(n_focused, |_a, _ctx| { Ok(JsValue::from(with(|st| st.focused.map(|f| f as f64).unwrap_or(-1.0)))) });
+native!(n_val, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    Ok(jstr(&with(|st| {
+        let Some(i) = i else { return String::new() };
+        if let Some(v) = st.values.get(&i) {
+            return v.clone();
+        }
+        let d = &st.doc;
+        match d.tag(i) {
+            "textarea" => d.text_content(i),
+            "select" => {
+                let opts: Vec<NodeId> = descendants(d, i).into_iter().filter(|&o| d.tag(o) == "option").collect();
+                let pick = opts.iter().find(|&&o| d.element(o).and_then(|e| e.attr("selected")).is_some()).or(opts.first()).copied();
+                pick.map(|o| d.element(o).and_then(|e| e.attr("value")).map(|s| s.to_string()).unwrap_or_else(|| d.text_content(o).trim().to_string())).unwrap_or_default()
+            }
+            _ => d.element(i).and_then(|e| e.attr("value")).unwrap_or("").to_string(),
+        }
+    })))
+});
+native!(n_set_val, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let v = s(a, 1, ctx)?;
+    with(|st| {
+        if let Some(i) = i {
+            st.values.insert(i, v);
+            st.form_dirty = true;
+            st.dirty = true;
+        }
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_checked, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    Ok(JsValue::from(with(|st| i.map(|i| st.checked.get(&i).copied().unwrap_or_else(|| st.doc.element(i).and_then(|e| e.attr("checked")).is_some())).unwrap_or(false))))
+});
+native!(n_set_checked, |a, ctx| {
+    let i = id(a, 0, ctx)?;
+    let v = a.get_or_undefined(1).to_boolean();
+    with(|st| {
+        if let Some(i) = i {
+            st.checked.insert(i, v);
+            st.form_dirty = true;
+            st.dirty = true;
+        }
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_submit, |a, ctx| {
+    if let Some(i) = id(a, 0, ctx)? {
+        with(|st| st.actions.push(JsAction::Submit(i)));
+    }
+    Ok(JsValue::undefined())
+});
+native!(n_resolve, |a, ctx| {
+    let h = s(a, 0, ctx)?;
+    Ok(jstr(&with(|st| st.url.resolve(&h).map(|u| u.to_string()).unwrap_or(h))))
+});
+native!(n_title, |_a, _ctx| { Ok(jstr(&with(|st| st.doc.title().unwrap_or_default()))) });
+native!(n_set_title, |a, ctx| {
+    let t = s(a, 0, ctx)?;
+    with(|st| {
+        let tn = match st.doc.find_tag(0, "title") {
+            Some(t) => t,
+            None => {
+                let head = st.doc.find_tag(0, "head").unwrap_or(0);
+                let t = st.doc.add_detached(NodeKind::Element(Element::new("title".into(), vec![])));
+                st.doc.insert_before(head, t, None);
+                t
+            }
+        };
+        st.doc.set_text(tn, &t);
+        st.dirty = true;
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_ready, |_a, _ctx| { Ok(jstr(with(|st| st.ready))) });
+native!(n_cookie, |_a, _ctx| {
+    Ok(jstr(&with(|st| st.jar.as_ref().and_then(|j| j.lock().unwrap().cookie_string(&st.url.host)).unwrap_or_default())))
+});
+native!(n_set_cookie, |a, ctx| {
+    let c = s(a, 0, ctx)?;
+    with(|st| {
+        if let Some(j) = &st.jar {
+            j.lock().unwrap().set_cookie_string(&st.url.host, &c);
+        }
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_current_script, |_a, _ctx| { Ok(JsValue::from(with(|st| st.current_script.map(|x| x as f64).unwrap_or(-1.0)))) });
+native!(n_write, |a, ctx| {
+    let h = s(a, 0, ctx)?;
+    with(|st| {
+        let frag = crate::engine::html::parse(&format!("<body>{h}</body>"));
+        let body = frag.find_tag(0, "body").unwrap_or(0);
+        let (parent, mut after) = match st.write_after.and_then(|w| st.doc.nodes[w].parent.map(|p| (p, w))) {
+            Some((p, w)) => (p, Some(w)),
+            None => (st.doc.find_tag(0, "body").unwrap_or(0), None),
+        };
+        for &c in &frag.nodes[body].children {
+            let nn = st.doc.import(&frag, c, true);
+            let before = after.and_then(|w| {
+                let sibs = &st.doc.nodes[parent].children;
+                sibs.iter().position(|&x| x == w).and_then(|p| sibs.get(p + 1).copied())
+            });
+            st.doc.insert_before(parent, nn, before);
+            after = Some(nn);
+        }
+        st.write_after = after;
+        st.dirty = true;
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_listen, |a, ctx| {
+    let i = n(a, 0, ctx)?;
+    let t = s(a, 1, ctx)?;
+    with(|st| st.shared.lock().unwrap().listeners.insert((i, t)));
+    Ok(JsValue::undefined())
+});
+native!(n_now, |_a, _ctx| { Ok(JsValue::from(with(|st| st.start.elapsed().as_secs_f64() * 1000.0))) });
+native!(n_log, |a, ctx| {
+    let lvl = s(a, 0, ctx)?;
+    let m = s(a, 1, ctx)?;
+    if std::env::var("DRIFT_DEBUG").is_ok() {
+        eprintln!("[js {lvl}] {m}");
+    }
+    with(|st| st.actions.push(JsAction::Log(lvl, m)));
+    Ok(JsValue::undefined())
+});
+native!(n_vw, |_a, _ctx| { Ok(JsValue::from(with(|st| st.shared.lock().unwrap().vw as f64))) });
+native!(n_vh, |_a, _ctx| { Ok(JsValue::from(with(|st| st.shared.lock().unwrap().vh as f64))) });
+native!(n_media, |a, ctx| {
+    let q = s(a, 0, ctx)?;
+    let vw = with(|st| st.shared.lock().unwrap().vw);
+    Ok(JsValue::from(css::media_matches(&q, vw)))
+});
+native!(n_open, |a, ctx| {
+    let u = s(a, 0, ctx)?;
+    with(|st| {
+        let gesture = has_gesture(st);
+        if gesture {
+            st.activation = None; // a pop-up consumes the activation
+        }
+        st.actions.push(JsAction::Popup { url: u, gesture })
+    });
+    Ok(JsValue::undefined())
+});
+// --- permissions ---
+native!(n_perm, |a, ctx| {
+    let key = s(a, 0, ctx)?;
+    Ok(jstr(&with(|st| {
+        let o = crate::perms::origin_of(&st.url);
+        let c = crate::perms::cap(&key);
+        match c {
+            Some(c) if c.policy && !st.policy.allows(&key, &o) => "denied".to_string(),
+            _ => match crate::perms::state(&st.url, &key) {
+                Some(x) => x.js().to_string(),
+                None => "unsupported".to_string(),
+            },
+        }
+    })))
+});
+native!(n_perm_ask, |a, ctx| {
+    let key = s(a, 0, ctx)?;
+    let id = n(a, 1, ctx)? as u32;
+    with(|st| st.actions.push(JsAction::PermRequest { key, id }));
+    Ok(JsValue::undefined())
+});
+native!(n_policy, |a, ctx| {
+    let f = s(a, 0, ctx)?;
+    Ok(JsValue::from(with(|st| st.policy.allows(&f, &crate::perms::origin_of(&st.url)))))
+});
+native!(n_policy_list, |_a, ctx| {
+    let v: Vec<String> = with(|st| crate::perms::CAPS.iter().filter(|c| c.policy && st.policy.allows(c.key, &crate::perms::origin_of(&st.url))).map(|c| c.key.to_string()).collect());
+    Ok(strs(v, ctx))
+});
+native!(n_secure, |_a, _ctx| { Ok(JsValue::from(with(|st| crate::perms::is_secure(&st.url)))) });
+native!(n_gesture, |_a, _ctx| { Ok(JsValue::from(with(|st| has_gesture(st)))) });
+native!(n_lna, |a, ctx| {
+    // Local network access: a public page reaching a local/loopback address
+    let target = s(a, 0, ctx)?;
+    Ok(jstr(&with(|st| {
+        let Some(t) = st.url.resolve(&target) else { return "ok".to_string() };
+        let from_public = !st.url.host.is_empty() && !crate::perms::is_local_host(&st.url.host) && st.url.scheme != "file";
+        if !from_public || !crate::perms::is_local_host(&t.host) {
+            return "ok".to_string();
+        }
+        if !st.policy.allows("local-network-access", &crate::perms::origin_of(&st.url)) {
+            return "blocked".to_string();
+        }
+        match crate::perms::state(&st.url, "local-network-access") {
+            Some(crate::perms::State::Granted) => "ok",
+            Some(crate::perms::State::Prompt) => "prompt",
+            _ => "blocked",
+        }
+        .to_string()
+    })))
+});
+native!(n_notify, |a, ctx| {
+    let title = s(a, 0, ctx)?;
+    let body = s(a, 1, ctx)?;
+    let ok = with(|st| crate::perms::allowed(&st.url, "notifications"));
+    if ok {
+        with(|st| st.actions.push(JsAction::Notify { title, body }));
+    }
+    Ok(JsValue::from(ok))
+});
+native!(n_clip_read, |a, ctx| {
+    let id = n(a, 0, ctx)? as u32;
+    with(|st| st.actions.push(JsAction::ClipRead { id }));
+    Ok(JsValue::undefined())
+});
+native!(n_fullscreen, |a, ctx| {
+    let on = a.get_or_undefined(0).to_boolean();
+    Ok(jstr(with(|st| {
+        if on {
+            if !st.policy.allows("fullscreen", &crate::perms::origin_of(&st.url)) {
+                return "policy";
+            }
+            if !has_gesture(st) {
+                return "gesture";
+            }
+        }
+        st.actions.push(JsAction::Fullscreen(on));
+        "ok"
+    })))
+});
+native!(n_origin, |_a, _ctx| { Ok(jstr(&with(|st| origin(&st.url)))) });
+native!(n_href, |_a, _ctx| { Ok(jstr(&with(|st| st.url.to_string()))) });
+native!(n_nav, |a, ctx| {
+    let u = s(a, 0, ctx)?;
+    with(|st| st.actions.push(JsAction::Nav(u)));
+    Ok(JsValue::undefined())
+});
+native!(n_url_part, |a, ctx| {
+    let k = s(a, 0, ctx)?;
+    let parts = with(|st| url_parts(&st.url));
+    let i = ["href", "protocol", "host", "hostname", "port", "pathname", "search", "hash", "origin"].iter().position(|x| *x == k).unwrap_or(0);
+    Ok(jstr(&parts[i]))
+});
+native!(n_set_hash, |a, ctx| {
+    let h = s(a, 0, ctx)?;
+    with(|st| {
+        st.url.fragment = Some(h.trim_start_matches('#').to_string());
+        st.actions.push(JsAction::SetUrl(st.url.to_string()));
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_set_url, |a, ctx| {
+    let u = s(a, 0, ctx)?;
+    with(|st| {
+        if let Some(p) = Url::parse(&u) {
+            st.url = p;
+        }
+        st.actions.push(JsAction::SetUrl(u));
+    });
+    Ok(JsValue::undefined())
+});
+native!(n_hist_go, |a, ctx| {
+    let d = n(a, 0, ctx)? as i32;
+    with(|st| st.actions.push(JsAction::Hist(d)));
+    Ok(JsValue::undefined())
+});
+native!(n_ua, |_a, _ctx| { Ok(jstr(net::USER_AGENT)) });
+native!(n_platform, |_a, _ctx| {
+    Ok(jstr(if cfg!(target_os = "windows") {
+        "Win32"
+    } else if cfg!(target_os = "macos") {
+        "MacIntel"
+    } else {
+        "Linux x86_64"
+    }))
+});
+native!(n_clip, |a, ctx| {
+    let t = s(a, 0, ctx)?;
+    Ok(JsValue::from(with(|st| {
+        let o = crate::perms::origin_of(&st.url);
+        let ok = st.policy.allows("clipboard-write", &o) && crate::perms::allowed(&st.url, "clipboard-write");
+        if ok {
+            st.actions.push(JsAction::Clip(t));
+        }
+        ok
+    })))
+});
+native!(n_store, |a, ctx| {
+    let op = s(a, 0, ctx)?;
+    let kind = s(a, 1, ctx)?;
+    let k = s(a, 2, ctx)?;
+    let v = s(a, 3, ctx)?;
+    Ok(with(|st| {
+        let local = kind == "local";
+        let m = if local { &mut st.local } else { &mut st.session };
+        let r = match op.as_str() {
+            "get" => m.get(&k).map(|v| jstr(v)).unwrap_or(JsValue::null()),
+            "set" => {
+                m.insert(k, v);
+                JsValue::undefined()
+            }
+            "del" => {
+                m.remove(&k);
+                JsValue::undefined()
+            }
+            _ => {
+                m.clear();
+                JsValue::undefined()
+            }
+        };
+        if local && op != "get" {
+            if let Some(dir) = st.local_path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&st.local_path, serde_json::to_string(&st.local).unwrap_or_default());
+        }
+        r
+    }))
+});
+native!(n_store_keys, |a, ctx| {
+    let kind = s(a, 0, ctx)?;
+    let mut v: Vec<String> = with(|st| if kind == "local" { st.local.keys().cloned().collect() } else { st.session.keys().cloned().collect() });
+    v.sort();
+    Ok(strs(v, ctx))
+});
+native!(n_fetch, |a, ctx| {
+    let method = s(a, 0, ctx)?;
+    let url = s(a, 1, ctx)?;
+    let body = s(a, 2, ctx)?;
+    let (jar, base) = with(|st| (st.jar.clone(), st.url.clone()));
+    let r = base.resolve(&url).map(|u| {
+        let jar = crate::perms::jar_for(&base, &u, jar.as_ref());
+        net::fetch(&u, &method, if body.is_empty() { None } else { Some(body.as_bytes()) }, jar.as_ref())
+    });
+    let out: Vec<JsValue> = match r {
+        Some(Ok(resp)) => {
+            let ct = resp.content_type();
+            vec![JsValue::from(resp.status as f64), jstr(&net::decode_text(&resp.body, &ct)), jstr(&resp.url.to_string()), jstr(&ct)]
+        }
+        _ => vec![JsValue::from(0), jstr(""), jstr(&url), jstr("")],
+    };
+    Ok(JsArray::from_iter(out, ctx).into())
+});
+native!(n_parse_url, |a, ctx| {
+    let u = s(a, 0, ctx)?;
+    let b = s(a, 1, ctx)?;
+    let parsed = if b.is_empty() { Url::parse(&u).filter(|x| !x.scheme.is_empty() && u.contains(':')) } else { Url::parse(&b).and_then(|bu| bu.resolve(&u)) };
+    Ok(match parsed {
+        Some(p) => strs(url_parts(&p), ctx),
+        None => JsValue::null(),
+    })
+});
+native!(n_b64, |a, ctx| {
+    let t = s(a, 0, ctx)?;
+    let enc = a.get_or_undefined(1).to_boolean();
+    Ok(jstr(&if enc { b64_encode(&t.chars().map(|c| c as u32 as u8).collect::<Vec<u8>>()) } else { b64_decode(&t).into_iter().map(|b| b as char).collect() }))
+});
+
+fn origin(u: &Url) -> String {
+    if u.host.is_empty() {
+        return "null".into();
+    }
+    let def = (u.scheme == "https" && u.port == 443) || (u.scheme == "http" && u.port == 80);
+    if def { format!("{}://{}", u.scheme, u.host) } else { format!("{}://{}:{}", u.scheme, u.host, u.port) }
+}
+
+fn url_parts(u: &Url) -> Vec<String> {
+    let def = (u.scheme == "https" && u.port == 443) || (u.scheme == "http" && u.port == 80) || u.port == 0;
+    let port = if def { String::new() } else { u.port.to_string() };
+    let host = if port.is_empty() { u.host.clone() } else { format!("{}:{}", u.host, port) };
+    let (path, query) = match u.path.split_once('?') {
+        Some((p, q)) => (p.to_string(), format!("?{q}")),
+        None => (u.path.clone(), String::new()),
+    };
+    let hash = u.fragment.as_ref().filter(|f| !f.is_empty()).map(|f| format!("#{f}")).unwrap_or_default();
+    vec![u.to_string(), format!("{}:", u.scheme), host, u.host.clone(), port, if path.is_empty() { "/".into() } else { path }, query, hash, origin(u)]
+}
+
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let v = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { T[(v >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+fn b64_decode(s: &str) -> Vec<u8> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let mut out = vec![];
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for &c in s.as_bytes() {
+        let Some(v) = val(c) else { continue };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn install(ctx: &mut Context) {
+    let fns: &[(&str, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>, usize)] = &[
+        ("ntype", n_ntype, 1), ("tag", n_tag, 1), ("parent", n_parent, 1), ("kids", n_kids, 1), ("connected", n_connected, 1),
+        ("text", n_text, 1), ("setText", n_set_text, 2), ("insert", n_insert, 3), ("detach", n_detach, 1), ("clone", n_clone, 2),
+        ("contains", n_contains, 2), ("getA", n_get_a, 2), ("setA", n_set_a, 3), ("remA", n_rem_a, 2), ("attrs", n_attrs, 1),
+        ("html", n_html, 2), ("setHtml", n_set_html, 2), ("qs", n_qs, 2), ("qsa", n_qsa, 2), ("matches", n_matches, 2),
+        ("byId", n_by_id, 1), ("byTag", n_by_tag, 1), ("docEl", n_doc_el, 0), ("create", n_create, 1), ("createText", n_create_text, 1),
+        ("rect", n_rect, 1), ("scrollTo", n_scroll_to, 1), ("focus", n_focus, 1), ("focused", n_focused, 0), ("val", n_val, 1),
+        ("setVal", n_set_val, 2), ("checked", n_checked, 1), ("setChecked", n_set_checked, 2), ("submit", n_submit, 1),
+        ("resolve", n_resolve, 1), ("title", n_title, 0), ("setTitle", n_set_title, 1), ("ready", n_ready, 0), ("cookie", n_cookie, 0),
+        ("setCookie", n_set_cookie, 1), ("currentScript", n_current_script, 0), ("write", n_write, 1), ("listen", n_listen, 2),
+        ("now", n_now, 0), ("log", n_log, 2), ("vw", n_vw, 0), ("vh", n_vh, 0), ("media", n_media, 1), ("open", n_open, 1),
+        ("origin", n_origin, 0), ("href", n_href, 0), ("nav", n_nav, 1), ("urlPart", n_url_part, 1), ("setHash", n_set_hash, 1),
+        ("setUrl", n_set_url, 1), ("histGo", n_hist_go, 1), ("ua", n_ua, 0), ("platform", n_platform, 0), ("clip", n_clip, 1),
+        ("perm", n_perm, 1), ("permAsk", n_perm_ask, 2), ("policy", n_policy, 1), ("policyList", n_policy_list, 0), ("secure", n_secure, 0),
+        ("gesture", n_gesture, 0), ("lna", n_lna, 1), ("notify", n_notify, 2), ("clipRead", n_clip_read, 1), ("fullscreen", n_fullscreen, 1),
+        ("store", n_store, 4), ("storeKeys", n_store_keys, 1), ("fetch", n_fetch, 4), ("parseUrl", n_parse_url, 2), ("b64", n_b64, 2),
+    ];
+    let mut init = ObjectInitializer::new(ctx);
+    for (name, f, len) in fns {
+        init.function(NativeFunction::from_fn_ptr(*f), JsString::from(*name), *len);
+    }
+    let obj = init.build();
+    let _ = ctx.register_global_property(JsString::from("__n"), obj, Attribute::all());
+}
+
+fn run(ctx: &mut Context, code: &str) {
+    if let Err(e) = ctx.eval(Source::from_bytes(code)) {
+        let m = e.to_string();
+        if std::env::var("DRIFT_DEBUG").is_ok() {
+            eprintln!("[js error] {m}");
+        }
+        with(|st| st.actions.push(JsAction::Log("error".into(), m)));
+    }
+    let _ = ctx.run_jobs();
+}
+
+fn is_js(e: &Element) -> bool {
+    match e.attr("type").map(|t| t.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(t) => t.is_empty() || t.contains("javascript") || t.contains("ecmascript") || t == "text/jscript",
+    }
+}
+
+/// Start the script thread for a freshly loaded document. Returns false if there is
+/// nothing to run.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn(page: u64, load: u64, url: Url, doc: Document, css: Vec<String>, vw: f32, jar: Option<Jar>, tx: Sender<LoadMsg>, wake: Waker, policy: crate::perms::Policy) {
+    let has_scripts = doc.find_all("script").iter().any(|&s| doc.element(s).map(is_js).unwrap_or(false))
+        || (0..doc.nodes.len()).any(|i| doc.element(i).map(|e| e.attrs.iter().any(|(k, _)| k.starts_with("on"))).unwrap_or(false));
+    if !has_scripts {
+        return;
+    }
+    let shared = Arc::new(Mutex::new(Shared { vw, vh: 800.0, ..Default::default() }));
+    let (in_tx, in_rx) = channel::<JsIn>();
+    let handle = JsHandle { tx: in_tx, shared: shared.clone() };
+    let send = {
+        let tx = tx.clone();
+        let wake = wake.clone();
+        move |k: LoadKind| {
+            let _ = tx.send(LoadMsg { page, load, kind: k });
+            wake();
+        }
+    };
+    send(LoadKind::JsReady(handle));
+    let _ = std::thread::Builder::new().name("drift-js".into()).stack_size(64 << 20).spawn(move || {
+        let local_path = crate::state::data_dir().join("storage").join(format!("{}.json", url.host.replace(':', "_")));
+        let local: HashMap<String, String> = std::fs::read_to_string(&local_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let seen_imgs: HashSet<String> = doc.find_all("img").iter().filter_map(|&i| doc.element(i).and_then(|e| e.attr("src")).map(|s| s.to_string())).collect();
+        let sig = style_sig(&doc);
+        ST.with(|s| {
+            *s.borrow_mut() = Some(St {
+                doc,
+                dirty: false,
+                url: url.clone(),
+                jar: jar.clone(),
+                shared,
+                actions: vec![],
+                current_script: None,
+                write_after: None,
+                ready: "loading",
+                start: Instant::now(),
+                local,
+                local_path,
+                session: HashMap::new(),
+                values: HashMap::new(),
+                checked: HashMap::new(),
+                form_dirty: false,
+                focused: None,
+                css_sig: sig,
+                css_cache: HashMap::new(),
+                seen_imgs,
+                policy,
+                activation: None,
+                images: crate::perms::allowed(&url, "images"),
+            })
+        });
+        let mut ctx = Context::default();
+        ctx.runtime_limits_mut().set_loop_iteration_limit(20_000_000);
+        ctx.runtime_limits_mut().set_recursion_limit(2_000);
+        install(&mut ctx);
+        run(&mut ctx, PRELUDE);
+        // classic scripts in document order (defer ones after the rest)
+        let scripts: Vec<NodeId> = with(|st| st.doc.find_all("script").into_iter().filter(|&s| st.doc.element(s).map(is_js).unwrap_or(false)).collect());
+        let (deferred, normal): (Vec<NodeId>, Vec<NodeId>) = with(|st| scripts.iter().partition(|&&s| st.doc.element(s).map(|e| e.attr("defer").is_some() && e.attr("src").is_some()).unwrap_or(false)));
+        let mut last_flush = Instant::now();
+        for s in normal.into_iter().chain(deferred) {
+            let (src, inline) = with(|st| {
+                st.current_script = Some(s);
+                st.write_after = Some(s);
+                let e = st.doc.element(s).unwrap();
+                (e.attr("src").and_then(|h| st.url.resolve(h)), st.doc.text_content(s))
+            });
+            let code = match src {
+                Some(u) => match net::fetch(&u, "GET", None, crate::perms::jar_for(&url, &u, jar.as_ref()).as_ref()) {
+                    Ok(r) if r.status < 400 => net::decode_text(&r.body, "text/javascript"),
+                    _ => continue,
+                },
+                None => inline,
+            };
+            run(&mut ctx, &code);
+            if last_flush.elapsed() > Duration::from_millis(250) {
+                flush(&send, page, load, &tx, &wake);
+                last_flush = Instant::now();
+            }
+        }
+        with(|st| {
+            st.current_script = None;
+            st.write_after = None;
+            st.ready = "interactive";
+        });
+        run(&mut ctx, "__drift_dispatch(0,'readystatechange',{});__drift_dispatch(0,'DOMContentLoaded',{bubbles:true})");
+        with(|st| st.ready = "complete");
+        run(&mut ctx, "__drift_dispatch(0,'readystatechange',{});__drift_dispatch(-1,'load',{});__drift_dispatch(-1,'pageshow',{})");
+        flush(&send, page, load, &tx, &wake);
+        event_loop(&mut ctx, in_rx, &send, page, load, &tx, &wake);
+    });
+}
+
+fn event_loop(ctx: &mut Context, rx: Receiver<JsIn>, send: &impl Fn(LoadKind), page: u64, load: u64, tx: &Sender<LoadMsg>, wake: &Waker) {
+    let mut last_flush = Instant::now();
+    loop {
+        let next = tick(ctx);
+        let pending = with(|st| st.dirty || st.form_dirty || !st.actions.is_empty());
+        if pending && last_flush.elapsed() > Duration::from_millis(33) {
+            flush(send, page, load, tx, wake);
+            last_flush = Instant::now();
+        }
+        let pending = with(|st| st.dirty || st.form_dirty || !st.actions.is_empty());
+        let mut wait = if next < 0.0 { Duration::from_secs(5) } else { Duration::from_millis((next as u64).clamp(1, 5000)) };
+        if pending {
+            wait = wait.min(Duration::from_millis(34));
+        }
+        match rx.recv_timeout(wait) {
+            Ok(JsIn::Event { node, ty, init, values, checked, focused, reply }) => {
+                with(|st| {
+                    for (k, v) in values {
+                        st.values.insert(k, v);
+                    }
+                    for (k, v) in checked {
+                        st.checked.insert(k, v);
+                    }
+                    st.focused = focused;
+                    if matches!(ty.as_str(), "click" | "mousedown" | "mouseup" | "keydown" | "keyup" | "pointerup" | "submit") {
+                        st.activation = Some(Instant::now());
+                    }
+                });
+                let code = format!("__drift_dispatch({node}, {ty:?}, {init})");
+                let ok = match ctx.eval(Source::from_bytes(&code)) {
+                    Ok(v) => v.to_boolean(),
+                    Err(e) => {
+                        with(|st| st.actions.push(JsAction::Log("error".into(), e.to_string())));
+                        true
+                    }
+                };
+                let _ = ctx.run_jobs();
+                if let Some(r) = reply {
+                    let _ = r.send(!ok);
+                }
+                flush(send, page, load, tx, wake);
+                last_flush = Instant::now();
+                continue;
+            }
+            Ok(JsIn::Resolve { id, value }) => {
+                run(ctx, &format!("__drift_resolve({id}, {value})"));
+                flush(send, page, load, tx, wake);
+                last_flush = Instant::now();
+                continue;
+            }
+            Ok(JsIn::Eval(code)) => {
+                run(ctx, &code);
+                flush(send, page, load, tx, wake);
+                last_flush = Instant::now();
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        let _ = ctx.run_jobs();
+        if last_flush.elapsed() > Duration::from_millis(33) {
+            flush(send, page, load, tx, wake);
+            last_flush = Instant::now();
+        }
+    }
+}
+
+fn tick(ctx: &mut Context) -> f64 {
+    let r = ctx.eval(Source::from_bytes("__drift_tick()")).ok().and_then(|v| v.as_number()).unwrap_or(-1.0);
+    let _ = ctx.run_jobs();
+    r
+}
+
+fn style_sig(doc: &Document) -> String {
+    let mut s = String::new();
+    for n in descendants(doc, 0) {
+        match doc.tag(n) {
+            "style" => s.push_str(&format!("s{}:{};", n, doc.text_content(n).len())),
+            "link" => {
+                if let Some(h) = doc.element(n).and_then(|e| e.attr("href")) {
+                    if doc.element(n).and_then(|e| e.attr("rel")).map(|r| r.contains("stylesheet")).unwrap_or(false) {
+                        s.push_str(&format!("l{h};"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+/// Send the DOM (and any queued actions) back to the page.
+fn flush(send: &impl Fn(LoadKind), page: u64, load: u64, tx: &Sender<LoadMsg>, wake: &Waker) {
+    let (msg, actions, imgs, jar, base) = with(|st| {
+        let actions = std::mem::take(&mut st.actions);
+        if !st.dirty && !st.form_dirty {
+            return (None, actions, vec![], None, st.url.clone());
+        }
+        st.dirty = false;
+        // stylesheets changed?
+        let sig = style_sig(&st.doc);
+        let css = if sig != st.css_sig {
+            st.css_sig = sig;
+            let mut out = vec![];
+            for n in descendants(&st.doc, 0) {
+                match st.doc.tag(n) {
+                    "style" => out.push(st.doc.text_content(n)),
+                    "link" => {
+                        let e = st.doc.element(n).unwrap();
+                        if e.attr("rel").map(|r| r.contains("stylesheet")).unwrap_or(false) {
+                            if let Some(u) = e.attr("href").and_then(|h| st.url.resolve(h)) {
+                                let key = u.to_string();
+                                if !st.css_cache.contains_key(&key) {
+                                    let t = crate::page::fetch_css(&u, st.jar.as_ref(), 0).unwrap_or_default();
+                                    st.css_cache.insert(key.clone(), t);
+                                }
+                                out.push(st.css_cache[&key].clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(out)
+        } else {
+            None
+        };
+        let mut imgs = vec![];
+        for i in st.doc.find_all("img").into_iter().filter(|_| st.images) {
+            if let Some(src) = st.doc.element(i).and_then(|e| e.attr("src")) {
+                if !src.is_empty() && st.seen_imgs.insert(src.to_string()) {
+                    imgs.push(src.to_string());
+                }
+            }
+        }
+        let form = if st.form_dirty {
+            st.form_dirty = false;
+            Some((st.values.clone(), st.checked.clone()))
+        } else {
+            None
+        };
+        let title = st.doc.title();
+        (Some(LoadKind::Dom { doc: Arc::new(st.doc.clone()), css, title, form }), actions, imgs, st.jar.clone(), st.url.clone())
+    });
+    if let Some(m) = msg {
+        send(m);
+    }
+    for a in actions {
+        send(LoadKind::Js(a));
+    }
+    for src in imgs.into_iter().take(64) {
+        let (tx, wake, jar, base) = (tx.clone(), wake.clone(), jar.clone(), base.clone());
+        std::thread::spawn(move || {
+            let Some(u) = base.resolve(&src) else { return };
+            if let Ok(r) = net::fetch(&u, "GET", None, crate::perms::jar_for(&base, &u, jar.as_ref()).as_ref()) {
+                if r.status < 400 {
+                    if let Some(img) = crate::page::decode_image(&r.body) {
+                        let _ = tx.send(LoadMsg { page, load, kind: LoadKind::Image { src, img: Arc::new(img) } });
+                        wake();
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn b64_roundtrip() {
+        let s = b"hello drift";
+        assert_eq!(super::b64_decode(&super::b64_encode(s)), s);
+    }
+}

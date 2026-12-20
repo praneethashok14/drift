@@ -1,0 +1,453 @@
+//! Native window glue (winit + softbuffer). Multi-window: the main Drift window plus Little Drift windows.
+
+use crate::browser::*;
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tiny_skia::Pixmap;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowId, WindowLevel};
+
+fn dir_of(d: u8) -> ResizeDirection {
+    match d {
+        0 => ResizeDirection::East,
+        1 => ResizeDirection::West,
+        2 => ResizeDirection::North,
+        3 => ResizeDirection::South,
+        4 => ResizeDirection::NorthEast,
+        5 => ResizeDirection::NorthWest,
+        6 => ResizeDirection::SouthEast,
+        _ => ResizeDirection::SouthWest,
+    }
+}
+
+pub struct Wake;
+
+struct Win {
+    window: Rc<Window>,
+    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    pm: Option<Pixmap>,
+    little: Option<u64>,
+}
+
+struct App {
+    browser: Option<Browser>,
+    proxy: EventLoopProxy<Wake>,
+    wins: HashMap<WindowId, Win>,
+    main: Option<WindowId>,
+    /// Started with --little: only a Little Drift window (for links from other apps).
+    little_only: bool,
+    start_little: Option<String>,
+    mods: ModifiersState,
+    decorations: bool,
+    start_url: Option<String>,
+    last_tick: Instant,
+}
+
+fn map_key(k: &Key) -> Option<K> {
+    Some(match k {
+        Key::Named(n) => match n {
+            NamedKey::Enter => K::Enter,
+            NamedKey::Escape => K::Esc,
+            NamedKey::Backspace => K::Back,
+            NamedKey::Delete => K::Del,
+            NamedKey::Tab => K::Tab,
+            NamedKey::ArrowLeft => K::Left,
+            NamedKey::ArrowRight => K::Right,
+            NamedKey::ArrowUp => K::Up,
+            NamedKey::ArrowDown => K::Down,
+            NamedKey::Home => K::Home,
+            NamedKey::End => K::End,
+            NamedKey::PageUp => K::PgUp,
+            NamedKey::PageDown => K::PgDn,
+            NamedKey::Space => K::Space,
+            NamedKey::F5 => K::F5,
+            NamedKey::F6 => K::F6,
+            _ => return None,
+        },
+        Key::Character(s) => K::Char(s.chars().next()?.to_ascii_lowercase()),
+        _ => return None,
+    })
+}
+
+impl App {
+    fn create_window(&mut self, el: &ActiveEventLoop, title: &str, w: f64, h: f64, little: Option<u64>) -> Option<WindowId> {
+        let mut attrs = Window::default_attributes().with_title(title).with_inner_size(LogicalSize::new(w, h)).with_min_inner_size(LogicalSize::new(420.0, 320.0));
+        if little.is_some() {
+            // Little Drift: frameless floating card with its own chrome
+            attrs = attrs.with_decorations(false).with_min_inner_size(LogicalSize::new(360.0, 260.0));
+        } else if !self.decorations {
+            attrs = attrs.with_decorations(false);
+        }
+        let window = Rc::new(el.create_window(attrs).ok()?);
+        let ctx = softbuffer::Context::new(window.clone()).ok()?;
+        let surface = softbuffer::Surface::new(&ctx, window.clone()).ok()?;
+        let id = window.id();
+        self.wins.insert(id, Win { window, surface, pm: None, little });
+        Some(id)
+    }
+
+    fn open_main(&mut self, el: &ActiveEventLoop) {
+        let id = self.create_window(el, "Drift", 1320.0, 860.0, None);
+        self.main = id;
+        if let (Some(id), Some(b)) = (id, self.browser.as_mut()) {
+            let w = &self.wins[&id];
+            b.scale = w.window.scale_factor() as f32;
+            let sz = w.window.inner_size();
+            b.w = sz.width as f32 / b.scale;
+            b.h = sz.height as f32 / b.scale;
+            w.window.request_redraw();
+        }
+    }
+
+    fn process_requests(&mut self, el: &ActiveEventLoop) {
+        let Some(b) = self.browser.as_mut() else { return };
+        let reqs: Vec<Req> = b.requests.drain(..).collect();
+        for r in reqs {
+            let main = self.main.and_then(|m| self.wins.get(&m)).map(|w| w.window.clone());
+            match r {
+                Req::Close => {
+                    if let Some(b) = self.browser.as_mut() {
+                        b.save_state();
+                    }
+                    el.exit();
+                }
+                Req::Minimize => {
+                    if let Some(w) = main {
+                        w.set_minimized(true)
+                    }
+                }
+                Req::Maximize => {
+                    if let Some(w) = main {
+                        w.set_maximized(!w.is_maximized())
+                    }
+                }
+                Req::Drag => {
+                    if let Some(w) = main {
+                        let _ = w.drag_window();
+                    }
+                }
+                Req::Resize(d) => {
+                    if let Some(w) = main {
+                        let dir = match d {
+                            0 => ResizeDirection::East,
+                            1 => ResizeDirection::West,
+                            2 => ResizeDirection::North,
+                            3 => ResizeDirection::South,
+                            4 => ResizeDirection::NorthEast,
+                            5 => ResizeDirection::NorthWest,
+                            6 => ResizeDirection::SouthEast,
+                            _ => ResizeDirection::SouthWest,
+                        };
+                        let _ = w.drag_resize_window(dir);
+                    }
+                }
+                Req::Fullscreen(on) => {
+                    if let Some(w) = main {
+                        w.set_fullscreen(if on { Some(winit::window::Fullscreen::Borderless(None)) } else { None });
+                    }
+                }
+                Req::Title(t) => {
+                    if let Some(w) = main {
+                        w.set_title(&t)
+                    }
+                }
+                Req::OpenLittle(wid) => {
+                    if let Some(id) = self.create_window(el, "Little Drift", 560.0, 640.0, Some(wid)) {
+                        let win = &self.wins[&id];
+                        let s = win.window.scale_factor() as f32;
+                        if let Some(b) = self.browser.as_mut() {
+                            if let Some(l) = b.little.iter_mut().find(|l| l.wid == wid) {
+                                l.scale = s;
+                            }
+                        }
+                        win.window.request_redraw();
+                    }
+                }
+                Req::CloseLittle(wid) => {
+                    self.wins.retain(|_, w| w.little != Some(wid));
+                    if self.main.is_none() && self.wins.is_empty() {
+                        // launched as Little Drift only: last window closed
+                        if let Some(b) = self.browser.as_mut() {
+                            b.save_state();
+                        }
+                        el.exit();
+                    }
+                }
+                Req::LittleDrag(wid) | Req::LittleResize(wid, _) | Req::LittleOnTop(wid, _) | Req::LittleTitle(wid, _) => {
+                    if let Some(w) = self.wins.values().find(|w| w.little == Some(wid)) {
+                        match r {
+                            Req::LittleDrag(_) => {
+                                let _ = w.window.drag_window();
+                            }
+                            Req::LittleResize(_, d) => {
+                                let _ = w.window.drag_resize_window(dir_of(d));
+                            }
+                            Req::LittleOnTop(_, on) => w.window.set_window_level(if on { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }),
+                            Req::LittleTitle(_, t) => w.window.set_title(&t),
+                            _ => {}
+                        }
+                    }
+                }
+                Req::ShowMain => {
+                    if self.main.is_none() {
+                        self.open_main(el);
+                    } else if let Some(w) = main {
+                        w.focus_window();
+                    }
+                }
+            }
+        }
+    }
+
+    fn redraw_all(&self) {
+        for w in self.wins.values() {
+            w.window.request_redraw();
+        }
+    }
+}
+
+impl ApplicationHandler<Wake> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.main.is_some() {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let waker: crate::page::Waker = Arc::new(move || {
+            let _ = proxy.send_event(Wake);
+        });
+        let mut b = Browser::new(waker, self.decorations);
+        let lo = self.little_only;
+        if let Some(u) = self.start_url.take().filter(|_| !lo) {
+            let url = b.input_to_url(&u);
+            b.new_tab(&url);
+        } else if let Some(a) = b.space().active.or(b.space().today.first().map(|t| t.id)) {
+            b.activate(a);
+        }
+        self.browser = Some(b);
+        if self.little_only {
+            let u = self.start_little.take().unwrap_or_default();
+            self.browser.as_mut().unwrap().open_little(&u);
+        } else {
+            self.open_main(el);
+        }
+        let b = self.browser.take().unwrap();
+        self.browser = Some(b);
+        self.process_requests(el);
+    }
+
+    fn user_event(&mut self, _el: &ActiveEventLoop, _e: Wake) {
+        if let Some(b) = self.browser.as_mut() {
+            if b.pump() {
+                self.redraw_all();
+            }
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(win) = self.wins.get(&id) else { return };
+        let little = win.little;
+        let window = win.window.clone();
+        let Some(b) = self.browser.as_mut() else { return };
+        let scale = window.scale_factor() as f32;
+        let mut ev: Option<Ev> = None;
+        let mut want_all = false;
+        match event {
+            WindowEvent::CloseRequested => {
+                if let Some(wid) = little {
+                    b.little.retain(|l| l.wid != wid);
+                    self.wins.remove(&id);
+                    if self.main.is_none() && self.wins.is_empty() {
+                        b.save_state();
+                        el.exit();
+                    }
+                } else {
+                    b.save_state();
+                    el.exit();
+                }
+                return;
+            }
+            WindowEvent::Resized(sz) => {
+                if let Some(wid) = little {
+                    if let Some(l) = b.little.iter_mut().find(|l| l.wid == wid) {
+                        l.scale = scale;
+                        l.w = sz.width as f32 / scale;
+                        l.h = sz.height as f32 / scale;
+                    }
+                } else {
+                    b.scale = scale;
+                    b.w = sz.width as f32 / scale;
+                    b.h = sz.height as f32 / scale;
+                }
+                window.request_redraw();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if little.is_none() {
+                    b.scale = scale_factor as f32;
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                b.mods = Mods { ctrl: self.mods.control_key(), shift: self.mods.shift_key(), alt: self.mods.alt_key(), meta: self.mods.super_key() };
+            }
+            WindowEvent::CursorMoved { position, .. } => ev = Some(Ev::Move(position.x as f32 / scale, position.y as f32 / scale)),
+            WindowEvent::CursorLeft { .. } => ev = Some(Ev::Leave),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let btn = match button {
+                    MouseButton::Left => Btn::Left,
+                    MouseButton::Right => Btn::Right,
+                    MouseButton::Middle => Btn::Middle,
+                    MouseButton::Back => {
+                        if state == ElementState::Pressed {
+                            b.go_back();
+                        }
+                        return;
+                    }
+                    MouseButton::Forward => {
+                        if state == ElementState::Pressed {
+                            b.go_forward();
+                        }
+                        return;
+                    }
+                    _ => return,
+                };
+                let (x, y) = if little.is_some() { b.little.iter().find(|l| Some(l.wid) == little).map(|l| l.mouse).unwrap_or((0.0, 0.0)) } else { b.mouse };
+                ev = Some(if state == ElementState::Pressed { Ev::Down(btn, x, y) } else { Ev::Up(btn, x, y) });
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x * 48.0, y * 48.0),
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / scale, p.y as f32 / scale),
+                };
+                ev = Some(Ev::Wheel(dx, dy));
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed {
+                    let m = Mods { ctrl: self.mods.control_key(), shift: self.mods.shift_key(), alt: self.mods.alt_key(), meta: self.mods.super_key() };
+                    if let Some(k) = map_key(&event.logical_key) {
+                        let is_text_char = matches!(k, K::Char(_)) || k == K::Space;
+                        let consumed_by_key = !(is_text_char && !m.ctrl && !m.meta && !m.alt);
+                        if let Some(wid) = little {
+                            b.handle_little(wid, Ev::Key(k, m));
+                            if !consumed_by_key {
+                                if let Some(t) = &event.text {
+                                    b.handle_little(wid, Ev::Text(t.to_string()));
+                                }
+                            }
+                        } else if consumed_by_key {
+                            b.handle(Ev::Key(k, m));
+                        } else if k == K::Space && b.cmd.is_none() && b.find.is_none() && b.rename.is_none() && b.active_tab().and_then(|t| t.page.as_ref()).and_then(|p| p.form.focused).is_none() {
+                            b.handle(Ev::Key(K::Space, m));
+                            if !m.shift {
+                                b.handle(Ev::Text(" ".into()));
+                            }
+                        } else if let Some(t) = &event.text {
+                            b.handle(Ev::Text(t.to_string()));
+                        }
+                    } else if let Some(t) = &event.text {
+                        if !self.mods.control_key() && !self.mods.super_key() {
+                            match little {
+                                Some(wid) => b.handle_little(wid, Ev::Text(t.to_string())),
+                                None => {
+                                    b.handle(Ev::Text(t.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    window.request_redraw();
+                    want_all = true;
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let size = window.inner_size();
+                let (pw, ph) = (size.width.max(1), size.height.max(1));
+                let win = self.wins.get_mut(&id).unwrap();
+                if win.pm.as_ref().map(|p| p.width() != pw || p.height() != ph).unwrap_or(true) {
+                    win.pm = Pixmap::new(pw, ph);
+                    let _ = win.surface.resize(NonZeroU32::new(pw).unwrap(), NonZeroU32::new(ph).unwrap());
+                }
+                let pm = win.pm.as_mut().unwrap();
+                if let Some(wid) = little {
+                    b.paint_little(wid, pm);
+                } else {
+                    b.scale = scale;
+                    b.w = pw as f32 / scale;
+                    b.h = ph as f32 / scale;
+                    b.paint(pm);
+                }
+                if let Ok(mut buf) = win.surface.buffer_mut() {
+                    let data = pm.data();
+                    for (i, px) in buf.iter_mut().enumerate() {
+                        let j = i * 4;
+                        if j + 2 < data.len() {
+                            *px = (data[j] as u32) << 16 | (data[j + 1] as u32) << 8 | data[j + 2] as u32;
+                        }
+                    }
+                    window.pre_present_notify();
+                    let _ = buf.present();
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(e) = ev {
+            if let Some(wid) = little {
+                if let Ev::Move(..) = e {}
+                b.handle_little(wid, e);
+            } else {
+                b.handle(e);
+            }
+            window.request_redraw();
+            if let Some(m) = self.main {
+                if let Some(w) = self.wins.get(&m) {
+                    let icon = match b.cursor {
+                        CursorKind::Default => CursorIcon::Default,
+                        CursorKind::Pointer => CursorIcon::Pointer,
+                        CursorKind::Text => CursorIcon::Text,
+                        CursorKind::ResizeH => CursorIcon::EwResize,
+                        CursorKind::Grab => CursorIcon::Grabbing,
+                    };
+                    w.window.set_cursor(icon);
+                }
+            }
+        }
+        self.process_requests(el);
+        if want_all {
+            self.redraw_all();
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let Some(b) = self.browser.as_mut() else { return };
+        b.maybe_save();
+        if self.last_tick.elapsed() > Duration::from_secs(60) {
+            b.auto_archive();
+            self.last_tick = Instant::now();
+        }
+        if b.wants_animation() {
+            self.redraw_all();
+            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16)));
+        } else {
+            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(1000)));
+        }
+    }
+
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        if let Some(b) = self.browser.as_mut() {
+            b.save_state();
+        }
+    }
+}
+
+pub fn run(start_url: Option<String>, decorations: bool, little_only: bool) {
+    let el = EventLoop::<Wake>::with_user_event().build().expect("event loop");
+    let proxy = el.create_proxy();
+    let mut app = App { browser: None, proxy, wins: HashMap::new(), main: None, little_only, start_little: if little_only { start_url.clone() } else { None }, mods: ModifiersState::empty(), decorations, start_url, last_tick: Instant::now() };
+    let _ = el.run_app(&mut app);
+}

@@ -1,0 +1,996 @@
+//! A loaded web page: background loading pipeline, layout cache, painting, hit-testing.
+
+use crate::engine::css::{self, Stylesheet};
+use crate::engine::dom::{Document, NodeId, NodeKind};
+use crate::engine::layout::{FormState, InputKind, Item, Layout, LayoutResult, R};
+use crate::engine::style::{self, Color, Style};
+use crate::engine::html;
+use crate::gfx::{Canvas, Fonts};
+use crate::net::{self, Jar, Url};
+use std::collections::HashMap;
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use tiny_skia::Pixmap;
+
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+pub enum LoadKind {
+    Doc { url: Url, doc: Arc<Document>, css: Vec<String>, title: Option<String> },
+    Image { src: String, img: Arc<Pixmap> },
+    Favicon(Arc<Pixmap>),
+    Download { path: String, url: String, bytes: usize },
+    Error { url: Url, msg: String },
+    /// The page's script thread is running.
+    JsReady(crate::js::JsHandle),
+    /// Scripts changed the DOM.
+    Dom { doc: Arc<Document>, css: Option<Vec<String>>, title: Option<String>, form: Option<(HashMap<NodeId, String>, HashMap<NodeId, bool>)> },
+    /// Scripts asked the browser to do something.
+    Js(crate::js::JsAction),
+}
+
+pub struct LoadMsg {
+    pub page: u64,
+    pub load: u64,
+    pub kind: LoadKind,
+}
+
+pub enum Source {
+    Net { url: Url, method: String, body: Option<Vec<u8>> },
+    Html { url: Url, html: String },
+}
+
+#[derive(Clone, Default)]
+pub struct Boost {
+    pub night: bool,
+    pub font: u8, // 0 default, 1 sans, 2 serif, 3 mono
+    pub zaps: Vec<String>,
+    pub custom_css: String,
+    pub zoom: f32,
+    pub reader: bool,
+    /// Arc-style colour boost: recolour the whole site toward (hue, strength 0..1).
+    pub tint: Option<(f32, f32)>,
+}
+
+impl Boost {
+    /// Apply this boost's colour transforms (Night, then tint) to one colour.
+    pub fn color(&self, c: Color) -> Color {
+        let c = if self.night { night(c) } else { c };
+        match self.tint {
+            Some((h, a)) => tint(c, h, a),
+            None => c,
+        }
+    }
+    pub fn stylesheet(&self, vw: f32) -> Option<Stylesheet> {
+        let mut css = String::new();
+        for z in &self.zaps {
+            css.push_str(&format!("{} {{ display: none !important }}\n", z));
+        }
+        match self.font {
+            1 => css.push_str("* { font-family: sans-serif !important }\n"),
+            2 => css.push_str("* { font-family: serif !important }\n"),
+            3 => css.push_str("* { font-family: monospace !important }\n"),
+            _ => {}
+        }
+        css.push_str(&self.custom_css);
+        if css.trim().is_empty() {
+            return None;
+        }
+        let mut sheet = css::parse_stylesheet(&css, vw);
+        for r in &mut sheet.rules {
+            let d: Vec<css::Decl> = r.decls.iter().map(|d| css::Decl { important: true, ..d.clone() }).collect();
+            r.decls = Arc::new(d);
+        }
+        Some(sheet)
+    }
+    pub fn is_active(&self) -> bool {
+        self.night || self.tint.is_some() || self.reader || self.font != 0 || !self.zaps.is_empty() || !self.custom_css.trim().is_empty()
+    }
+}
+
+pub fn spawn_load(page: u64, load: u64, src: Source, vw: f32, jar: Option<Jar>, tx: Sender<LoadMsg>, wake: Waker, want_favicon: bool, run_js: bool) {
+    std::thread::spawn(move || {
+        let send = |k: LoadKind| {
+            let _ = tx.send(LoadMsg { page, load, kind: k });
+            wake();
+        };
+        let mut policy_hdr = String::new();
+        let (url, text) = match src {
+            Source::Html { url, html } => (url, html),
+            Source::Net { url, method, body } => match net::fetch(&url, &method, body.as_deref(), jar.as_ref()) {
+                Ok(resp) => {
+                    policy_hdr = resp.header("permissions-policy").unwrap_or("").to_string();
+                    let ct = resp.content_type();
+                    let mut final_url = resp.url.clone();
+                    if final_url.fragment.is_none() {
+                        final_url.fragment = url.fragment.clone();
+                    }
+                    // Drift's own status pages: for errors with no real page of their own,
+                    // and for successful responses that came back empty.
+                    let blank = resp.body.iter().all(|b| b.is_ascii_whitespace());
+                    let show_ours = if resp.status >= 400 {
+                        !(ct.contains("html") && substantial_html(&net::decode_text(&resp.body, &ct)))
+                    } else {
+                        blank && (200..300).contains(&resp.status) && method == "GET"
+                    };
+                    if show_ours {
+                        let html = crate::errpages::page(crate::errpages::Problem::Status(resp.status), &final_url.to_string());
+                        (final_url, html)
+                    } else if ct.starts_with("image/") && !ct.contains("svg") {
+                        let src = final_url.to_string();
+                        if let Some(img) = decode_image(&resp.body) {
+                            let (w, h) = (img.width(), img.height());
+                            send(LoadKind::Image { src: src.clone(), img: Arc::new(img) });
+                            let html = format!("<html><head><title>{} ({}×{})</title><style>body{{margin:0;background:#1c1c1e;text-align:center}} img{{max-width:100%}}</style></head><body><img src=\"{}\"></body></html>", file_name(&final_url), w, h, src);
+                            (final_url, html)
+                        } else {
+                            send(LoadKind::Error { url: final_url, msg: "This image couldn't be decoded.".into() });
+                            return;
+                        }
+                    } else if ct.contains("html") || ct.contains("xml") || (ct.is_empty() && looks_html(&resp.body)) {
+                        (final_url, net::decode_text(&resp.body, &ct))
+                    } else if ct.starts_with("text/") || ct.contains("json") || ct.contains("javascript") {
+                        let t = net::decode_text(&resp.body, &ct);
+                        let esc = t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+                        (final_url.clone(), format!("<html><head><title>{}</title></head><body style=\"margin:12px\"><pre style=\"white-space:pre-wrap;font-size:13px\">{}</pre></body></html>", file_name(&final_url), esc))
+                    } else {
+                        // Download
+                        let dir = downloads_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        let mut name = file_name(&final_url);
+                        if name.is_empty() {
+                            name = "download".into();
+                        }
+                        let mut path = dir.join(&name);
+                        let mut k = 1;
+                        while path.exists() {
+                            path = dir.join(format!("{k}-{name}"));
+                            k += 1;
+                        }
+                        match std::fs::write(&path, &resp.body) {
+                            Ok(_) => send(LoadKind::Download { path: path.to_string_lossy().to_string(), url: final_url.to_string(), bytes: resp.body.len() }),
+                            Err(e) => send(LoadKind::Error { url: final_url, msg: format!("Download failed: {e}") }),
+                        }
+                        return;
+                    }
+                }
+                Err(e) => {
+                    send(LoadKind::Error { url, msg: e });
+                    return;
+                }
+            },
+        };
+        let doc = html::parse(&text);
+        // <base href>
+        let mut base = url.clone();
+        if let Some(b) = doc.find_tag(0, "base") {
+            if let Some(h) = doc.element(b).and_then(|e| e.attr("href")) {
+                if let Some(u) = url.resolve(h) {
+                    base = u;
+                }
+            }
+        }
+        // stylesheets in document order
+        let mut sheets: Vec<String> = vec![];
+        let mut order: Vec<NodeId> = vec![];
+        let mut stack = vec![0];
+        while let Some(n) = stack.pop() {
+            let t = doc.tag(n);
+            if t == "style" || t == "link" {
+                order.push(n);
+            }
+            for &c in doc.nodes[n].children.iter().rev() {
+                stack.push(c);
+            }
+        }
+        let mut fetched = 0;
+        for n in order {
+            let e = doc.element(n).unwrap();
+            let media_ok = e.attr("media").map(|m| css::media_matches(m, vw)).unwrap_or(true);
+            if !media_ok {
+                continue;
+            }
+            if e.tag == "style" {
+                let text = doc.text_content(n);
+                let s = css::parse_stylesheet(&text, vw);
+                for imp in &s.imports {
+                    if let Some(u) = base.resolve(imp) {
+                        if let Some(sheet) = fetch_css(&u, crate::perms::jar_for(&url, &u, jar.as_ref()).as_ref(), 0) {
+                            sheets.push(sheet);
+                        }
+                    }
+                }
+                sheets.push(text);
+            } else if e.attr("rel").map(|r| r.to_ascii_lowercase().split_whitespace().any(|x| x == "stylesheet")).unwrap_or(false)
+                && !e.attr("rel").unwrap_or("").contains("alternate")
+                && fetched < 24
+            {
+                if let Some(u) = e.attr("href").and_then(|h| base.resolve(h)) {
+                    fetched += 1;
+                    if let Some(sheet) = fetch_css(&u, crate::perms::jar_for(&url, &u, jar.as_ref()).as_ref(), 0) {
+                        sheets.push(sheet);
+                    }
+                }
+            }
+        }
+        let title = doc.title();
+        let doc = Arc::new(doc);
+        send(LoadKind::Doc { url: url.clone(), doc: doc.clone(), css: sheets.clone(), title });
+        // Site settings: JavaScript and images can be turned off per site.
+        if run_js && crate::perms::allowed(&url, "javascript") {
+            let policy = crate::perms::Policy::parse(&policy_hdr);
+            crate::js::spawn(page, load, url.clone(), (*doc).clone(), sheets, vw, jar.clone(), tx.clone(), wake.clone(), policy);
+        }
+        let images_ok = url.scheme == "drift" || url.scheme == "data" || crate::perms::allowed(&url, "images");
+
+        // images
+        let mut srcs: Vec<String> = vec![];
+        for n in doc.find_all("img") {
+            let e = doc.element(n).unwrap();
+            let src = e.attr("src").or_else(|| e.attr("data-src")).unwrap_or("").to_string();
+            if images_ok && !src.is_empty() && !srcs.contains(&src) && srcs.len() < 200 {
+                srcs.push(src);
+            }
+        }
+        let jobs = Arc::new(std::sync::Mutex::new(srcs));
+        let mut handles = vec![];
+        for _ in 0..6 {
+            let jobs = jobs.clone();
+            let base = base.clone();
+            let jar = jar.clone();
+            let tx = tx.clone();
+            let wake = wake.clone();
+            let top = url.clone();
+            handles.push(std::thread::spawn(move || loop {
+                let Some(src) = jobs.lock().unwrap().pop() else { break };
+                let Some(u) = base.resolve(&src) else { continue };
+                if let Ok(r) = net::fetch(&u, "GET", None, crate::perms::jar_for(&top, &u, jar.as_ref()).as_ref()) {
+                    if r.status < 400 {
+                        if let Some(img) = decode_image(&r.body) {
+                            let _ = tx.send(LoadMsg { page, load, kind: LoadKind::Image { src, img: Arc::new(img) } });
+                            wake();
+                        }
+                    }
+                }
+            }));
+        }
+        if want_favicon && (url.scheme == "http" || url.scheme == "https") {
+            let icon_href = doc
+                .find_all("link")
+                .into_iter()
+                .filter_map(|n| doc.element(n))
+                .find(|e| e.attr("rel").map(|r| r.to_ascii_lowercase().contains("icon")).unwrap_or(false) && !e.attr("href").unwrap_or("").ends_with(".svg"))
+                .and_then(|e| e.attr("href").map(|s| s.to_string()))
+                .unwrap_or_else(|| "/favicon.ico".into());
+            if let Some(u) = base.resolve(&icon_href) {
+                if let Ok(r) = net::fetch(&u, "GET", None, jar.as_ref()) {
+                    if r.status < 400 {
+                        if let Some(img) = decode_image(&r.body) {
+                            send(LoadKind::Favicon(Arc::new(img)));
+                        }
+                    }
+                }
+            }
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+}
+
+fn looks_html(b: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(&b[..b.len().min(512)]).to_ascii_lowercase();
+    s.contains("<html") || s.contains("<!doctype") || s.contains("<body") || s.contains("<div") || s.contains("<p")
+}
+
+fn file_name(u: &Url) -> String {
+    let p = u.path.split('?').next().unwrap_or("");
+    let n = p.rsplit('/').next().unwrap_or("");
+    String::from_utf8_lossy(&net::percent_decode(n)).to_string()
+}
+
+/// Does an error response carry a real page worth showing (a site's own 404 with
+/// navigation), rather than a bare "404 Not Found" stub?
+fn substantial_html(t: &str) -> bool {
+    let doc = html::parse(t);
+    let body = doc.find_tag(0, "body").unwrap_or(0);
+    let txt = doc.text_content(body);
+    txt.split_whitespace().count() > 40
+}
+
+pub fn downloads_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home).join("Downloads")
+}
+
+/// Fetch a stylesheet's text, inlining @imports (they must precede other rules, so prepend them).
+pub(crate) fn fetch_css(u: &Url, jar: Option<&Jar>, depth: u32) -> Option<String> {
+    let r = net::fetch(u, "GET", None, jar).ok()?;
+    if r.status >= 400 {
+        return None;
+    }
+    let text = net::decode_text(&r.body, &r.content_type());
+    if depth >= 2 || !text.contains("@import") {
+        return Some(text);
+    }
+    let sheet = css::parse_stylesheet(&text, 1000.0);
+    let mut out = String::new();
+    for imp in sheet.imports.iter().take(8) {
+        if let Some(iu) = r.url.resolve(imp) {
+            if let Some(s) = fetch_css(&iu, jar, depth + 1) {
+                out.push_str(&s);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str(&text);
+    Some(out)
+}
+
+fn ua_sheet() -> Stylesheet {
+    static UA: std::sync::OnceLock<Stylesheet> = std::sync::OnceLock::new();
+    UA.get_or_init(|| css::parse_stylesheet(style::UA_CSS, 1000.0)).clone()
+}
+
+pub fn decode_image(bytes: &[u8]) -> Option<Pixmap> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = if img.width() > 2400 || img.height() > 2400 { img.thumbnail(2400, 2400) } else { img };
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut pm = Pixmap::new(w.max(1), h.max(1))?;
+    let data = pm.data_mut();
+    for (i, p) in rgba.pixels().enumerate() {
+        let a = p[3] as u32;
+        data[i * 4] = (p[0] as u32 * a / 255) as u8;
+        data[i * 4 + 1] = (p[1] as u32 * a / 255) as u8;
+        data[i * 4 + 2] = (p[2] as u32 * a / 255) as u8;
+        data[i * 4 + 3] = a as u8;
+    }
+    Some(pm)
+}
+
+// ---------------- Page ----------------
+pub struct Page {
+    pub id: u64,
+    pub load_id: u64,
+    pub url: Url,
+    pub title: String,
+    pub doc: Option<Arc<Document>>,
+    pub css: Vec<String>,
+    pub styled_w: f32,
+    pub styles: Vec<Arc<Style>>,
+    pub images: HashMap<String, Arc<Pixmap>>,
+    pub image_dims: HashMap<String, (u32, u32)>,
+    pub layout: Option<LayoutResult>,
+    pub layout_w: f32,
+    pub dirty: bool,
+    pub scroll: f32,
+    pub target_scroll: f32,
+    pub form: FormState,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub favicon: Option<Arc<Pixmap>>,
+    pub find: Vec<R>,
+    pub find_idx: usize,
+    pub pending_fragment: Option<String>,
+    pub boost: Boost,
+    pub restore_scroll: Option<f32>,
+    pub progress: f32,
+    pub js: Option<crate::js::JsHandle>,
+    pub js_actions: Vec<crate::js::JsAction>,
+    pub console: Vec<(String, String)>,
+    /// Permissions this page asked for or used (for the address-bar indicator).
+    pub perm_used: Vec<String>,
+    /// Pop-ups Drift blocked on this page.
+    pub blocked_popups: Vec<String>,
+}
+
+static NEXT_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl Page {
+    pub fn new(url: Url) -> Page {
+        Page {
+            id: NEXT_PAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            load_id: 0,
+            url,
+            title: String::new(),
+            doc: None,
+            css: vec![],
+            styled_w: 0.0,
+            styles: vec![],
+            images: HashMap::new(),
+            image_dims: HashMap::new(),
+            layout: None,
+            layout_w: 0.0,
+            dirty: true,
+            scroll: 0.0,
+            target_scroll: 0.0,
+            form: FormState { values: HashMap::new(), checked: HashMap::new(), focused: None },
+            loading: false,
+            error: None,
+            favicon: None,
+            find: vec![],
+            find_idx: 0,
+            pending_fragment: None,
+            boost: Boost::default(),
+            restore_scroll: None,
+            progress: 0.0,
+            js: None,
+            js_actions: vec![],
+            console: vec![],
+            perm_used: vec![],
+            blocked_popups: vec![],
+        }
+    }
+
+    pub fn zoom(&self) -> f32 {
+        if self.boost.zoom > 0.0 { self.boost.zoom } else { 1.0 }
+    }
+
+    /// Accept a loader message. Returns true if anything changed.
+    pub fn accept(&mut self, msg: LoadKind, vw: f32) -> bool {
+        match msg {
+            LoadKind::Doc { url, doc, css, title } => {
+                self.pending_fragment = url.fragment.clone();
+                self.url = url;
+                self.title = title.unwrap_or_else(|| if self.url.host.is_empty() { self.url.to_string() } else { self.url.host.clone() });
+                self.css = css;
+                self.doc = Some(doc);
+                self.form = FormState { values: HashMap::new(), checked: HashMap::new(), focused: None };
+                self.restyle(vw);
+                self.error = None;
+                self.scroll = self.restore_scroll.unwrap_or(0.0);
+                self.target_scroll = self.scroll;
+                self.restore_scroll = None;
+                self.progress = 0.7;
+                self.loading = false;
+                true
+            }
+            LoadKind::Image { src, img } => {
+                self.image_dims.insert(src.clone(), (img.width(), img.height()));
+                self.images.insert(src, img);
+                self.dirty = true;
+                true
+            }
+            LoadKind::Favicon(img) => {
+                self.favicon = Some(img);
+                true
+            }
+            LoadKind::Download { .. } => {
+                self.loading = false;
+                true
+            }
+            LoadKind::JsReady(h) => {
+                self.js = Some(h);
+                // scripts run here, so <noscript> fallbacks go away
+                self.restyle(vw);
+                true
+            }
+            LoadKind::Dom { doc, css, title, form } => {
+                if let Some(c) = css {
+                    self.css = c;
+                }
+                if let Some(t) = title {
+                    self.title = t;
+                }
+                if let Some((v, c)) = form {
+                    self.form.values.extend(v);
+                    self.form.checked.extend(c);
+                }
+                self.doc = Some(doc);
+                self.restyle(vw);
+                true
+            }
+            LoadKind::Js(a) => {
+                if let crate::js::JsAction::Log(l, m) = &a {
+                    self.console.push((l.clone(), m.clone()));
+                    if self.console.len() > 500 {
+                        self.console.remove(0);
+                    }
+                    if l != "alert" {
+                        return false;
+                    }
+                }
+                self.js_actions.push(a);
+                true
+            }
+            LoadKind::Error { url, msg } => {
+                self.loading = false;
+                self.error = Some(msg.clone());
+                self.url = url.clone();
+                self.title = "No connection".into();
+                let prob = if msg.contains("decode") || msg.contains("Download failed") { crate::errpages::Problem::Other(&msg) } else { crate::errpages::Problem::NoConnection };
+                let html = crate::errpages::page(prob, &url.to_string());
+                let doc = html::parse(&html);
+                self.css = doc.find_all("style").into_iter().map(|n| doc.text_content(n)).collect();
+                self.doc = Some(Arc::new(doc));
+                self.restyle(vw);
+                true
+            }
+        }
+    }
+
+    pub fn restyle(&mut self, vw: f32) {
+        if let Some(doc) = &self.doc {
+            let mut sheets: Vec<(Stylesheet, u8)> = vec![(ua_sheet(), 0)];
+            if self.js.is_some() {
+                sheets.push((css::parse_stylesheet("noscript { display: none }", vw), 0));
+            }
+            if !self.boost.reader {
+                for c in &self.css {
+                    sheets.push((css::parse_stylesheet(c, vw), 1));
+                }
+            }
+            self.styled_w = vw;
+            if self.boost.reader {
+                sheets.push((css::parse_stylesheet(crate::internal::READER_CSS, vw), 2));
+            }
+            if let Some(b) = self.boost.stylesheet(vw) {
+                sheets.push((b, 3));
+            }
+            self.styles = style::compute(doc, &sheets, vw);
+            self.dirty = true;
+        }
+    }
+
+    pub fn ensure_layout(&mut self, w: f32, fonts: &Fonts) {
+        let lw = (w / self.zoom()).floor();
+        if !self.dirty && (self.layout_w - lw).abs() < 0.5 && self.layout.is_some() {
+            return;
+        }
+        if (self.styled_w - lw).abs() > 1.0 && self.css.iter().any(|c| c.contains("@media")) && !self.boost.reader {
+            self.restyle(lw);
+        }
+        let Some(doc) = &self.doc else { return };
+        if self.styles.len() != doc.nodes.len() {
+            return;
+        }
+        let res = Layout::new(doc, &self.styles, fonts, &self.image_dims, &self.form).run(lw);
+        if let Some(js) = &self.js {
+            if let Ok(mut sh) = js.shared.lock() {
+                sh.rects.clear();
+                for (r, n) in &res.out.boxes {
+                    sh.rects.entry(*n).or_insert((r.x, r.y, r.w, r.h));
+                }
+                sh.vw = lw;
+            }
+        }
+        self.layout = Some(res);
+        self.layout_w = lw;
+        self.dirty = false;
+        if let Some(f) = self.pending_fragment.take() {
+            self.scroll_to_fragment(&f);
+        }
+    }
+
+    pub fn scroll_to_fragment(&mut self, f: &str) {
+        let Some(doc) = &self.doc else { return };
+        let decoded = String::from_utf8_lossy(&net::percent_decode(f)).to_string();
+        if let Some(node) = doc.find_id(&decoded) {
+            if let Some(l) = &self.layout {
+                // nearest box for node or its descendants
+                let y = l.out.boxes.iter().find(|(_, n)| *n == node || doc.ancestors(*n).any(|a| a == node)).map(|(r, _)| r.y).or_else(|| {
+                    l.out.items.iter().find_map(|it| if let Item::Text { node: tn, y, size, .. } = it { if *tn == node || doc.ancestors(*tn).any(|a| a == node) { Some(y - size) } else { None } } else { None })
+                });
+                if let Some(y) = y {
+                    self.target_scroll = (y - 8.0).max(0.0);
+                    self.scroll = self.target_scroll;
+                }
+            }
+        }
+    }
+
+    pub fn content_height(&self) -> f32 {
+        self.layout.as_ref().map(|l| l.height).unwrap_or(0.0) * self.zoom()
+    }
+
+    pub fn clamp_scroll(&mut self, view_h: f32) {
+        let max = (self.content_height() - view_h).max(0.0);
+        self.target_scroll = self.target_scroll.clamp(0.0, max);
+        self.scroll = self.scroll.clamp(0.0, max.max(self.scroll.min(max)));
+    }
+
+    /// Returns true while animating.
+    pub fn animate(&mut self) -> bool {
+        let d = self.target_scroll - self.scroll;
+        if d.abs() < 0.5 {
+            self.scroll = self.target_scroll;
+            false
+        } else {
+            self.scroll += d * 0.35;
+            true
+        }
+    }
+
+    pub fn bg(&self) -> Color {
+        let c = self.layout.as_ref().map(|l| l.bg).unwrap_or(Color::WHITE);
+        self.boost.color(c)
+    }
+
+    pub fn paint(&self, cv: &mut Canvas, view_h: f32, hover_link: Option<&str>) {
+        let Some(l) = &self.layout else { return };
+        let zoom = self.zoom();
+        let base_scale = cv.scale;
+        cv.scale = base_scale * zoom;
+        let scroll = self.scroll / zoom;
+        let vh = view_h / zoom;
+        cv.dy = -scroll;
+        let boost = self.boost.clone();
+        let col = |c: Color| boost.color(c);
+        for it in &l.out.items {
+            let (top, bot) = it.bounds();
+            if bot < scroll - 50.0 || top > scroll + vh + 50.0 {
+                continue;
+            }
+            match it {
+                Item::Rect { r, color, radius } => cv.fill_rrect(r.x, r.y, r.w, r.h, *radius, col(*color)),
+                Item::Border { r, w, c, radius } => {
+                    if *radius > 0.0 && w.iter().all(|&x| x == w[0]) && c.iter().all(|&x| x == c[0]) {
+                        cv.stroke_rrect(r.x, r.y, r.w, r.h, *radius, w[0], col(c[0]));
+                    } else {
+                        cv.fill_rect(r.x, r.y, r.w, w[0], col(c[0]));
+                        cv.fill_rect(r.x + r.w - w[1], r.y, w[1], r.h, col(c[1]));
+                        cv.fill_rect(r.x, r.y + r.h - w[2], r.w, w[2], col(c[2]));
+                        cv.fill_rect(r.x, r.y, w[3], r.h, col(c[3]));
+                    }
+                }
+                Item::Text { x, y, text, font, size, color, underline, strike, .. } => {
+                    let c = col(*color);
+                    let w = cv.text(*x, *y, text, *font, *size, c);
+                    if *underline {
+                        cv.fill_rect(*x, y + size * 0.12, w, (size / 14.0).max(1.0), c);
+                    }
+                    if *strike {
+                        cv.fill_rect(*x, y - size * 0.3, w, (size / 14.0).max(1.0), c);
+                    }
+                }
+                Item::Image { r, src, radius } => {
+                    if let Some(img) = self.images.get(src) {
+                        if *radius > 0.0 {
+                            cv.image(img, r.x, r.y, r.w, r.h);
+                        } else {
+                            cv.image(img, r.x, r.y, r.w, r.h);
+                        }
+                    } else {
+                        cv.fill_rect(r.x, r.y, r.w, r.h, col(Color::rgba(0, 0, 0, 14)));
+                    }
+                }
+                Item::Bullet { cx, cy, r, color, kind } => match kind {
+                    0 => cv.circle(*cx, *cy, *r, col(*color)),
+                    1 => cv.stroke_circle(*cx, *cy, *r - 0.5, 1.0, col(*color)),
+                    _ => cv.fill_rect(cx - r, cy - r, r * 2.0, r * 2.0, col(*color)),
+                },
+                Item::Check { r, checked, radio } => {
+                    let rad = if *radio { r.w / 2.0 } else { 3.0 };
+                    if *checked {
+                        cv.fill_rrect(r.x, r.y, r.w, r.h, rad, Color::rgb(40, 110, 240));
+                        if *radio {
+                            cv.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w * 0.2, Color::WHITE);
+                        } else {
+                            cv.polyline(&[(r.x + 3.0, r.y + 7.0), (r.x + 6.0, r.y + 10.0), (r.x + 11.0, r.y + 4.0)], 2.0, Color::WHITE);
+                        }
+                    } else {
+                        cv.fill_rrect(r.x, r.y, r.w, r.h, rad, col(Color::WHITE));
+                        cv.stroke_rrect(r.x, r.y, r.w, r.h, rad, 1.0, Color::rgb(140, 140, 150));
+                    }
+                }
+                Item::Caret { x, y, h, .. } => cv.fill_rect(*x, *y, 1.5, *h, Color::rgb(30, 90, 250)),
+            }
+        }
+        // find highlights
+        for (i, r) in self.find.iter().enumerate() {
+            let c = if i == self.find_idx { Color::rgba(255, 150, 0, 150) } else { Color::rgba(255, 230, 0, 120) };
+            cv.fill_rrect(r.x - 1.0, r.y, r.w + 2.0, r.h, 2.0, c);
+        }
+        // hovered link underline hint
+        if let Some(h) = hover_link {
+            for (r, l) in &l.out.links {
+                if &**l == h {
+                    cv.fill_rect(r.x, r.y + r.h - 2.0, r.w, 1.0, Color::rgba(11, 87, 208, 120));
+                }
+            }
+        }
+        cv.dy = 0.0;
+        cv.scale = base_scale;
+    }
+
+    fn to_doc(&self, x: f32, y: f32) -> (f32, f32) {
+        let z = self.zoom();
+        (x / z, (y + self.scroll) / z)
+    }
+
+    pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
+        let l = self.layout.as_ref()?;
+        let (dx, dy) = self.to_doc(x, y);
+        l.out.links.iter().rev().find(|(r, _)| r.contains(dx, dy)).map(|(_, h)| h.to_string())
+    }
+
+    pub fn input_at(&self, x: f32, y: f32) -> Option<(NodeId, InputKind)> {
+        let l = self.layout.as_ref()?;
+        let (dx, dy) = self.to_doc(x, y);
+        l.out.inputs.iter().rev().find(|(r, _, _)| r.contains(dx, dy)).map(|(_, n, k)| (*n, *k))
+    }
+
+    pub fn box_at(&self, x: f32, y: f32) -> Option<(NodeId, R)> {
+        let l = self.layout.as_ref()?;
+        let (dx, dy) = self.to_doc(x, y);
+        // smallest box containing point
+        l.out.boxes.iter().filter(|(r, _)| r.contains(dx, dy) && r.w * r.h > 4.0).min_by(|a, b| (a.0.w * a.0.h).partial_cmp(&(b.0.w * b.0.h)).unwrap()).map(|(r, n)| {
+            let z = self.zoom();
+            (*n, R::new(r.x * z, r.y * z - self.scroll, r.w * z, r.h * z))
+        })
+    }
+
+    pub fn resolve(&self, href: &str) -> Option<Url> {
+        let mut base = self.url.clone();
+        if let Some(doc) = &self.doc {
+            if let Some(b) = doc.find_tag(0, "base") {
+                if let Some(h) = doc.element(b).and_then(|e| e.attr("href")) {
+                    if let Some(u) = self.url.resolve(h) {
+                        base = u;
+                    }
+                }
+            }
+        }
+        base.resolve(href)
+    }
+
+    pub fn update_find(&mut self, q: &str) {
+        self.find.clear();
+        self.find_idx = 0;
+        let q = q.to_lowercase();
+        if q.is_empty() {
+            return;
+        }
+        let Some(l) = &self.layout else { return };
+        let z = self.zoom();
+        // Build a flat string of text items joined by spaces.
+        let mut flat = String::new();
+        let mut spans: Vec<(usize, usize, usize)> = vec![]; // (start byte, end byte, item idx)
+        for (i, it) in l.out.items.iter().enumerate() {
+            if let Item::Text { text, .. } = it {
+                let s = flat.len();
+                flat.push_str(&text.to_lowercase());
+                spans.push((s, flat.len(), i));
+                flat.push(' ');
+            }
+        }
+        let mut start = 0;
+        let fonts_hint = 0.55;
+        while let Some(p) = flat[start..].find(&q) {
+            let a = start + p;
+            let b = a + q.len();
+            for &(s, e, i) in &spans {
+                if e <= a || s >= b {
+                    continue;
+                }
+                if let Item::Text { x, y, text, size, .. } = &l.out.items[i] {
+                    let n = text.chars().count().max(1) as f32;
+                    let cw = text.len() as f32;
+                    let _ = fonts_hint;
+                    let approx_w = |bytes: usize| bytes as f32 / cw * n;
+                    let from = a.saturating_sub(s).min(e - s);
+                    let to = (b - s).min(e - s);
+                    // estimate x by proportion of characters (refined on paint via measure)
+                    let total_w = size * 0.55 * n;
+                    let x0 = x + total_w * approx_w(from) / n;
+                    let x1 = x + total_w * approx_w(to) / n;
+                    self.find.push(R::new(x0 * z, (y - size) * z, (x1 - x0) * z, size * 1.3 * z));
+                }
+            }
+            start = b;
+        }
+        let _ = z;
+    }
+
+    pub fn refine_find(&mut self, fonts: &Fonts, q: &str) {
+        // precise x positions using real font metrics
+        let Some(l) = &self.layout else { return };
+        let ql = q.to_lowercase();
+        let z = self.zoom();
+        let mut out = vec![];
+        let mut flat = String::new();
+        let mut spans = vec![];
+        for (i, it) in l.out.items.iter().enumerate() {
+            if let Item::Text { text, .. } = it {
+                let s = flat.len();
+                flat.push_str(&text.to_lowercase());
+                spans.push((s, flat.len(), i));
+                flat.push(' ');
+            }
+        }
+        let mut start = 0;
+        while !ql.is_empty() {
+            let Some(p) = flat[start..].find(&ql) else { break };
+            let a = start + p;
+            let b = a + ql.len();
+            for &(s, e, i) in &spans {
+                if e <= a || s >= b {
+                    continue;
+                }
+                if let Item::Text { x, y, text, font, size, .. } = &l.out.items[i] {
+                    let lower = text.to_lowercase();
+                    let from = a.saturating_sub(s).min(lower.len());
+                    let to = (b - s).min(lower.len());
+                    let pre: String = lower.get(..from).map(|s| s.to_string()).unwrap_or_default();
+                    let mid: String = lower.get(from..to).map(|s| s.to_string()).unwrap_or_default();
+                    let x0 = x + fonts.measure(*font, *size, &pre);
+                    let w = fonts.measure(*font, *size, &mid);
+                    out.push(R::new(x0 * z, (y - size * 0.95) * z, w * z, size * 1.25 * z));
+                }
+            }
+            start = b;
+        }
+        self.find = out;
+        self.find_idx = 0;
+    }
+
+    pub fn scroll_to_find(&mut self, view_h: f32) {
+        if let Some(r) = self.find.get(self.find_idx) {
+            if r.y < self.target_scroll || r.y > self.target_scroll + view_h - 40.0 {
+                self.target_scroll = (r.y - view_h / 3.0).max(0.0);
+            }
+        }
+    }
+
+    /// Build form submission: returns (url, method, body)
+    pub fn submit_form(&self, from: NodeId) -> Option<(Url, String, Option<Vec<u8>>)> {
+        let doc = self.doc.as_ref()?;
+        let form = std::iter::once(from).chain(doc.ancestors(from)).find(|&n| doc.tag(n) == "form")?;
+        let fe = doc.element(form)?;
+        let action = fe.attr("action").unwrap_or("");
+        let method = fe.attr("method").unwrap_or("get").to_ascii_uppercase();
+        let mut pairs: Vec<(String, String)> = vec![];
+        let mut stack = vec![form];
+        while let Some(n) = stack.pop() {
+            for &c in doc.nodes[n].children.iter().rev() {
+                stack.push(c);
+            }
+            let Some(e) = doc.element(n) else { continue };
+            let Some(name) = e.attr("name") else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            match e.tag.as_str() {
+                "input" => {
+                    let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
+                    match ty.as_str() {
+                        "checkbox" | "radio" => {
+                            if self.form.checked.get(&n).copied().unwrap_or(e.attr("checked").is_some()) {
+                                pairs.push((name.into(), e.attr("value").unwrap_or("on").into()));
+                            }
+                        }
+                        "submit" | "button" | "image" | "reset" => {
+                            if n == from {
+                                pairs.push((name.into(), e.attr("value").unwrap_or("").into()));
+                            }
+                        }
+                        _ => {
+                            let v = self.form.values.get(&n).cloned().unwrap_or_else(|| e.attr("value").unwrap_or("").to_string());
+                            pairs.push((name.into(), v));
+                        }
+                    }
+                }
+                "textarea" => {
+                    let v = self.form.values.get(&n).cloned().unwrap_or_else(|| doc.text_content(n));
+                    pairs.push((name.into(), v));
+                }
+                "select" => {
+                    let opts: Vec<NodeId> = doc.find_all("option").into_iter().filter(|&o| doc.ancestors(o).any(|a| a == n)).collect();
+                    let chosen = self.form.values.get(&n).cloned();
+                    let pick = opts.iter().find(|&&o| chosen.as_deref().map(|c| doc.text_content(o).trim() == c).unwrap_or(doc.element(o).unwrap().attr("selected").is_some())).or(opts.first());
+                    if let Some(&o) = pick {
+                        let oe = doc.element(o).unwrap();
+                        pairs.push((name.into(), oe.attr("value").map(|s| s.to_string()).unwrap_or_else(|| doc.text_content(o).trim().to_string())));
+                    }
+                }
+                "button" => {
+                    if n == from {
+                        pairs.push((name.into(), e.attr("value").unwrap_or("").into()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let q = pairs.iter().map(|(k, v)| format!("{}={}", net::url_encode(k), net::url_encode(v))).collect::<Vec<_>>().join("&");
+        let target = self.resolve(action)?;
+        if method == "POST" {
+            Some((target, "POST".into(), Some(q.into_bytes())))
+        } else {
+            let mut t = target;
+            let base = t.path.split('?').next().unwrap_or("/").to_string();
+            t.path = format!("{}?{}", base, q);
+            t.fragment = None;
+            Some((t, "GET".into(), None))
+        }
+    }
+
+    pub fn select_options(&self, n: NodeId) -> Vec<String> {
+        let Some(doc) = &self.doc else { return vec![] };
+        doc.find_all("option").into_iter().filter(|&o| doc.ancestors(o).any(|a| a == n)).map(|o| doc.text_content(o).trim().to_string()).collect()
+    }
+
+    /// A CSS selector that identifies an element reasonably uniquely (for Zap).
+    pub fn selector_for(&self, n: NodeId) -> String {
+        let Some(doc) = &self.doc else { return String::new() };
+        let mut parts = vec![];
+        let mut cur = Some(n);
+        let mut depth = 0;
+        while let Some(c) = cur {
+            let Some(e) = doc.element(c) else { break };
+            if matches!(e.tag.as_str(), "html" | "body") {
+                break;
+            }
+            if let Some(id) = &e.id {
+                if id.chars().all(|ch| ch.is_alphanumeric() || ch == '-' || ch == '_') && !id.chars().next().unwrap_or('0').is_ascii_digit() {
+                    parts.push(format!("#{}", id));
+                    break;
+                }
+            }
+            let mut s = e.tag.clone();
+            for cl in e.classes.iter().take(3) {
+                if cl.chars().all(|ch| ch.is_alphanumeric() || ch == '-' || ch == '_') {
+                    s.push('.');
+                    s.push_str(cl);
+                }
+            }
+            if e.classes.is_empty() {
+                let (idx, _) = doc.element_index(c);
+                s.push_str(&format!(":nth-child({})", idx + 1));
+            }
+            parts.push(s);
+            depth += 1;
+            if depth >= 4 {
+                break;
+            }
+            cur = doc.nodes[c].parent;
+        }
+        parts.reverse();
+        let sel = parts.join(" > ");
+        if parts.len() > 0 && !sel.starts_with('#') && depth >= 4 {
+            sel
+        } else {
+            sel
+        }
+    }
+
+    pub fn text_of(&self, n: NodeId) -> String {
+        self.doc.as_ref().map(|d| d.text_content(n)).unwrap_or_default()
+    }
+
+    pub fn is_text_node(&self, n: NodeId) -> bool {
+        self.doc.as_ref().map(|d| matches!(d.nodes[n].kind, NodeKind::Text(_))).unwrap_or(false)
+    }
+}
+
+/// Night boost: invert lightness while roughly keeping hue.
+pub fn night(c: Color) -> Color {
+    let (r, g, b) = (c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let l = (mx + mn) / 2.0;
+    let nl = 1.0 - l;
+    let nl = 0.08 + nl * 0.84;
+    let d = nl - l;
+    let f = |v: f32| ((v + d).clamp(0.0, 1.0) * 255.0) as u8;
+    Color { r: f(r), g: f(g), b: f(b), a: c.a }
+}
+
+/// Colour boost: move every colour onto the chosen hue while keeping its lightness, so
+/// whites become a soft tint, darks a deep tone and accents shift to the new hue.
+pub fn tint(c: Color, hue: f32, amt: f32) -> Color {
+    let (r, g, b) = (c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let l = (mx + mn) / 2.0;
+    let d = mx - mn;
+    let s = if d < 1e-5 { 0.0 } else { d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-5) };
+    let a = amt.clamp(0.0, 1.0);
+    // neutrals pick up saturation, more so in the mid-tones than at pure white/black
+    let edge = 1.0 - (2.0 * l - 1.0).abs().powf(2.2);
+    let ns = (s.max(0.18 + 0.55 * a) * (0.35 + 0.65 * edge)).min(1.0);
+    let nl = if l > 0.9 { l - 0.05 * a } else { l };
+    let t = Color::from_hsl(hue, ns, nl);
+    let m = 0.35 + 0.65 * a;
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * m).round().clamp(0.0, 255.0) as u8;
+    Color { r: f(c.r, t.r), g: f(c.g, t.g), b: f(c.b, t.b), a: c.a }
+}

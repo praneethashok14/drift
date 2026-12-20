@@ -1,0 +1,499 @@
+//! Software rendering: fonts, glyph cache, and a Canvas over a tiny-skia Pixmap.
+
+use crate::engine::style::{Color, FontFamily};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform};
+
+pub type FontId = usize;
+pub const SANS: FontId = 0;
+pub const SANS_BOLD: FontId = 1;
+pub const SANS_ITALIC: FontId = 2;
+pub const SANS_BOLD_ITALIC: FontId = 3;
+pub const SERIF: FontId = 4;
+pub const SERIF_BOLD: FontId = 5;
+pub const MONO: FontId = 6;
+pub const MONO_BOLD: FontId = 7;
+pub const FALLBACK: FontId = 8;
+pub const UI_MEDIUM: FontId = 9;
+pub const UI_SEMIBOLD: FontId = 10;
+
+static FONT_DATA: [&[u8]; 11] = [
+    include_bytes!("../assets/fonts/Inter-Regular.otf"),
+    include_bytes!("../assets/fonts/Inter-Bold.otf"),
+    include_bytes!("../assets/fonts/Inter-Italic.otf"),
+    include_bytes!("../assets/fonts/Inter-BoldItalic.otf"),
+    include_bytes!("../assets/fonts/DejaVuSerif.ttf"),
+    include_bytes!("../assets/fonts/DejaVuSerif-Bold.ttf"),
+    include_bytes!("../assets/fonts/DejaVuSansMono.ttf"),
+    include_bytes!("../assets/fonts/DejaVuSansMono-Bold.ttf"),
+    include_bytes!("../assets/fonts/DejaVuSans.ttf"),
+    include_bytes!("../assets/fonts/Inter-Medium.otf"),
+    include_bytes!("../assets/fonts/Inter-SemiBold.otf"),
+];
+
+pub struct Fonts {
+    fonts: Vec<fontdue::Font>,
+    advance: RefCell<HashMap<(FontId, char, u32), f32>>,
+    glyphs: RefCell<HashMap<(FontId, char, u32), (fontdue::Metrics, Vec<u8>)>>,
+}
+
+pub fn pick_font(family: FontFamily, weight: u16, italic: bool) -> FontId {
+    let bold = weight >= 600;
+    match family {
+        FontFamily::Sans => match (bold, italic) {
+            (false, false) => if weight == 500 { UI_MEDIUM } else { SANS },
+            (true, false) => SANS_BOLD,
+            (false, true) => SANS_ITALIC,
+            (true, true) => SANS_BOLD_ITALIC,
+        },
+        FontFamily::Serif => if bold { SERIF_BOLD } else { SERIF },
+        FontFamily::Mono => if bold { MONO_BOLD } else { MONO },
+    }
+}
+
+impl Fonts {
+    pub fn load() -> Fonts {
+        let fonts = FONT_DATA
+            .iter()
+            .map(|d| fontdue::Font::from_bytes(*d, fontdue::FontSettings::default()).expect("font"))
+            .collect();
+        Fonts { fonts, advance: RefCell::new(HashMap::new()), glyphs: RefCell::new(HashMap::new()) }
+    }
+
+    fn resolve(&self, font: FontId, c: char) -> FontId {
+        if self.fonts[font].lookup_glyph_index(c) != 0 || c.is_whitespace() {
+            font
+        } else if self.fonts[FALLBACK].lookup_glyph_index(c) != 0 {
+            FALLBACK
+        } else {
+            font
+        }
+    }
+
+    pub fn char_width(&self, font: FontId, size: f32, c: char) -> f32 {
+        let key = (font, c, (size * 8.0) as u32);
+        if let Some(w) = self.advance.borrow().get(&key) {
+            return *w;
+        }
+        let f = self.resolve(font, c);
+        let w = if c == '\u{a0}' { self.fonts[f].metrics(' ', size).advance_width } else { self.fonts[f].metrics(c, size).advance_width };
+        self.advance.borrow_mut().insert(key, w);
+        w
+    }
+
+    pub fn measure(&self, font: FontId, size: f32, text: &str) -> f32 {
+        text.chars().map(|c| self.char_width(font, size, c)).sum()
+    }
+
+    pub fn ascent(&self, font: FontId, size: f32) -> f32 {
+        self.fonts[font].horizontal_line_metrics(size).map(|m| m.ascent).unwrap_or(size * 0.8)
+    }
+    pub fn descent(&self, font: FontId, size: f32) -> f32 {
+        self.fonts[font].horizontal_line_metrics(size).map(|m| -m.descent).unwrap_or(size * 0.2)
+    }
+
+    /// Truncate text with ellipsis to fit width.
+    pub fn ellipsize(&self, font: FontId, size: f32, text: &str, max_w: f32) -> String {
+        if self.measure(font, size, text) <= max_w {
+            return text.to_string();
+        }
+        let ell = self.measure(font, size, "…");
+        let mut w = 0.0;
+        let mut out = String::new();
+        for c in text.chars() {
+            let cw = self.char_width(font, size, c);
+            if w + cw + ell > max_w {
+                break;
+            }
+            w += cw;
+            out.push(c);
+        }
+        out.push('…');
+        out
+    }
+
+    fn with_glyph<R>(&self, font: FontId, c: char, px: f32, f: impl FnOnce(&fontdue::Metrics, &[u8]) -> R) -> R {
+        let key = (font, c, (px * 4.0) as u32);
+        if !self.glyphs.borrow().contains_key(&key) {
+            let real = self.resolve(font, c);
+            let g = self.fonts[real].rasterize(c, px);
+            let mut cache = self.glyphs.borrow_mut();
+            if cache.len() > 20000 {
+                cache.clear();
+            }
+            cache.insert(key, g);
+        }
+        let cache = self.glyphs.borrow();
+        let (m, bm) = cache.get(&key).unwrap();
+        f(m, bm)
+    }
+}
+
+pub fn paint_of(c: Color) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color_rgba8(c.r, c.g, c.b, c.a);
+    p.anti_alias = true;
+    p
+}
+
+pub fn rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let mut pb = PathBuilder::new();
+    if r <= 0.01 {
+        pb.push_rect(Rect::from_xywh(x, y, w, h)?);
+        return pb.finish();
+    }
+    let k = 0.5523 * r;
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+pub struct Canvas<'a> {
+    pub pm: &'a mut Pixmap,
+    pub fonts: &'a Fonts,
+    pub scale: f32,
+    pub clip: Option<(f32, f32, f32, f32)>,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(pm: &'a mut Pixmap, fonts: &'a Fonts, scale: f32) -> Self {
+        Canvas { pm, fonts, scale, clip: None, dx: 0.0, dy: 0.0 }
+    }
+    pub fn width(&self) -> f32 {
+        self.pm.width() as f32 / self.scale
+    }
+    pub fn height(&self) -> f32 {
+        self.pm.height() as f32 / self.scale
+    }
+    fn tf(&self) -> Transform {
+        Transform::from_row(self.scale, 0.0, 0.0, self.scale, self.dx * self.scale, self.dy * self.scale)
+    }
+    fn clipped(&self, x: f32, y: f32, w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
+        match self.clip {
+            None => Some((x, y, w, h)),
+            Some((cx, cy, cw, ch)) => {
+                let x0 = x.max(cx);
+                let y0 = y.max(cy);
+                let x1 = (x + w).min(cx + cw);
+                let y1 = (y + h).min(cy + ch);
+                if x1 <= x0 || y1 <= y0 { None } else { Some((x0, y0, x1 - x0, y1 - y0)) }
+            }
+        }
+    }
+    pub fn clear(&mut self, c: Color) {
+        self.pm.fill(tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a));
+    }
+    pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Color) {
+        if c.a == 0 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let Some((x, y, w, h)) = self.clipped(x, y, w, h) else { return };
+        if let Some(r) = Rect::from_xywh(x, y, w, h) {
+            let mut p = paint_of(c);
+            p.anti_alias = false;
+            let tf = self.tf();
+            self.pm.fill_rect(r, &p, tf, None);
+        }
+    }
+    pub fn fill_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
+        if c.a == 0 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        if let Some((cx, cy, cw, ch)) = self.clip {
+            if x + w < cx || y + h < cy || x > cx + cw || y > cy + ch {
+                return;
+            }
+        }
+        if r <= 0.0 {
+            return self.fill_rect(x, y, w, h, c);
+        }
+        if let Some(path) = rrect_path(x, y, w, h, r) {
+            let tf = self.tf();
+            self.pm.fill_path(&path, &paint_of(c), FillRule::Winding, tf, None);
+        }
+    }
+    pub fn stroke_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: Color) {
+        if c.a == 0 {
+            return;
+        }
+        if let Some(path) = rrect_path(x + width / 2.0, y + width / 2.0, w - width, h - width, r) {
+            let stroke = Stroke { width, ..Stroke::default() };
+            let tf = self.tf();
+            self.pm.stroke_path(&path, &paint_of(c), &stroke, tf, None);
+        }
+    }
+    pub fn circle(&mut self, cx: f32, cy: f32, r: f32, c: Color) {
+        if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
+            let tf = self.tf();
+            self.pm.fill_path(&p, &paint_of(c), FillRule::Winding, tf, None);
+        }
+    }
+    pub fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, w: f32, c: Color) {
+        if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
+            let tf = self.tf();
+            self.pm.stroke_path(&p, &paint_of(c), &Stroke { width: w, ..Stroke::default() }, tf, None);
+        }
+    }
+    pub fn polyline(&mut self, pts: &[(f32, f32)], w: f32, c: Color) {
+        if pts.len() < 2 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(pts[0].0, pts[0].1);
+        for p in &pts[1..] {
+            pb.line_to(p.0, p.1);
+        }
+        if let Some(path) = pb.finish() {
+            let stroke = Stroke { width: w, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+            let tf = self.tf();
+            self.pm.stroke_path(&path, &paint_of(c), &stroke, tf, None);
+        }
+    }
+    pub fn polygon(&mut self, pts: &[(f32, f32)], c: Color) {
+        let mut pb = PathBuilder::new();
+        pb.move_to(pts[0].0, pts[0].1);
+        for p in &pts[1..] {
+            pb.line_to(p.0, p.1);
+        }
+        pb.close();
+        if let Some(path) = pb.finish() {
+            let tf = self.tf();
+            self.pm.fill_path(&path, &paint_of(c), FillRule::Winding, tf, None);
+        }
+    }
+    pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, w: f32, c: Color) {
+        self.polyline(&[(x1, y1), (x2, y2)], w, c);
+    }
+    /// Soft drop shadow built from layered translucent rounded rects.
+    pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, c: Color) {
+        let steps = 10;
+        for i in 0..steps {
+            let t = (i + 1) as f32 / steps as f32;
+            let grow = blur * (1.0 - t);
+            let a = c.a as f32 * 0.2 * t * t;
+            self.fill_rrect(x - grow, y - grow + blur * 0.3, w + grow * 2.0, h + grow * 2.0, r + grow, Color { a: a as u8, ..c });
+        }
+    }
+    /// Draw text with its baseline at y. Returns advance width.
+    pub fn text(&mut self, x: f32, y: f32, s: &str, font: FontId, size: f32, c: Color) -> f32 {
+        if c.a == 0 {
+            return self.fonts.measure(font, size, s);
+        }
+        let px = size * self.scale;
+        let mut pen = x;
+        let pw = self.pm.width() as i32;
+        let ph = self.pm.height() as i32;
+        let clip = self.clip.map(|(cx, cy, cw, ch)| {
+            (((cx + self.dx) * self.scale) as i32, ((cy + self.dy) * self.scale) as i32, ((cx + cw + self.dx) * self.scale).ceil() as i32, ((cy + ch + self.dy) * self.scale).ceil() as i32)
+        });
+        let (ox, oy) = (self.dx, self.dy);
+        let scale = self.scale;
+        let fonts = self.fonts;
+        let data = self.pm.data_mut();
+        for ch in s.chars() {
+            let adv = fonts.char_width(font, size, ch);
+            if !ch.is_whitespace() {
+                fonts.with_glyph(font, ch, px, |m, bm| {
+                    let gx = ((pen + ox) * scale).round() as i32 + m.xmin;
+                    let gy = ((y + oy) * scale).round() as i32 - m.height as i32 - m.ymin;
+                    for row in 0..m.height as i32 {
+                        let py = gy + row;
+                        if py < 0 || py >= ph {
+                            continue;
+                        }
+                        if let Some((_, cy0, _, cy1)) = clip {
+                            if py < cy0 || py >= cy1 {
+                                continue;
+                            }
+                        }
+                        for col in 0..m.width as i32 {
+                            let pxx = gx + col;
+                            if pxx < 0 || pxx >= pw {
+                                continue;
+                            }
+                            if let Some((cx0, _, cx1, _)) = clip {
+                                if pxx < cx0 || pxx >= cx1 {
+                                    continue;
+                                }
+                            }
+                            let cov = bm[(row * m.width as i32 + col) as usize] as u32;
+                            if cov == 0 {
+                                continue;
+                            }
+                            let a = cov * c.a as u32 / 255;
+                            let i = ((py * pw + pxx) * 4) as usize;
+                            let inv = 255 - a;
+                            data[i] = ((c.r as u32 * a + data[i] as u32 * inv) / 255) as u8;
+                            data[i + 1] = ((c.g as u32 * a + data[i + 1] as u32 * inv) / 255) as u8;
+                            data[i + 2] = ((c.b as u32 * a + data[i + 2] as u32 * inv) / 255) as u8;
+                            data[i + 3] = (a + data[i + 3] as u32 * inv / 255) as u8;
+                        }
+                    }
+                });
+            }
+            pen += adv;
+        }
+        pen - x
+    }
+    /// Text vertically centered in a box of height h starting at y.
+    pub fn text_mid(&mut self, x: f32, y: f32, h: f32, s: &str, font: FontId, size: f32, c: Color) -> f32 {
+        let asc = self.fonts.ascent(font, size);
+        let desc = self.fonts.descent(font, size);
+        let base = y + (h - (asc + desc)) / 2.0 + asc;
+        self.text(x, base, s, font, size, c)
+    }
+    pub fn image(&mut self, img: &Pixmap, x: f32, y: f32, w: f32, h: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let sx = w / img.width() as f32;
+        let sy = h / img.height() as f32;
+        let tf = Transform::from_row(sx * self.scale, 0.0, 0.0, sy * self.scale, (x + self.dx) * self.scale, (y + self.dy) * self.scale);
+        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
+        self.pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
+    }
+    /// Blit a pixmap already at device scale, at logical position.
+    pub fn blit(&mut self, src: &Pixmap, x: f32, y: f32, opacity: f32) {
+        let paint = PixmapPaint { opacity, ..PixmapPaint::default() };
+        self.pm.draw_pixmap(((x + self.dx) * self.scale).round() as i32, ((y + self.dy) * self.scale).round() as i32, src.as_ref(), &paint, Transform::identity(), None);
+    }
+    /// Blit with rounded-corner mask.
+    pub fn blit_rounded(&mut self, src: &Pixmap, x: f32, y: f32, r: f32) {
+        let w = src.width() as f32 / self.scale;
+        let h = src.height() as f32 / self.scale;
+        let Some(path) = rrect_path(x, y, w, h, r) else { return };
+        let Some(mut mask) = tiny_skia::Mask::new(self.pm.width(), self.pm.height()) else { return };
+        mask.fill_path(&path, FillRule::Winding, true, self.tf());
+        let paint = PixmapPaint::default();
+        self.pm.draw_pixmap(((x + self.dx) * self.scale).round() as i32, ((y + self.dy) * self.scale).round() as i32, src.as_ref(), &paint, Transform::identity(), Some(&mask));
+    }
+}
+
+impl<'a> Canvas<'a> {
+    /// Vertical/diagonal linear gradient fill.
+    pub fn gradient_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c0: Color, c1: Color, diagonal: bool) {
+        let stops = vec![
+            tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(c0.r, c0.g, c0.b, c0.a)),
+            tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(c1.r, c1.g, c1.b, c1.a)),
+        ];
+        let end = if diagonal { tiny_skia::Point::from_xy(x + w, y + h) } else { tiny_skia::Point::from_xy(x, y + h) };
+        let Some(shader) = tiny_skia::LinearGradient::new(tiny_skia::Point::from_xy(x, y), end, stops, tiny_skia::SpreadMode::Pad, Transform::identity()) else {
+            return self.fill_rrect(x, y, w, h, r, c0);
+        };
+        let mut paint = Paint::default();
+        paint.shader = shader;
+        paint.anti_alias = true;
+        if let Some(path) = rrect_path(x, y, w, h, r) {
+            let tf = self.tf();
+            self.pm.fill_path(&path, &paint, FillRule::Winding, tf, None);
+        }
+    }
+
+    /// Multi-stop diagonal gradient (Arc/Zen style space background). With 3 stops the
+    /// third colour blooms from the bottom-right corner as a soft radial wash.
+    pub fn stops_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, stops: &[Color]) {
+        if stops.len() < 2 {
+            return self.fill_rrect(x, y, w, h, r, stops.first().copied().unwrap_or(Color::WHITE));
+        }
+        self.gradient_rect(x, y, w, h, r, stops[0], stops[1], true);
+        if stops.len() >= 3 {
+            let c = stops[2];
+            let gs = vec![
+                tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(c.r, c.g, c.b, 255)),
+                tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(c.r, c.g, c.b, 0)),
+            ];
+            let rad = (w * w + h * h).sqrt() * 0.62;
+            if let Some(shader) = tiny_skia::RadialGradient::new(
+                tiny_skia::Point::from_xy(x + w, y + h),
+                tiny_skia::Point::from_xy(x + w, y + h),
+                rad,
+                gs,
+                tiny_skia::SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let mut paint = Paint::default();
+                paint.shader = shader;
+                paint.anti_alias = true;
+                if let Some(path) = rrect_path(x, y, w, h, r) {
+                    let tf = self.tf();
+                    self.pm.fill_path(&path, &paint, FillRule::Winding, tf, None);
+                }
+            }
+        }
+    }
+
+    /// Tile a noise texture over an area at the given opacity (film grain).
+    pub fn grain(&mut self, tile: &Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, opacity: f32) {
+        if opacity <= 0.01 {
+            return;
+        }
+        let mut paint = Paint::default();
+        paint.shader = tiny_skia::Pattern::new(
+            tile.as_ref(),
+            tiny_skia::SpreadMode::Repeat,
+            tiny_skia::FilterQuality::Nearest,
+            (opacity * 0.55).min(1.0),
+            Transform::from_scale(1.0 / self.scale, 1.0 / self.scale),
+        );
+        if let Some(path) = rrect_path(x, y, w, h, r) {
+            let tf = self.tf();
+            self.pm.fill_path(&path, &paint, FillRule::Winding, tf, None);
+        }
+    }
+}
+
+/// Build a 128x128 tile of monochrome noise for the grain overlay.
+pub fn noise_tile() -> Pixmap {
+    let n = 128u32;
+    let mut pm = Pixmap::new(n, n).unwrap();
+    let mut seed: u32 = 0x9e37_79b9;
+    for px in pm.pixels_mut() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let a = (seed & 0xff) as u8 / 3; // 0..85
+        let white = (seed >> 8) & 1 == 1;
+        let v = if white { a } else { 0 };
+        *px = tiny_skia::PremultipliedColorU8::from_rgba(v, v, v, a).unwrap();
+    }
+    pm
+}
+
+/// Render an Arc-style pastel colour wheel: hue by angle (0 deg = 3 o'clock, clockwise),
+/// saturation by radius. `dark` renders a deeper wheel for dark spaces.
+pub fn color_wheel(size: u32, dark: bool) -> Pixmap {
+    let mut pm = Pixmap::new(size.max(1), size.max(1)).unwrap();
+    let c = size as f32 / 2.0;
+    let w = size as usize;
+    let data = pm.pixels_mut();
+    for yy in 0..size {
+        for xx in 0..size {
+            let dx = xx as f32 + 0.5 - c;
+            let dy = yy as f32 + 0.5 - c;
+            let d = (dx * dx + dy * dy).sqrt() / c;
+            if d > 1.0 + 1.0 / c {
+                continue;
+            }
+            let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+            let s = d.min(1.0);
+            let col = if dark { Color::from_hsl(hue, s * 0.7, 0.42 - s * 0.1 + (1.0 - s) * 0.1) } else { Color::from_hsl(hue, s * 0.85, 0.96 - s * 0.26) };
+            let a = ((1.0 + 1.0 / c - d) * c).clamp(0.0, 1.0); // antialiased rim
+            let a8 = (a * 255.0) as u8;
+            let pr = |v: u8| ((v as u32 * a8 as u32) / 255) as u8;
+            data[yy as usize * w + xx as usize] = tiny_skia::PremultipliedColorU8::from_rgba(pr(col.r), pr(col.g), pr(col.b), a8).unwrap();
+        }
+    }
+    pm
+}
