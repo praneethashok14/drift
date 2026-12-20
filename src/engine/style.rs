@@ -95,12 +95,173 @@ pub enum Display {
     TableCell,
     Flex,
     InlineFlex,
+    Grid,
+    InlineGrid,
     Contents,
 }
 
 impl Display {
     pub fn is_block_level(self) -> bool {
-        matches!(self, Display::Block | Display::ListItem | Display::Table | Display::TableRowGroup | Display::TableRow | Display::TableCell | Display::Flex)
+        matches!(self, Display::Block | Display::ListItem | Display::Table | Display::TableRowGroup | Display::TableRow | Display::TableCell | Display::Flex | Display::Grid)
+    }
+}
+
+/// One grid track size: a length, `fr`, `auto` (also min-/max-/fit-content), or minmax().
+#[derive(Debug, Clone, PartialEq)]
+pub enum Track {
+    Len(Len),
+    Fr(f32),
+    Auto,
+    MinMax(Box<Track>, Box<Track>),
+}
+
+/// A grid-template-columns/rows value. `auto_repeat` holds repeat(auto-fill|auto-fit, ...)
+/// (true for auto-fit), whose count depends on the container's width.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Tracks {
+    pub list: Vec<Track>,
+    pub auto_repeat: Option<(Vec<Track>, bool)>,
+}
+
+/// One end of a grid-column/grid-row placement.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum GLine {
+    #[default]
+    Auto,
+    Line(i32),
+    Span(u32),
+    /// A grid-template-areas name (its start or end line, by which side it's on).
+    Name(String),
+}
+
+/// Where a grid item asked to go.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GridPlace {
+    pub col: (GLine, GLine),
+    pub row: (GLine, GLine),
+}
+
+fn parse_track(t: &str, em: f32, vw: f32) -> Option<Track> {
+    let t = t.trim().to_ascii_lowercase();
+    if let Some(f) = t.strip_suffix("fr") {
+        return f.trim().parse().ok().map(Track::Fr);
+    }
+    if let Some(inner) = t.strip_prefix("minmax(").and_then(|r| r.strip_suffix(')')) {
+        let parts = split_top(inner, ',');
+        if parts.len() == 2 {
+            return Some(Track::MinMax(Box::new(parse_track(&parts[0], em, vw)?), Box::new(parse_track(&parts[1], em, vw)?)));
+        }
+        return None;
+    }
+    if t.starts_with("fit-content(") {
+        return Some(Track::Auto);
+    }
+    match parse_len(&t, em, vw)? {
+        Len::Auto => Some(Track::Auto),
+        l => Some(Track::Len(l)),
+    }
+}
+
+/// Parses a track list such as `200px 1fr`, `repeat(3, 1fr)`, `[a] 1fr [b] auto` or
+/// `repeat(auto-fill, minmax(12rem, 1fr))`. Line names in brackets are skipped.
+pub fn parse_tracks(v: &str, em: f32, vw: f32) -> Option<Tracks> {
+    let mut out = Tracks::default();
+    // drop [line names]
+    let mut clean = String::new();
+    let mut depth = 0;
+    for c in v.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ if depth > 0 => {}
+            _ => clean.push(c),
+        }
+    }
+    let lv = clean.trim().to_ascii_lowercase();
+    if lv.is_empty() || lv == "none" || lv == "subgrid" || lv.starts_with("masonry") {
+        return None;
+    }
+    for part in split_top(&lv, ' ') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(inner) = part.strip_prefix("repeat(").and_then(|r| r.strip_suffix(')')) {
+            let args = split_top(inner, ',');
+            if args.len() < 2 {
+                continue;
+            }
+            let body: Vec<Track> = split_top(&args[1..].join(","), ' ').iter().filter(|x| !x.trim().is_empty()).filter_map(|x| parse_track(x, em, vw)).collect();
+            if body.is_empty() {
+                continue;
+            }
+            match args[0].trim() {
+                "auto-fill" => out.auto_repeat = Some((body, false)),
+                "auto-fit" => out.auto_repeat = Some((body, true)),
+                n => {
+                    let k: usize = n.parse().unwrap_or(1);
+                    for _ in 0..k.min(100) {
+                        out.list.extend(body.iter().cloned());
+                    }
+                }
+            }
+        } else if let Some(t) = parse_track(part, em, vw) {
+            out.list.push(t);
+        }
+    }
+    if out.list.is_empty() && out.auto_repeat.is_none() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// `"head head" "side main"` → rows of area names (`.` is an empty cell).
+pub fn parse_areas(v: &str) -> Option<Vec<Vec<String>>> {
+    let rows: Vec<Vec<String>> = v
+        .split(['"', '\''])
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 1)
+        .map(|(_, r)| r.split_whitespace().map(|c| c.to_string()).collect::<Vec<_>>())
+        .filter(|r| !r.is_empty())
+        .collect();
+    if rows.is_empty() { None } else { Some(rows) }
+}
+
+fn parse_gline(t: &str) -> GLine {
+    let t = t.trim();
+    let mut it = t.split_whitespace();
+    match (it.next(), it.next()) {
+        (Some("span"), Some(n)) => GLine::Span(n.parse().unwrap_or(1).max(1)),
+        (Some(n), Some("span")) => GLine::Span(n.parse().unwrap_or(1).max(1)),
+        (Some("auto"), None) | (None, _) => GLine::Auto,
+        (Some(a), _) => match a.parse::<i32>() {
+            Ok(k) if k != 0 => GLine::Line(k),
+            Ok(_) => GLine::Auto,
+            Err(_) => GLine::Name(a.to_string()),
+        },
+    }
+}
+
+/// `1 / 3`, `span 2`, `1 / -1`, `main` → (start, end).
+fn parse_gpair(v: &str) -> (GLine, GLine) {
+    let mut parts = v.split('/');
+    let a = parse_gline(parts.next().unwrap_or("auto"));
+    let b = match parts.next() {
+        Some(e) => parse_gline(e),
+        // a lone name means the whole area on this axis
+        None => if let GLine::Name(n) = &a { GLine::Name(n.clone()) } else { GLine::Auto },
+    };
+    (a, b)
+}
+
+fn parse_align(v: &str) -> Align {
+    match v.trim_start_matches("safe ").trim_start_matches("unsafe ") {
+        "center" => Align::Center,
+        "flex-start" | "start" | "self-start" | "left" => Align::Start,
+        "flex-end" | "end" | "self-end" | "right" => Align::End,
+        "baseline" | "first baseline" | "last baseline" => Align::Baseline,
+        _ => Align::Stretch,
     }
 }
 
@@ -167,6 +328,16 @@ pub struct Style {
     pub justify: Justify,
     pub align_items: Align,
     pub gap: f32,
+    /// Gap between grid rows (`gap: <row> <column>`, `row-gap`).
+    pub row_gap: f32,
+    pub justify_items: Align,
+    pub align_self: Option<Align>,
+    pub justify_self: Option<Align>,
+    pub grid_cols: Option<Arc<Tracks>>,
+    pub grid_rows: Option<Arc<Tracks>>,
+    pub grid_auto_rows: Option<Arc<Tracks>>,
+    pub grid_areas: Option<Arc<Vec<Vec<String>>>>,
+    pub grid_place: Option<Arc<GridPlace>>,
     pub flex_grow: f32,
     pub overflow_hidden: bool,
     pub vertical_middle: bool,
@@ -217,6 +388,15 @@ impl Default for Style {
             justify: Justify::Start,
             align_items: Align::Stretch,
             gap: 0.0,
+            row_gap: 0.0,
+            justify_items: Align::Stretch,
+            align_self: None,
+            justify_self: None,
+            grid_cols: None,
+            grid_rows: None,
+            grid_auto_rows: None,
+            grid_areas: None,
+            grid_place: None,
             flex_grow: 0.0,
             overflow_hidden: false,
             vertical_middle: false,
@@ -613,13 +793,15 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
             let first = lv.split_whitespace().next().unwrap_or("");
             st.display = match first {
                 "none" => Display::None,
-                "block" | "flow-root" | "grid" | "-webkit-box" | "-ms-flexbox" | "run-in" => {
-                    if lv.contains("flex") { Display::Flex } else { Display::Block }
+                "grid" | "-ms-grid" => Display::Grid,
+                "block" | "flow-root" | "-webkit-box" | "-ms-flexbox" | "run-in" => {
+                    if lv.contains("flex") { Display::Flex } else if lv.contains("grid") { Display::Grid } else { Display::Block }
                 }
                 "inline" => {
-                    if lv.contains("flex") { Display::InlineFlex } else if lv.contains("block") { Display::InlineBlock } else { Display::Inline }
+                    if lv.contains("flex") { Display::InlineFlex } else if lv.contains("grid") { Display::InlineGrid } else if lv.contains("block") { Display::InlineBlock } else { Display::Inline }
                 }
-                "inline-block" | "inline-grid" | "inline-table" => Display::InlineBlock,
+                "inline-grid" => Display::InlineGrid,
+                "inline-block" | "inline-table" => Display::InlineBlock,
                 "list-item" => Display::ListItem,
                 "table" => Display::Table,
                 "table-row-group" | "table-header-group" | "table-footer-group" => Display::TableRowGroup,
@@ -947,21 +1129,83 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
                 _ => Justify::Start,
             }
         }
-        "align-items" => {
-            st.align_items = match lv.as_str() {
-                "center" => Align::Center,
-                "flex-start" | "start" => Align::Start,
-                "flex-end" | "end" => Align::End,
-                "baseline" => Align::Baseline,
-                _ => Align::Stretch,
+        "align-items" => st.align_items = parse_align(&lv),
+        "justify-items" => st.justify_items = parse_align(&lv),
+        "align-self" => st.align_self = if lv == "auto" { None } else { Some(parse_align(&lv)) },
+        "justify-self" => st.justify_self = if lv == "auto" { None } else { Some(parse_align(&lv)) },
+        "place-items" | "place-self" => {
+            let mut it = lv.split_whitespace();
+            let a = it.next().map(parse_align).unwrap_or(Align::Stretch);
+            let j = it.next().map(parse_align).unwrap_or(a);
+            if name == "place-items" {
+                st.align_items = a;
+                st.justify_items = j;
+            } else {
+                st.align_self = Some(a);
+                st.justify_self = Some(j);
             }
         }
-        "gap" | "column-gap" | "grid-gap" | "grid-column-gap" => {
-            if let Some(first) = split_top(v, ' ').last() {
-                if let Some(Len::Px(x)) = len(first) {
-                    st.gap = x
+        "gap" | "grid-gap" => {
+            let parts = split_top(v, ' ');
+            let parts: Vec<&String> = parts.iter().filter(|p| !p.trim().is_empty()).collect();
+            if let Some(Len::Px(x)) = parts.first().and_then(|f| len(f)) {
+                st.row_gap = x;
+            }
+            if let Some(Len::Px(x)) = parts.last().and_then(|f| len(f)) {
+                st.gap = x;
+            }
+        }
+        "column-gap" | "grid-column-gap" => {
+            if let Some(Len::Px(x)) = len(v) {
+                st.gap = x
+            }
+        }
+        "row-gap" | "grid-row-gap" => {
+            if let Some(Len::Px(x)) = len(v) {
+                st.row_gap = x
+            }
+        }
+        "grid-template-columns" => st.grid_cols = parse_tracks(v, em, cx.vw).map(Arc::new),
+        "grid-template-rows" => st.grid_rows = parse_tracks(v, em, cx.vw).map(Arc::new),
+        "grid-auto-rows" => st.grid_auto_rows = parse_tracks(v, em, cx.vw).map(Arc::new),
+        "grid-template-areas" => st.grid_areas = parse_areas(v).map(Arc::new),
+        "grid-template" | "grid" if !lv.contains("auto-flow") => {
+            // [areas and row sizes] / [columns]
+            let (left, right) = v.split_once('/').unwrap_or((v, ""));
+            if let Some(a) = parse_areas(left) {
+                st.grid_areas = Some(Arc::new(a));
+            }
+            let rows: String = left.split(['"', '\'']).enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, r)| r).collect::<Vec<_>>().join(" ");
+            st.grid_rows = parse_tracks(&rows, em, cx.vw).map(Arc::new);
+            if !right.trim().is_empty() {
+                st.grid_cols = parse_tracks(right, em, cx.vw).map(Arc::new);
+            }
+        }
+        "grid-column" | "grid-row" | "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end" | "grid-area" => {
+            let mut gp = st.grid_place.as_deref().cloned().unwrap_or_default();
+            match name {
+                "grid-column" => gp.col = parse_gpair(v),
+                "grid-row" => gp.row = parse_gpair(v),
+                "grid-column-start" => gp.col.0 = parse_gline(v),
+                "grid-column-end" => gp.col.1 = parse_gline(v),
+                "grid-row-start" => gp.row.0 = parse_gline(v),
+                "grid-row-end" => gp.row.1 = parse_gline(v),
+                _ => {
+                    // row-start / column-start / row-end / column-end, or one area name
+                    let p: Vec<GLine> = v.split('/').map(parse_gline).collect();
+                    if p.len() == 1 {
+                        if let GLine::Name(n) = &p[0] {
+                            gp.row = (GLine::Name(n.clone()), GLine::Name(n.clone()));
+                            gp.col = (GLine::Name(n.clone()), GLine::Name(n.clone()));
+                        }
+                    } else {
+                        let g = |i: usize| p.get(i).cloned().unwrap_or_default();
+                        gp.row = (g(0), g(2));
+                        gp.col = (g(1), g(3));
+                    }
                 }
             }
+            st.grid_place = Some(Arc::new(gp));
         }
         "flex" => {
             let first = lv.split_whitespace().next().unwrap_or("");

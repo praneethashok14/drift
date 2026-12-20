@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod grid;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct R {
     pub x: f32,
@@ -400,6 +402,7 @@ impl<'a> Layout<'a> {
                 Display::Table => self.table(n, cx, cy, w, mode != WMode::Fill || st.width.is_auto()),
                 Display::Flex | Display::InlineFlex if !st.flex_column => self.flex_row(n, cx, cy, w),
                 Display::Flex | Display::InlineFlex => self.flex_column(n, cx, cy, w),
+                Display::Grid | Display::InlineGrid => self.grid(n, cx, cy, w),
                 _ => self.block_contents(n, cx, cy, w),
             }
         };
@@ -746,7 +749,7 @@ impl<'a> Layout<'a> {
                     self.form_control(n, e, &st, items, link, boxes, avail);
                     return;
                 }
-                let atomic = matches!(st.display, Display::InlineBlock | Display::InlineFlex) || st.float != Float::None || tag == "button";
+                let atomic = matches!(st.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid) || st.float != Float::None || tag == "button";
                 if atomic || st.display.is_block_level() {
                     let mode = if st.display.is_block_level() && st.float == Float::None { WMode::Fill } else { WMode::Shrink };
                     if mode == WMode::Fill {
@@ -1336,6 +1339,9 @@ impl<'a> Layout<'a> {
                             let s: f32 = cells.iter().map(|&c| self.intrinsic(c, max)).sum();
                             result = f32::max(result, s + 2.0 * (cells.len() as f32 + 1.0));
                         }
+                    }
+                    Display::Grid | Display::InlineGrid => {
+                        result = self.grid_intrinsic(n, &kids, max);
                     }
                     Display::Flex | Display::InlineFlex if !st.flex_column && (max || !st.flex_wrap) => {
                         let ws: Vec<f32> = kids.iter().map(|&c| self.intrinsic(c, max)).collect();
