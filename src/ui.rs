@@ -124,7 +124,7 @@ impl Browser {
             if let Some(pm) = pm_slot.as_mut() {
                 if let Some(t) = self.tab_mut(id) {
                     if let Some(p) = &mut t.page {
-                        p.ensure_layout(r.w, &fonts);
+                        p.ensure_layout(r.w, r.h, &fonts);
                         p.clamp_scroll(r.h);
                         p.animate();
                         let mut pcv = Canvas::new(pm, &fonts, scale);
@@ -260,6 +260,7 @@ impl Browser {
                 u if u.starts_with("drift://library") => Icon::Library,
                 u if u.starts_with("drift://shortcuts") => Icon::Keyboard,
                 u if u.starts_with("drift://about") => Icon::Info,
+                u if u.starts_with("drift://settings") || u.starts_with("drift://permissions") => Icon::Cog,
                 _ => Icon::Star,
             };
             cv.fill_rrect(cx - size / 2.0, cy - size / 2.0, size, size, size * 0.28, th.accent);
@@ -815,7 +816,7 @@ impl Browser {
         let mut loading = false;
         if let (Some(pm), Some(pk)) = (pm.as_mut(), self.peek.as_mut()) {
             let p = &mut pk.page;
-            p.ensure_layout(w, &fonts);
+            p.ensure_layout(w, h, &fonts);
             p.clamp_scroll(h);
             p.animate();
             let mut pcv = Canvas::new(pm, &fonts, scale);
@@ -866,7 +867,8 @@ impl Browser {
             (Icon::Zap, "Zap".into(), format!("{} element(s) hidden", b.zaps.len()), !b.zaps.is_empty()),
             (Icon::ZoomIn, "Zoom".into(), format!("{:.0}%", if b.zoom > 0.0 { b.zoom } else { 1.0 } * 100.0), b.zoom > 0.0 && b.zoom != 1.0),
         ];
-        let h = 64.0 + rows.len() as f32 * 48.0 + 74.0 + 188.0;
+        let pick_h = crate::picker::geom(&self.pick_model(crate::picker::PickTarget::BoostPanel), 0.0, 0.0, w - 20.0, 150.0).panel.h;
+        let h = 64.0 + rows.len() as f32 * 48.0 + 74.0 + 48.0 + pick_h;
         cv.shadow(x, y, w, h, 14.0, 22.0, black(70));
         cv.fill_rrect(x, y, w, h, 14.0, Color::rgb(252, 252, 253));
         self.hits.push((R::new(x, y, w, h), Hit::Page));
@@ -910,11 +912,11 @@ impl Browser {
         {
             let on = b.tint.is_some();
             let amt = if b.tint_amt > 0.0 { b.tint_amt } else { 0.6 };
-            let r = R::new(x + 10.0, ry, w - 20.0, 184.0);
+            let r = R::new(x + 10.0, ry, w - 20.0, 44.0 + pick_h);
             cv.fill_rrect(r.x + 8.0, r.y + 8.0, 28.0, 28.0, 8.0, match b.tint { Some(hh) => crate::boostedit::hue_swatch(hh), None => black(14) });
             icons::draw(cv, Icon::Palette, r.x + 22.0, r.y + 22.0, 14.0, if on { Color::WHITE } else { Color::rgb(70, 70, 80) });
             cv.text_mid(r.x + 46.0, r.y + 4.0, 20.0, "Color", UI_SEMIBOLD, 13.0, Color::rgb(24, 24, 34));
-            let sub = if on { format!("Tinted · {:.0}%", amt * 100.0) } else { "Drag on the wheel to recolour".to_string() };
+            let sub = if on { format!("Tinted · {:.0}%", amt * 100.0) } else { "Pick a colour to recolour the site".to_string() };
             cv.text_mid(r.x + 46.0, r.y + 22.0, 18.0, &sub, gfx::SANS, 12.0, Color::rgb(130, 130, 140));
             let off = R::new(r.x + r.w - 56.0, r.y + 10.0, 46.0, 24.0);
             if on {
@@ -922,11 +924,8 @@ impl Browser {
                 cv.text_mid(off.x + 14.0, off.y, off.h, "Off", UI_MEDIUM, 12.0, Color::rgb(60, 60, 70));
                 self.hits.push((off, Hit::BoostHue(-1)));
             }
-            let (wcx, wcy, wr) = (r.x + r.w / 2.0, r.y + 52.0 + 64.0, 62.0);
-            self.paint_tint_wheel(cv, wcx, wcy, wr, b.tint.map(|h| (h, amt)));
-            self.boost_wheel_geom = (wcx, wcy, wr);
-            self.hits.push((R::new(wcx - wr - 8.0, wcy - wr - 8.0, wr * 2.0 + 16.0, wr * 2.0 + 16.0), Hit::BoostWheel(false)));
-            ry += 188.0;
+            self.paint_picker(cv, crate::picker::PickTarget::BoostPanel, r.x, r.y + 44.0, r.w, 150.0, th.dark);
+            ry += 48.0 + pick_h;
         }
         let rr = R::new(x + 14.0, ry + 6.0, w - 28.0, 32.0);
         cv.fill_rrect(rr.x, rr.y, rr.w, rr.h, 9.0, if rr.contains(self.mouse.0, self.mouse.1) { black(22) } else { black(10) });
@@ -941,144 +940,19 @@ impl Browser {
         self.hits.push((er, Hit::BoostToggle(30)));
     }
 
-    /// Geometry of the Arc/Zen theme editor: (panel, wheel centre, wheel radius, slider tracks).
-    pub fn picker_geom(&self) -> (R, (f32, f32), f32, [R; 2]) {
-        let w = 300.0;
-        let h = 476.0;
+    /// Where the Space theme picker sits: above the bottom of the sidebar.
+    pub fn picker_geom(&self) -> R {
+        let (w, fh) = (300.0, 250.0);
+        let m = self.pick_model(crate::picker::PickTarget::Theme);
+        let h = crate::picker::geom(&m, 0.0, 0.0, w, fh).panel.h;
         let x = if self.sidebar_visible { 10.0 } else { 20.0 };
         let y = (self.h - 56.0 - h).max(8.0);
-        let wr = 112.0;
-        let wc = (x + w / 2.0, y + 52.0 + wr + 8.0);
-        let sy = wc.1 + wr + 66.0;
-        let s0 = R::new(x + 96.0, sy, w - 116.0, 20.0);
-        let s1 = R::new(x + 96.0, sy + 34.0, w - 116.0, 20.0);
-        (R::new(x, y, w, h), wc, wr, [s0, s1])
+        R::new(x, y, w, h)
     }
 
     fn paint_theme_picker(&mut self, cv: &mut Canvas, th: &Theme) {
-        let (p, wc, wr, sl) = self.picker_geom();
-        let (x, y, w, h) = (p.x, p.y, p.w, p.h);
-        let ink = Color::rgb(24, 24, 34);
-        let soft = Color::rgb(110, 110, 122);
-        cv.shadow(x, y, w, h, 16.0, 24.0, black(80));
-        cv.fill_rrect(x, y, w, h, 16.0, Color::rgb(250, 250, 252));
-        self.hits.push((p, Hit::Page));
-        cv.text_mid(x + 18.0, y + 12.0, 24.0, "Edit Theme", UI_SEMIBOLD, 14.0, ink);
-        let name = self.space().name.clone();
-        cv.text_mid(x + 108.0, y + 12.0, 24.0, &self.fonts.ellipsize(gfx::SANS, 12.0, &name, 140.0), gfx::SANS, 12.0, soft);
-        let cr = R::new(x + w - 36.0, y + 12.0, 24.0, 24.0);
-        icons::draw(cv, Icon::Close, cr.x + 12.0, cr.y + 12.0, 10.0, Color::rgb(90, 90, 100));
-        self.hits.push((cr, Hit::ThemeClose));
-
-        // --- preview card behind the wheel shows the live gradient ---
-        let sp = self.space();
-        let pts = sp.points();
-        let dark = sp.dark;
-        let (intensity, grain) = (sp.intensity, sp.grain);
-        let card = R::new(x + 12.0, y + 44.0, w - 24.0, wr * 2.0 + 32.0);
-        let n = th.nstops as usize;
-        cv.stops_rect(card.x, card.y, card.w, card.h, 12.0, &th.stops[..n]);
-        if let Some(t) = &self.grain_tile {
-            let t = t.clone();
-            cv.grain(&t, card.x, card.y, card.w, card.h, 12.0, grain);
-        }
-        // --- wheel ---
-        let px = (wr * 2.0 * cv.scale).round() as u32;
-        let stale = !matches!(&self.wheel_cache, Some((s, d, _, _)) if *s == px && *d == dark);
-        if stale {
-            self.wheel_cache = Some((px, dark, 0.0, gfx::color_wheel(px, dark)));
-        }
-        if let Some((_, _, _, pm)) = &self.wheel_cache {
-            let pm = pm.clone();
-            cv.shadow(wc.0 - wr, wc.1 - wr, wr * 2.0, wr * 2.0, wr, 14.0, black(40));
-            cv.blit(&pm, wc.0 - wr, wc.1 - wr, 1.0);
-        }
-        cv.stroke_circle(wc.0, wc.1, wr, 1.0, black(25));
-        // faint saturation rings like Arc's grid
-        for k in 1..4 {
-            cv.stroke_circle(wc.0, wc.1, wr * k as f32 / 4.0, 1.0, white(60));
-        }
-        self.hits.push((R::new(wc.0 - wr - 10.0, wc.1 - wr - 10.0, wr * 2.0 + 20.0, wr * 2.0 + 20.0), Hit::ThemeWheel));
-        let pos = |(hh, ss): (f32, f32)| {
-            let a = hh.to_radians();
-            (wc.0 + a.cos() * ss * wr, wc.1 + a.sin() * ss * wr)
-        };
-        let ps: Vec<(f32, f32)> = pts.iter().map(|&q| pos(q)).collect();
-        for k in 1..ps.len() {
-            cv.line(ps[k - 1].0, ps[k - 1].1, ps[k].0, ps[k].1, 2.0, white(220));
-        }
-        for (k, (&(hh, ss), &(dx, dy))) in pts.iter().zip(ps.iter()).enumerate() {
-            let big = k == 0;
-            let r = if big { 12.0 } else { 9.0 };
-            cv.shadow(dx - r, dy - r, r * 2.0, r * 2.0, r, 6.0, black(70));
-            cv.circle(dx, dy, r, Color::WHITE);
-            cv.circle(dx, dy, r - 3.0, Color::from_hsl(hh, ss.max(0.05) * 0.9, 0.6));
-        }
-
-        // --- controls row: dots -/+ and light/dark ---
-        let ry = card.y + card.h + 12.0;
-        let minus = R::new(x + 16.0, ry, 30.0, 28.0);
-        let plus = R::new(x + 50.0, ry, 30.0, 28.0);
-        for (r, add, en) in [(minus, false, pts.len() > 1), (plus, true, pts.len() < 3)] {
-            cv.fill_rrect(r.x, r.y, r.w, r.h, 8.0, if r.contains(self.mouse.0, self.mouse.1) && en { black(22) } else { black(10) });
-            let c = if en { ink } else { Color::rgb(190, 190, 196) };
-            cv.line(r.x + 10.0, r.y + 14.0, r.x + 20.0, r.y + 14.0, 1.6, c);
-            if add {
-                cv.line(r.x + 15.0, r.y + 9.0, r.x + 15.0, r.y + 19.0, 1.6, c);
-            }
-            if en {
-                self.hits.push((r, Hit::ThemeDots(add)));
-            }
-        }
-        cv.text_mid(x + 88.0, ry, 28.0, &format!("{} colour{}", pts.len(), if pts.len() == 1 { "" } else { "s" }), gfx::SANS, 12.0, soft);
-        let seg = R::new(x + w - 16.0 - 112.0, ry, 112.0, 28.0);
-        cv.fill_rrect(seg.x, seg.y, seg.w, seg.h, 9.0, black(14));
-        for (i, (lbl, d)) in [("Light", false), ("Dark", true)].iter().enumerate() {
-            let r = R::new(seg.x + 2.0 + i as f32 * 54.0, seg.y + 2.0, 54.0, 24.0);
-            if *d == dark {
-                cv.shadow(r.x, r.y, r.w, r.h, 7.0, 4.0, black(30));
-                cv.fill_rrect(r.x, r.y, r.w, r.h, 7.0, Color::WHITE);
-            }
-            let lw = self.fonts.measure(UI_MEDIUM, 12.0, lbl);
-            cv.text_mid(r.x + (r.w - lw) / 2.0, r.y, r.h, lbl, UI_MEDIUM, 12.0, if *d == dark { ink } else { soft });
-            self.hits.push((r, Hit::ThemeMode(*d)));
-        }
-
-        // --- sliders ---
-        for (k, (lbl, v)) in [("Intensity", intensity), ("Grain", grain)].iter().enumerate() {
-            let t = sl[k];
-            cv.text_mid(x + 18.0, t.y, t.h, lbl, UI_MEDIUM, 12.5, ink);
-            let cy = t.y + t.h / 2.0;
-            cv.fill_rrect(t.x, cy - 3.0, t.w, 6.0, 3.0, black(18));
-            if k == 0 {
-                cv.stops_rect(t.x, cy - 3.0, t.w * v.max(0.03), 6.0, 3.0, &th.stops[..n]);
-            } else {
-                cv.fill_rrect(t.x, cy - 3.0, t.w * v.max(0.03), 6.0, 3.0, th.accent);
-            }
-            let kx = t.x + t.w * v;
-            cv.shadow(kx - 8.0, cy - 8.0, 16.0, 16.0, 8.0, 5.0, black(60));
-            cv.circle(kx, cy, 8.0, Color::WHITE);
-            self.hits.push((R::new(t.x - 10.0, t.y, t.w + 20.0, t.h), Hit::ThemeSlider(k as u8)));
-        }
-
-        // --- presets ---
-        let py = sl[1].y + 40.0;
-        cv.text_mid(x + 18.0, py, 18.0, "Presets", UI_MEDIUM, 12.0, soft);
-        let cur = (self.space().colors.clone(), dark);
-        for (i, (pp, inten, pd)) in PRESETS.iter().enumerate() {
-            let cx = x + 32.0 + i as f32 * 26.0;
-            let cy = py + 34.0;
-            let t = look(pp, *inten, *pd);
-            let r = R::new(cx - 11.0, cy - 11.0, 22.0, 22.0);
-            cv.stops_rect(r.x, r.y, r.w, r.h, 11.0, &t.stops[..t.nstops as usize]);
-            cv.stroke_circle(cx, cy, 11.0, 1.0, black(30));
-            if cur.0.as_slice() == *pp && cur.1 == *pd {
-                cv.stroke_circle(cx, cy, 14.0, 2.0, th.accent);
-            } else if r.contains(self.mouse.0, self.mouse.1) {
-                cv.stroke_circle(cx, cy, 14.0, 1.5, black(50));
-            }
-            self.hits.push((r, Hit::ThemePreset(i)));
-        }
+        let r = self.picker_geom();
+        self.paint_picker(cv, crate::picker::PickTarget::Theme, r.x, r.y, r.w, 250.0, th.dark);
     }
 
     /// The Space-theme colour wheel, reused for Boost colours: one dot, angle = hue,
@@ -1107,131 +981,26 @@ impl Browser {
         }
     }
 
-    /// Apply a pointer position to the active theme drag.
+    /// Apply a pointer position to the active colour-picker drag.
     fn theme_drag_to(&mut self, x: f32, y: f32) {
         let Some(d) = self.theme_drag else { return };
-        let (_, wc, wr, sl) = self.picker_geom();
         match d {
-            ThemeDrag::Dot(i) => {
-                let (dx, dy) = (x - wc.0, y - wc.1);
-                let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
-                let sat = ((dx * dx + dy * dy).sqrt() / wr).clamp(0.0, 1.0);
-                let sp = self.space_mut();
-                let mut pts = sp.points();
-                if i < pts.len() {
-                    pts[i] = (hue, sat);
-                }
-                sp.hue = pts[0].0;
-                sp.colors = pts;
-            }
-            ThemeDrag::BoostAmt => {
-                self.boost_ed_drag(x);
-                return;
-            }
-            ThemeDrag::TintWheel(ed) => {
-                let (cx, cy, r) = if ed { self.boost_ed_wheel } else { self.boost_wheel_geom };
-                let (dx, dy) = (x - cx, y - cy);
-                let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
-                let amt = ((dx * dx + dy * dy).sqrt() / r).clamp(0.08, 1.0);
-                if ed {
-                    self.boost_ed_set_tint(hue, amt);
-                } else {
-                    if let Some((_, b)) = self.boost_mut() {
-                        b.tint = Some(hue);
-                        b.tint_amt = amt;
-                    }
-                    self.apply_boost();
-                }
-                return;
-            }
-            ThemeDrag::PanelAmt(sx, sw) => {
-                let v = ((x - sx) / sw).clamp(0.05, 1.0);
-                if let Some((_, b)) = self.boost_mut() {
-                    if b.tint.is_none() {
-                        b.tint = Some(crate::boostedit::BOOST_HUES[6]);
-                    }
-                    b.tint_amt = v;
-                }
-                self.apply_boost();
-                return;
-            }
-            ThemeDrag::Slider(k) => {
-                let t = sl[k as usize];
-                let v = ((x - t.x) / t.w).clamp(0.0, 1.0);
-                if k == 0 {
-                    self.space_mut().intensity = v;
-                } else {
-                    self.space_mut().grain = v;
-                }
-            }
+            ThemeDrag::Pick(t, pd) => self.pick_drag(t, pd, x, y),
+            ThemeDrag::BoostAmt => self.boost_ed_drag(x),
+            _ => {}
         }
-        self.dirty_state = true;
     }
 
     /// Mouse down inside the theme editor. Returns true when consumed.
     fn theme_down(&mut self, hit: &Hit, x: f32, y: f32) -> bool {
-        let (_, wc, wr, _) = self.picker_geom();
         match *hit {
-            Hit::ThemeWheel => {
-                let pts = self.space().points();
-                let pos = |(hh, ss): (f32, f32)| {
-                    let a = hh.to_radians();
-                    (wc.0 + a.cos() * ss * wr, wc.1 + a.sin() * ss * wr)
-                };
-                let near = pts
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &q)| {
-                        let (px, py) = pos(q);
-                        (i, (px - x).hypot(py - y))
-                    })
-                    .min_by(|a, b| a.1.total_cmp(&b.1));
-                let idx = match near {
-                    Some((i, d)) if d < 18.0 || pts.len() >= 3 => i,
-                    _ => {
-                        let mut p2 = pts.clone();
-                        p2.push((0.0, 0.0));
-                        self.space_mut().colors = p2;
-                        pts.len()
-                    }
-                };
-                self.theme_drag = Some(ThemeDrag::Dot(idx));
-                self.theme_drag_to(x, y);
+            Hit::Pick(t, h) => self.pick_down(t, h, x, y),
+            Hit::ThemeClose => {
+                self.theme_picker = false;
+                true
             }
-            Hit::ThemeSlider(k) => {
-                self.theme_drag = Some(ThemeDrag::Slider(k));
-                self.theme_drag_to(x, y);
-            }
-            Hit::ThemeDots(add) => {
-                let sp = self.space_mut();
-                let mut pts = sp.points();
-                if add && pts.len() < 3 {
-                    // Arc adds a complementary-ish companion colour
-                    let (h, s) = pts[pts.len() - 1];
-                    pts.push(((h + 40.0) % 360.0, (s * 0.9).max(0.35)));
-                } else if !add && pts.len() > 1 {
-                    pts.pop();
-                }
-                sp.colors = pts;
-                self.dirty_state = true;
-            }
-            Hit::ThemeMode(d) => {
-                self.space_mut().dark = d;
-                self.dirty_state = true;
-            }
-            Hit::ThemePreset(i) => {
-                let (pp, inten, pd) = PRESETS[i];
-                let sp = self.space_mut();
-                sp.colors = pp.to_vec();
-                sp.hue = pp[0].0;
-                sp.intensity = inten;
-                sp.dark = pd;
-                self.dirty_state = true;
-            }
-            Hit::ThemeClose => self.theme_picker = false,
-            _ => return false,
+            _ => false,
         }
-        true
     }
 
     // ======================= INPUT =======================
@@ -1403,6 +1172,14 @@ impl Browser {
         if self.boost_editor.is_none() && self.menu.is_none() && b == Btn::Left && self.perm_down(&hit, x, y) {
             return;
         }
+        if let Some(Hit::Pick(t, h)) = hit {
+            if self.menu.is_none() && (self.boost_editor.is_none() || t == crate::picker::PickTarget::BoostEditor) {
+                if b == Btn::Left {
+                    self.pick_down(t, h, x, y);
+                }
+                return;
+            }
+        }
         if self.boost_editor.is_some() && self.menu.is_none() {
             if b == Btn::Left {
                 self.boost_ed_down(hit, x, y);
@@ -1459,7 +1236,7 @@ impl Browser {
                     return;
                 }
             }
-            let inside = self.picker_geom().0.contains(x, y);
+            let inside = self.picker_geom().contains(x, y);
             if !inside {
                 self.theme_picker = false;
             } else {
@@ -2804,7 +2581,7 @@ impl Browser {
         // page card
         let pr = R::new(6.0, 44.0, w - 12.0, h - 50.0);
         let mut ppm = Pixmap::new((pr.w * l.scale).max(1.0) as u32, (pr.h * l.scale).max(1.0) as u32).unwrap_or_else(|| Pixmap::new(1, 1).unwrap());
-        l.page.ensure_layout(pr.w, &fonts);
+        l.page.ensure_layout(pr.w, pr.h, &fonts);
         l.page.clamp_scroll(pr.h);
         l.page.animate();
         {

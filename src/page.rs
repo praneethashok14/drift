@@ -357,6 +357,7 @@ pub struct Page {
     pub doc: Option<Arc<Document>>,
     pub css: Vec<String>,
     pub styled_w: f32,
+    pub styled_h: f32,
     pub styles: Vec<Arc<Style>>,
     pub images: HashMap<String, Arc<Pixmap>>,
     pub image_dims: HashMap<String, (u32, u32)>,
@@ -396,6 +397,7 @@ impl Page {
             doc: None,
             css: vec![],
             styled_w: 0.0,
+            styled_h: 0.0,
             styles: vec![],
             images: HashMap::new(),
             image_dims: HashMap::new(),
@@ -498,7 +500,11 @@ impl Page {
                 self.error = Some(msg.clone());
                 self.url = url.clone();
                 self.title = "No connection".into();
-                let prob = if msg.contains("decode") || msg.contains("Download failed") { crate::errpages::Problem::Other(&msg) } else { crate::errpages::Problem::NoConnection };
+                let cert = crate::net::cert_error_code(&msg);
+                if cert.is_some() {
+                    self.title = "Privacy error".into();
+                }
+                let prob = if let Some(c) = cert { crate::errpages::Problem::Cert(c) } else if msg.contains("decode") || msg.contains("Download failed") { crate::errpages::Problem::Other(&msg) } else { crate::errpages::Problem::NoConnection };
                 let html = crate::errpages::page(prob, &url.to_string());
                 let doc = html::parse(&html);
                 self.css = doc.find_all("style").into_iter().map(|n| doc.text_content(n)).collect();
@@ -521,6 +527,7 @@ impl Page {
                 }
             }
             self.styled_w = vw;
+            self.styled_h = style::view_h();
             if self.boost.reader {
                 sheets.push((css::parse_stylesheet(crate::internal::READER_CSS, vw), 2));
             }
@@ -532,8 +539,13 @@ impl Page {
         }
     }
 
-    pub fn ensure_layout(&mut self, w: f32, fonts: &Fonts) {
+    pub fn ensure_layout(&mut self, w: f32, h: f32, fonts: &Fonts) {
         let lw = (w / self.zoom()).floor();
+        let lh = (h / self.zoom()).floor();
+        style::set_view_h(lh);
+        if (self.styled_h - lh).abs() > 1.0 && self.css.iter().any(|c| c.contains("vh") || c.contains("vmin") || c.contains("vmax")) && !self.boost.reader {
+            self.restyle(lw);
+        }
         if !self.dirty && (self.layout_w - lw).abs() < 0.5 && self.layout.is_some() {
             return;
         }

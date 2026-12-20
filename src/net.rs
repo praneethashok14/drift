@@ -314,6 +314,76 @@ impl CookieJar {
     }
 }
 
+// ---------- certificate errors ----------
+
+/// Hosts (`host:port`) the user chose to visit despite a certificate error, this session only.
+fn cert_exceptions() -> &'static Mutex<std::collections::HashSet<String>> {
+    static S: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+pub fn allow_cert(host: &str, port: u16) {
+    cert_exceptions().lock().unwrap().insert(format!("{host}:{port}"));
+}
+
+pub fn cert_allowed(host: &str, port: u16) -> bool {
+    cert_exceptions().lock().unwrap().contains(&format!("{host}:{port}"))
+}
+
+/// Maps a TLS failure message to a Chromium-style error code, if it was a certificate problem.
+pub fn cert_error_code(msg: &str) -> Option<&'static str> {
+    let m = msg.to_ascii_lowercase();
+    if !(m.contains("certificate") || m.contains("unknownissuer")) {
+        return None;
+    }
+    Some(if m.contains("revoked") {
+        "ERR_CERT_REVOKED"
+    } else if m.contains("expired") || m.contains("notvalidyet") || m.contains("not valid yet") || m.contains("not valid before") || m.contains("not valid after") {
+        "ERR_CERT_DATE_INVALID"
+    } else if m.contains("notvalidforname") || m.contains("not valid for name") {
+        "ERR_CERT_COMMON_NAME_INVALID"
+    } else if m.contains("unknownissuer") || m.contains("issuer") || m.contains("badsignature") || m.contains("self-signed") || m.contains("causedasendentity") {
+        "ERR_CERT_AUTHORITY_INVALID"
+    } else {
+        "ERR_CERT_INVALID"
+    })
+}
+
+/// Used only for hosts in `cert_exceptions`: still checks the handshake signatures, but
+/// accepts a certificate chain the user was warned about and chose to trust anyway.
+#[derive(Debug)]
+struct ExceptionVerifier(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for ExceptionVerifier {
+    fn verify_server_cert(&self, _: &rustls::pki_types::CertificateDer<'_>, _: &[rustls::pki_types::CertificateDer<'_>], _: &rustls::pki_types::ServerName<'_>, _: &[u8], _: rustls::pki_types::UnixTime) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(&self, msg: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(msg, cert, dss, &self.0.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(&self, msg: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(msg, cert, dss, &self.0.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn tls_exception_config() -> Arc<rustls::ClientConfig> {
+    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(ExceptionVerifier(provider)))
+            .with_no_client_auth();
+        Arc::new(cfg)
+    })
+    .clone()
+}
+
 fn tls_config() -> Arc<rustls::ClientConfig> {
     static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CFG.get_or_init(|| {
@@ -391,7 +461,8 @@ fn connect(url: &Url) -> Result<Box<dyn Stream + Send>, String> {
     tcp.set_write_timeout(Some(timeout)).ok();
     if url.scheme == "https" {
         let name = rustls::pki_types::ServerName::try_from(url.host.clone()).map_err(|e| e.to_string())?;
-        let conn = rustls::ClientConnection::new(tls_config(), name).map_err(|e| e.to_string())?;
+        let cfg = if cert_allowed(&url.host, url.port) { tls_exception_config() } else { tls_config() };
+        let conn = rustls::ClientConnection::new(cfg, name).map_err(|e| e.to_string())?;
         Ok(Box::new(rustls::StreamOwned::new(conn, tcp)))
     } else {
         Ok(Box::new(tcp))

@@ -45,9 +45,15 @@ fn shell(title: &str, body: &str) -> String {
     format!("<!doctype html><html><head><title>{}</title><style>{}</style></head><body><div class=\"wrap\">{}</div></body></html>", esc(title), BASE_CSS, body)
 }
 
+/// The page name of a drift:// URL: `drift://settings/tabs` gives "settings".
+pub(crate) fn name(url: &Url) -> String {
+    let raw = url.raw.clone().unwrap_or_default();
+    raw.trim_start_matches("drift://").split(['/', '?', '#']).next().unwrap_or("").to_string()
+}
+
 pub fn page(b: &Browser, url: &Url) -> String {
     let raw = url.raw.clone().unwrap_or_default();
-    let name = raw.trim_start_matches("drift://").split(['/', '?', '#']).next().unwrap_or("").to_string();
+    let name = name(url);
     match name.as_str() {
         "welcome" | "" | "newtab" => welcome(),
         "library" | "history" | "archive" | "downloads" => library(b),
@@ -60,6 +66,7 @@ pub fn page(b: &Browser, url: &Url) -> String {
             let code = raw.rsplit('/').next().and_then(|c| c.parse().ok()).unwrap_or(404);
             crate::errpages::page(crate::errpages::Problem::Status(code), &raw)
         }
+        "cert" => crate::errpages::cert_details(&q_param(url, "u").unwrap_or_default(), &q_param(url, "e").unwrap_or_else(|| "ERR_CERT_INVALID".into())),
         "offline" => crate::errpages::page(crate::errpages::Problem::NoConnection, &raw),
         _ => crate::errpages::page(crate::errpages::Problem::Status(404), &raw),
     }
@@ -199,7 +206,7 @@ fn about() -> String {
 <div class="card"><h3>Forms</h3><p>Text fields, checkboxes, radios, selects and buttons, submitted as GET or POST.</p></div>
 </div>
 <h2>Honest limitations</h2>
-<p>There is no JavaScript engine, so script-heavy web apps won't work. No video or audio, no SVG yet, no CSS grid placement or positioned layering. Documents, blogs, wikis, forums, docs and search results work well.</p>"#;
+<p>JavaScript runs on Boa, so many scripts work, but large web apps that lean on modern browser APIs may not. No video or audio, no SVG yet, no CSS grid placement or positioned layering. Documents, blogs, wikis, forums, docs and search results work well.</p>"#;
     shell("About Drift", h)
 }
 

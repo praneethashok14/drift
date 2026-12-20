@@ -4,6 +4,12 @@ use super::css::*;
 use super::dom::*;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Viewport height in CSS px for `vh`/`vmin`/`vmax`; set by the page before styling.
+pub static VIEW_H: AtomicU32 = AtomicU32::new(0x4416_0000); // 600.0
+pub fn view_h() -> f32 { f32::from_bits(VIEW_H.load(Ordering::Relaxed)) }
+pub fn set_view_h(h: f32) { VIEW_H.store(h.max(1.0).to_bits(), Ordering::Relaxed) }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Color {
@@ -457,8 +463,9 @@ pub fn parse_len(s: &str, em: f32, vw: f32) -> Option<Len> {
         "cm" => Len::Px(num * 37.8),
         "mm" => Len::Px(num * 3.78),
         "vw" => Len::Px(num * vw / 100.0),
-        "vh" => Len::Px(num * 8.0),
-        "vmin" | "vmax" => Len::Px(num * vw / 100.0),
+        "vh" => Len::Px(num * view_h() / 100.0),
+        "vmin" => Len::Px(num * vw.min(view_h()) / 100.0),
+        "vmax" => Len::Px(num * vw.max(view_h()) / 100.0),
         _ => return None,
     })
 }
@@ -690,7 +697,7 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
                     Len::Percent(pc) => p.font_size * pc / 100.0,
                     Len::Auto => p.font_size,
                 }
-                .clamp(1.0, 200.0);
+                .clamp(1.0, 1000.0);
             }
         }
         "font-weight" => {

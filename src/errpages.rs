@@ -13,29 +13,83 @@ pub enum Problem<'a> {
     Status(u16),
     NoConnection,
     Other(&'a str),
+    /// A certificate error, e.g. `ERR_CERT_AUTHORITY_INVALID`.
+    Cert(&'a str),
 }
 
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+const CERT_CSS: &str = r#"
+html, body { margin: 0; background: #fdd60a; color: #18140a; font-family: Inter, sans-serif; }
+.wrap { text-align: center; padding: 11vh 4vh 0; }
+.face { font-size: 37.9vh; font-weight: 700; line-height: 40vh; height: 40vh; margin: 0 0 4.7vh; letter-spacing: -0.02em; }
+h1 { font-size: 6.67vh; font-weight: 700; line-height: 1.15; letter-spacing: -0.01em; margin: 0 0 1.0vh; }
+p { font-size: 2.57vh; line-height: 3.86vh; margin: 0 auto 1.6vh; max-width: 76vh; }
+p.meta { font-size: 2.1vh; line-height: 3.14vh; margin: 0 auto 3.8vh; }
+.btns { white-space: nowrap; }
+a.btn { display: inline-block; border-radius: 999px; padding: 0 3.9vh; height: 6.1vh; line-height: 6.1vh; font-size: 2.4vh; font-weight: 600; text-decoration: none; margin: 0 0.8vh; border: 0.3vh solid #18140a; }
+a.fill { background: #18140a; color: #fdd60a; }
+a.line { background: #fdd60a; color: #18140a; }
+"#;
+
+/// The ":O" page shown when a site's certificate can't be trusted.
+pub fn cert_page(url: &str, code: &str) -> String {
+    let full = format!("drift://cert?e={}&u={}", enc(code), enc(url));
+    format!(
+        r#"<!doctype html><html><head><title>Privacy error</title><style>{CERT_CSS}</style></head><body><div class="wrap"><div class="face">:O</div><h1>This connection isn&#8217;t private</h1><p>This site couldn&#8217;t prove who it is, so someone could be<br>listening in. Don&#8217;t enter passwords or card details.</p><p class="meta">{u} &#183;<br>{c}</p><div class="btns"><a class="btn fill" href="drift://back">Go back</a><a class="btn line" href="{full}">See the full warning</a></div></div></body></html>"#,
+        u = esc(url),
+        c = esc(code),
+        full = esc(&full),
+    )
+}
+
+/// drift://cert: what the error means, and the way through for people who know the risk.
+pub fn cert_details(url: &str, code: &str) -> String {
+    let host = crate::net::Url::parse(url).map(|u| u.host).unwrap_or_default();
+    let why = match code {
+        "ERR_CERT_DATE_INVALID" => "The site&#8217;s certificate has expired or isn&#8217;t valid yet. Check that your computer&#8217;s clock is right.",
+        "ERR_CERT_COMMON_NAME_INVALID" => "The certificate belongs to a different site than the one you asked for.",
+        "ERR_CERT_REVOKED" => "The certificate was revoked by whoever issued it. Don&#8217;t continue.",
+        "ERR_CERT_AUTHORITY_INVALID" => "The certificate wasn&#8217;t issued by anyone Drift trusts. It may be self-signed, or someone may be intercepting the connection.",
+        _ => "The certificate couldn&#8217;t be checked.",
+    };
+    let go = format!("drift://cert-proceed?u={}", enc(url));
+    format!(
+        r#"<!doctype html><html><head><title>Privacy error</title><style>{CERT_CSS}</style></head><body><div class="wrap"><div class="face">:O</div><h1>Proceed with care</h1><p>{why} Drift stopped before sending anything to {h}.</p><p class="meta">{u} &#183;<br>{c}</p><div class="btns"><a class="btn fill" href="drift://back">Go back</a><a class="btn line" href="{go}">Continue to {h} (unsafe)</a></div></div></body></html>"#,
+        h = esc(&host),
+        u = esc(url),
+        c = esc(code),
+        go = esc(&go),
+    )
+}
+
+fn enc(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 pub fn page(p: Problem, url: &str) -> String {
+    if let Problem::Cert(code) = p {
+        return cert_page(url, code);
+    }
     const CHECK: &str = "Check the address, or go back and try another way.";
-    const THEM: &str = "It's them, not you. Try again in a little while.";
+    const THEM: &str = "It’s them, not you. Try again in a little while.";
     let (face, title, sub): (&str, String, String) = match p {
-        Problem::NoConnection => (":|", "No connection".into(), "The site can't be reached from here.".into()),
-        Problem::Other(m) => (":(", "Couldn't open this".into(), m.to_string()),
+        Problem::NoConnection => (":|", "No connection".into(), "The site can’t be reached from here.".into()),
+        Problem::Other(m) => (":(", "Couldn’t open this".into(), m.to_string()),
+        Problem::Cert(_) => unreachable!(),
         Problem::Status(code) => {
             let (f, t, s) = match code {
                 200..=299 => (":D", "Everything went fine", "The server just had nothing to show you."),
                 400 => (":(", "Bad request", CHECK),
                 401 => (":(", "You need to sign in", CHECK),
-                403 => (":(", "You can't come in here", CHECK),
+                403 => (":(", "You can’t come in here", CHECK),
                 404 => ("burst", "Nothing here", CHECK),
                 405 => (":(", "Method not allowed", CHECK),
                 408 => (":(", "That took too long", CHECK),
                 410 => (":(", "Gone for good", CHECK),
-                418 => ("teapot", "I'm a teapot", "It refuses to brew coffee."),
+                418 => ("teapot", "I’m a teapot", "It refuses to brew coffee."),
                 429 => (":(", "Too many requests", CHECK),
                 451 => (":(", "Blocked for legal reasons", CHECK),
                 500 => (";)", "The server broke", THEM),
@@ -43,7 +97,7 @@ pub fn page(p: Problem, url: &str) -> String {
                 503 => (";)", "Down for a moment", THEM),
                 504 => (";)", "The server took too long", THEM),
                 500..=599 => (";)", "The server broke", THEM),
-                _ => (":(", "Something's off", CHECK),
+                _ => (":(", "Something’s off", CHECK),
             };
             (f, t.into(), s.into())
         }
@@ -60,17 +114,20 @@ pub fn page(p: Problem, url: &str) -> String {
     format!(
         r#"<!doctype html><html><head><title>{code_label}{title}</title><style>
 html, body {{ margin: 0; background: {YELLOW}; color: {INK}; font-family: Inter, sans-serif; }}
-.wrap {{ text-align: center; padding: 110px 24px 80px; }}
-.face {{ font-size: 168px; font-weight: 700; line-height: 1; letter-spacing: -6px; margin: 0 0 18px; }}
-.art {{ width: 176px; height: 176px; margin: 0 0 14px; }}
-.tea {{ width: 220px; height: 150px; }}
-h1 {{ font-size: 36px; font-weight: 700; margin: 0 0 8px; }}
-p {{ font-size: 14px; margin: 0 0 24px; }}
-a.btn {{ display: inline-block; background: {INK}; color: {YELLOW}; border-radius: 999px; padding: 9px 20px; font-size: 13px; font-weight: 600; text-decoration: none; }}
-</style></head><body><div class="wrap">{art}<h1>{title}</h1><p>{sub}</p><a class="btn" href="{href}">Try again</a></div></body></html>"#,
+.wrap {{ text-align: center; padding: 12.3vh 4vh 0; }}
+.box {{ height: 42vh; padding-top: 2.7vh; margin: 0 0 3.8vh; }}
+.box.tb {{ height: 43.1vh; padding-top: 0; }}
+.face {{ font-size: 38vh; font-weight: 700; line-height: 42vh; height: 42vh; letter-spacing: -0.02em; }}
+.art {{ width: 46.5vh; height: 46.5vh; }}
+.tea {{ width: 58vh; height: 44vh; }}
+h1 {{ font-size: 7.3vh; font-weight: 700; line-height: 1.15; letter-spacing: -0.01em; margin: 0 0 1.2vh; }}
+p {{ font-size: 2.8vh; line-height: 1.3; margin: 0 0 4.4vh; }}
+a.btn {{ display: inline-block; background: {INK}; color: {YELLOW}; border-radius: 999px; padding: 0 4.5vh; height: 7.1vh; line-height: 7.1vh; font-size: 2.5vh; font-weight: 600; text-decoration: none; }}
+</style></head><body><div class="wrap"><div class="box{tb}">{art}</div><h1>{title}</h1><p>{sub}</p><a class="btn" href="{href}">Try again</a></div></body></html>"#,
         title = esc(&title),
         sub = esc(&sub),
         href = esc(url),
+        tb = if face == "teapot" { " tb" } else { "" },
     )
 }
 

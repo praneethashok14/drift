@@ -109,7 +109,7 @@ impl Browser {
         // site
         let sy = p.y + 72.0;
         cv.text_mid(lx, sy, 32.0, "Site", UI_MEDIUM, 13.0, ink);
-        let sr = R::new(fx, sy, p.x + p.w - 20.0 - fx, 32.0);
+        let sr = R::new(fx, sy, p.x + p.w - 20.0 - 210.0 - 16.0 - fx, 32.0);
         let sf = !ed.focus_code;
         cv.fill_rrect(sr.x, sr.y, sr.w, sr.h, 9.0, Color::WHITE);
         cv.stroke_rrect(sr.x, sr.y, sr.w, sr.h, 9.0, if sf { 2.0 } else { 1.0 }, if sf { th.accent } else { Color::rgba(0, 0, 0, 40) });
@@ -127,8 +127,8 @@ impl Browser {
 
         // colour: the Space-theme wheel, to the right of the Color/Font/Quick add rows
         let cy = p.y + 120.0;
-        let wr = 64.0;
-        let (wcx, wcy) = (p.x + p.w - 20.0 - wr, p.y + 120.0 + wr + 6.0);
+        let pw = 210.0;
+        let px = p.x + p.w - 20.0 - pw;
         cv.text_mid(lx, cy, 30.0, "Color", UI_MEDIUM, 13.0, ink);
         let off = R::new(fx, cy + 1.0, 64.0, 28.0);
         let on = R::new(fx + 70.0, cy + 1.0, 110.0, 28.0);
@@ -145,12 +145,10 @@ impl Browser {
             cv.text_mid(tx, r.y, r.h, &label, UI_MEDIUM, 12.5, if sel { Color::WHITE } else { ink });
             self.hits.push((r, Hit::NewBoostHue(hh)));
         }
-        let tint = ed.tint.map(|h| (h, ed.tint_amt));
-        self.paint_tint_wheel(cv, wcx, wcy, wr, tint);
-        self.boost_ed_wheel = (wcx, wcy, wr);
-        self.hits.push((R::new(wcx - wr - 6.0, wcy - wr - 6.0, wr * 2.0 + 12.0, wr * 2.0 + 12.0), Hit::BoostWheel(true)));
+        let pg = self.paint_picker(cv, crate::picker::PickTarget::BoostEditor, px, p.y + 70.0, pw, 92.0, th.dark);
+        let _ = pg;
         let ed = self.boost_editor.as_ref().unwrap();
-        let right_edge = wcx - wr - 16.0;
+        let right_edge = px - 16.0;
 
         // font
         let fy = p.y + 164.0;
@@ -349,7 +347,7 @@ impl Browser {
     }
 
     /// Show colour/font changes live on open tabs of the site (not saved until Create).
-    fn boost_ed_preview(&mut self) {
+    pub(crate) fn boost_ed_preview(&mut self) {
         let Some(ed) = &self.boost_editor else { return };
         let host = norm_host(&ed.site.text);
         if host.is_empty() {

@@ -39,6 +39,8 @@ pub struct SpaceS {
     #[serde(default)]
     pub grain: f32,
     #[serde(default)]
+    pub harmony: u8,
+    #[serde(default)]
     pub cookies: HashMap<String, Vec<(String, String)>>,
 }
 

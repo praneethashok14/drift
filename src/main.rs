@@ -14,6 +14,7 @@ mod page;
 mod perms;
 mod permui;
 mod settings;
+mod picker;
 mod instance;
 mod state;
 mod ui;

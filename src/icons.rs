@@ -7,7 +7,7 @@ pub enum Icon {
     Back, Forward, Reload, Stop, Sidebar, Plus, Close, Folder, FolderOpen, ChevronRight, ChevronDown, Library, Split,
     Star, Pin, Archive, Zap, Boost, Moon, Search, Globe, Link, Copy, Camera, Little, Expand, Command, Palette, Trash,
     Text, Reader, ZoomIn, ZoomOut, Clock, Download, Keyboard, Info, Route, Edit, Duplicate, Space, ArrowDown,
-    Bell, Sliders, Clipboard, Network, Popup, Lock, Unlock, Download2,
+    Bell, Cog, Sliders, Clipboard, Network, Popup, Lock, Unlock, Download2,
 }
 
 pub fn draw(cv: &mut Canvas, icon: Icon, cx: f32, cy: f32, s: f32, c: Color) {
@@ -195,6 +195,22 @@ pub fn draw(cv: &mut Canvas, icon: Icon, cx: f32, cy: f32, s: f32, c: Color) {
                 cv.circle(cx - h * 0.55 + i as f32 * h * 0.37, cy - h * 0.15, w * 0.6, c);
             }
             cv.line(cx - h * 0.45, cy + h * 0.25, cx + h * 0.45, cy + h * 0.25, w, c);
+        }
+        Icon::Cog => {
+            // square teeth (as polygons, so the corners stay sharp) around a thick ring
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                let (ux, uy) = (a.cos(), a.sin());
+                let (vx, vy) = (-uy, ux);
+                let (r0, r1, tw) = (h * 0.45, h * 0.86, h * 0.17);
+                cv.polygon(&[
+                    (cx + ux * r0 + vx * tw, cy + uy * r0 + vy * tw),
+                    (cx + ux * r1 + vx * tw * 0.8, cy + uy * r1 + vy * tw * 0.8),
+                    (cx + ux * r1 - vx * tw * 0.8, cy + uy * r1 - vy * tw * 0.8),
+                    (cx + ux * r0 - vx * tw, cy + uy * r0 - vy * tw),
+                ], c);
+            }
+            cv.stroke_circle(cx, cy, h * 0.44, h * 0.3, c);
         }
         Icon::Bell => {
             cv.polyline(&[p(-0.6, 0.45), p(-0.45, 0.25), p(-0.45, -0.2), p(-0.3, -0.5), p(0.0, -0.65), p(0.3, -0.5), p(0.45, -0.2), p(0.45, 0.25), p(0.6, 0.45), p(-0.6, 0.45)], w, c);

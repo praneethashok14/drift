@@ -89,6 +89,8 @@ pub struct Space {
     pub intensity: f32,
     /// Film-grain texture strength 0..1.
     pub grain: f32,
+    /// Colour-picker harmony (picker::Harmony as u8).
+    pub harmony: u8,
 }
 
 impl Space {
@@ -465,7 +467,7 @@ pub fn cmd_info(c: Cmd) -> (&'static str, &'static str, Icon) {
         Cmd::RenameTab => ("Rename Tab", "", Icon::Edit),
         Cmd::Shortcuts => ("Keyboard Shortcuts", "Ctrl+/", Icon::Keyboard),
         Cmd::About => ("About Drift", "", Icon::Info),
-        Cmd::Settings => ("Settings", "Ctrl+,", Icon::Sliders),
+        Cmd::Settings => ("Settings", "Ctrl+,", Icon::Cog),
         Cmd::ArchiveAfter => ("Change Auto-Archive Time", "", Icon::Archive),
         Cmd::Route => ("Always Open This Site in This Space", "", Icon::Route),
         Cmd::ReopenArchived => ("Reopen Last Archived Tab", "Ctrl+Shift+T", Icon::Clock),
@@ -626,6 +628,7 @@ pub struct Drag {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
+    Pick(crate::picker::PickTarget, crate::picker::PH),
     Perm(crate::permui::PermHit),
     WinClose,
     WinMin,
@@ -768,12 +771,15 @@ pub struct Browser {
     pub boost_wheel_geom: (f32, f32, f32),
     pub boost_ed_wheel: (f32, f32, f32),
     pub tint_wheel_cache: Option<(u32, Pixmap)>,
+    /// Last painted geometry of each colour picker (theme, boost panel, boost editor).
+    pub pick_geoms: [Option<crate::picker::Geom>; 3],
     pub wheel_cache: Option<(u32, bool, f32, Pixmap)>,
     pub grain_tile: Option<Pixmap>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ThemeDrag {
+    Pick(crate::picker::PickTarget, crate::picker::PickDrag),
     Dot(usize),
     Slider(u8),
     /// New Boost editor colour strength.
@@ -854,6 +860,7 @@ impl Browser {
             boost_wheel_geom: (0.0, 0.0, 1.0),
             boost_ed_wheel: (0.0, 0.0, 1.0),
             tint_wheel_cache: None,
+            pick_geoms: [None; 3],
             wheel_cache: None,
             grain_tile: None,
         };
@@ -871,7 +878,7 @@ impl Browser {
 
     fn first_run(&mut self) {
         let jar = || Arc::new(Mutex::new(CookieJar::default()));
-        let mut personal = Space { id: 1, name: "Personal".into(), hue: 255.0, dark: false, pinned: vec![], today: vec![], active: None, jar: jar(), split: None, colors: vec![], intensity: 0.5, grain: 0.0 };
+        let mut personal = Space { id: 1, name: "Personal".into(), hue: 255.0, dark: false, pinned: vec![], today: vec![], active: None, jar: jar(), split: None, colors: vec![], intensity: 0.5, grain: 0.0, harmony: 0 };
         let t1 = Tab { title: "Welcome to Drift".into(), ..Tab::new(self.id(), "drift://welcome") };
         let t2 = Tab { title: "Shortcuts".into(), ..Tab::new(self.id(), "drift://shortcuts") };
         let mut f = Tab::new(self.id(), "https://pypi.org/");
@@ -889,7 +896,7 @@ impl Browser {
         personal.active = Some(t1.id);
         personal.today.push(t1);
         personal.today.push(t2);
-        let work = Space { id: 2, name: "Work".into(), hue: 150.0, dark: false, pinned: vec![], today: vec![], active: None, jar: jar(), split: None, colors: vec![], intensity: 0.5, grain: 0.0 };
+        let work = Space { id: 2, name: "Work".into(), hue: 150.0, dark: false, pinned: vec![], today: vec![], active: None, jar: jar(), split: None, colors: vec![], intensity: 0.5, grain: 0.0, harmony: 0 };
         let mut about = Tab::new(self.id(), "drift://about");
         about.title = "About Drift".into();
         let fav2 = Tab { title: "Hacker News".into(), home_url: Some("https://news.ycombinator.com/".into()), ..Tab::new(self.id(), "https://news.ycombinator.com/") };
@@ -921,6 +928,7 @@ impl Browser {
                 colors: sp.colors.clone(),
                 intensity: sp.intensity,
                 grain: sp.grain,
+                harmony: sp.harmony,
                 pinned: sp
                     .pinned
                     .iter()
@@ -977,6 +985,7 @@ impl Browser {
                     colors: sp.colors.clone(),
                     intensity: sp.intensity,
                     grain: sp.grain,
+                    harmony: sp.harmony,
                     cookies: sp.jar.lock().map(|j| j.cookies.clone()).unwrap_or_default(),
                 })
                 .collect(),
@@ -1363,6 +1372,27 @@ impl Browser {
     }
 
     pub fn navigate(&mut self, id: TabId, url: Url, method: &str, body: Option<Vec<u8>>) {
+        // Buttons on Drift's own error pages.
+        if url.scheme == "drift" && crate::internal::name(&url) == "back" {
+            if self.active_id() == Some(id) {
+                self.go_back();
+            }
+            return;
+        }
+        if url.scheme == "drift" && crate::internal::name(&url) == "cert-proceed" {
+            let Some(target) = crate::internal::q_param(&url, "u").and_then(|u| Url::parse(&u)) else { return };
+            if target.scheme != "https" {
+                return;
+            }
+            crate::net::allow_cert(&target.host, target.port);
+            if let Some(t) = self.tab_mut(id) {
+                // Replace the warning with the site in history.
+                if t.back.last().map(|(u, _)| u == &target.to_string()).unwrap_or(false) {
+                    t.back.pop();
+                }
+            }
+            return self.navigate(id, target, "GET", None);
+        }
         let jar = self.jar();
         let Some(t) = self.tab_mut(id) else { return };
         // same-document fragment navigation
@@ -1815,7 +1845,7 @@ impl Browser {
         let id = self.id();
         let hue = HUES[self.spaces.len() % HUES.len()];
         let n = self.spaces.len() + 1;
-        self.spaces.push(Space { id, name: format!("Space {n}"), hue, dark: false, pinned: vec![], today: vec![], active: None, jar: Arc::new(Mutex::new(CookieJar::default())), split: None, colors: vec![], intensity: 0.5, grain: 0.0 });
+        self.spaces.push(Space { id, name: format!("Space {n}"), hue, dark: false, pinned: vec![], today: vec![], active: None, jar: Arc::new(Mutex::new(CookieJar::default())), split: None, colors: vec![], intensity: 0.5, grain: 0.0, harmony: 0 });
         self.active_space = self.spaces.len() - 1;
         let si = self.active_space;
         self.rename = Some(Rename { target: RenameTarget::Space(si), edit: LineEdit::new(&format!("Space {n}")) });
@@ -1842,7 +1872,7 @@ impl Browser {
         let fonts = self.fonts.clone();
         let (vw, vh) = self.view_size();
         let Some(p) = self.active_page_mut() else { return };
-        p.ensure_layout(vw, &fonts);
+        p.ensure_layout(vw, vh, &fonts);
         let h = if full { p.content_height().min(16000.0).max(1.0) } else { vh };
         let s = 2.0;
         let Some(mut pm) = Pixmap::new((vw * s) as u32, (h * s) as u32) else { return };
