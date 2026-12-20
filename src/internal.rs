@@ -23,8 +23,8 @@ body { margin: 0; background: #f7f6f3; color: #24232b; font-family: Inter, sans-
 h1 { font-size: 34px; margin: 0 0 6px; letter-spacing: -0.5px }
 h2 { font-size: 19px; margin: 36px 0 12px }
 .lead { color: #6b6a75; font-size: 16px; margin: 0 0 24px }
-.grid { display: flex; flex-wrap: wrap; gap: 14px }
-.card { box-sizing: border-box; background: #ffffff; border: 1px solid #e8e6e0; border-radius: 14px; padding: 16px 18px; width: 256px }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px }
+.card { box-sizing: border-box; background: #ffffff; border: 1px solid #e8e6e0; border-radius: 14px; padding: 16px 18px }
 .card h3 { margin: 0 0 6px; font-size: 15px }
 .card p { margin: 0; color: #6b6a75; font-size: 13.5px }
 kbd { background: #ffffff; border: 1px solid #d9d7d0; border-bottom-width: 2px; border-radius: 6px; padding: 1px 7px; font-family: monospace; font-size: 12px; color: #3a3945 }

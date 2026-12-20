@@ -14,6 +14,8 @@ pub struct Decl {
 pub struct Rule {
     pub selectors: Vec<Selector>,
     pub decls: Arc<Vec<Decl>>,
+    /// Declared inside @layer: loses to unlayered rules whatever the specificity.
+    pub layered: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -52,6 +54,8 @@ pub enum Pseudo {
     Empty,
     Not(Box<Compound>),
     Is(Vec<Selector>),
+    /// :where(), which matches like :is() but adds no specificity.
+    Where(Vec<Selector>),
     Never,
 }
 
@@ -117,11 +121,85 @@ fn block_end(s: &[u8], mut i: usize) -> usize {
 pub fn parse_stylesheet(src: &str, viewport_w: f32) -> Stylesheet {
     let src = strip_comments(src);
     let mut sheet = Stylesheet::default();
-    parse_rules(&src, viewport_w, &mut sheet);
+    parse_rules(&src, viewport_w, &mut sheet, None, false);
     sheet
 }
 
-fn parse_rules(src: &str, vw: f32, sheet: &mut Stylesheet) {
+/// Resolves nested selectors against their parents: `&:hover` → `a:hover`,
+/// `.x` → `a .x`, `> li` → `a > li`.
+fn nest_selectors(parents: &[String], prelude: &str) -> Vec<String> {
+    let mut out = vec![];
+    for c in split_top(prelude, ',') {
+        let c = c.trim();
+        if c.is_empty() {
+            continue;
+        }
+        for p in parents {
+            if c.contains('&') {
+                out.push(c.replace('&', p));
+            } else {
+                out.push(format!("{p} {c}"));
+            }
+        }
+    }
+    out
+}
+
+/// A style rule's block: its own declarations, then any nested rules.
+fn style_block(body: &str, sels: &[String], vw: f32, sheet: &mut Stylesheet, layered: bool) {
+    let push = |decl_src: &str, sheet: &mut Stylesheet| {
+        let decls = parse_declarations(decl_src);
+        if decls.is_empty() {
+            return;
+        }
+        let selectors: Vec<Selector> = sels.iter().filter_map(|s| parse_selector(s.trim())).collect();
+        if !selectors.is_empty() {
+            sheet.rules.push(Rule { selectors, decls: Arc::new(decls), layered });
+        }
+    };
+    if !body.contains('{') {
+        push(body, sheet);
+        return;
+    }
+    // split top-level declarations from nested blocks
+    let b = body.as_bytes();
+    let mut decls = String::new();
+    let mut nested = String::new();
+    let mut seg = 0;
+    let mut i = 0;
+    let mut quote = 0u8;
+    while i < b.len() {
+        let c = b[i];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b';' {
+            decls.push_str(&body[seg..=i]);
+            seg = i + 1;
+        } else if c == b'{' {
+            // block_end gives the matching '}' (or the end, if unclosed)
+            let end = block_end(b, i + 1);
+            nested.push_str(&body[seg..end.min(b.len())]);
+            nested.push_str("}\n");
+            i = end + 1;
+            seg = i;
+            continue;
+        }
+        i += 1;
+    }
+    if seg < body.len() {
+        decls.push_str(&body[seg..]);
+    }
+    push(&decls, sheet);
+    if !nested.is_empty() {
+        parse_rules(&nested, vw, sheet, Some(sels), layered);
+    }
+}
+
+fn parse_rules(src: &str, vw: f32, sheet: &mut Stylesheet, parents: Option<&[String]>, layered: bool) {
     let b = src.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -167,25 +245,27 @@ fn parse_rules(src: &str, vw: f32, sheet: &mut Stylesheet) {
         i = end + 1;
         if let Some(at) = prelude.strip_prefix('@') {
             let (name, cond) = at.split_once(|c: char| c.is_whitespace() || c == '(').map(|(a, _)| (a, &at[a.len()..])).unwrap_or((at, ""));
-            match name.to_ascii_lowercase().as_str() {
-                "media" => {
-                    if media_matches(cond, vw) {
-                        parse_rules(body, vw, sheet);
-                    }
+            let name = name.to_ascii_lowercase();
+            let go = match name.as_str() {
+                "media" => media_matches(cond, vw),
+                "supports" | "layer" | "document" | "container" | "scope" => true,
+                _ => false,
+            };
+            if go {
+                let layered = layered || name == "layer";
+                match parents {
+                    // inside a style rule, an at-rule's body holds declarations for the parent too
+                    Some(p) => style_block(body, p, vw, sheet, layered),
+                    None => parse_rules(body, vw, sheet, None, layered),
                 }
-                "supports" | "layer" | "document" | "container" => parse_rules(body, vw, sheet),
-                _ => {}
             }
             continue;
         }
-        let decls = Arc::new(parse_declarations(body));
-        if decls.is_empty() {
-            continue;
-        }
-        let selectors: Vec<Selector> = split_top(prelude, ',').iter().filter_map(|s| parse_selector(s.trim())).collect();
-        if !selectors.is_empty() {
-            sheet.rules.push(Rule { selectors, decls });
-        }
+        let sels: Vec<String> = match parents {
+            Some(p) => nest_selectors(p, prelude),
+            None => split_top(prelude, ',').iter().map(|s| s.trim().to_string()).collect(),
+        };
+        style_block(body, &sels, vw, sheet, layered);
     }
 }
 
@@ -404,6 +484,7 @@ fn compound_spec(c: &Compound) -> u32 {
         s += match p {
             Pseudo::Not(inner) => compound_spec(inner),
             Pseudo::Is(sels) => sels.iter().map(|s| s.specificity).max().unwrap_or(0),
+            Pseudo::Where(_) => 0,
             _ => 100,
         };
     }
@@ -532,7 +613,13 @@ fn parse_compound(chars: &[char], mut i: usize) -> Option<(Compound, usize)> {
                     }
                     "is" | "where" | "matches" | "-webkit-any" => {
                         let sels: Vec<Selector> = split_top(&arg, ',').iter().filter_map(|s| parse_selector(s.trim())).collect();
-                        if sels.is_empty() { Pseudo::Never } else { Pseudo::Is(sels) }
+                        if sels.is_empty() {
+                            Pseudo::Never
+                        } else if name == "where" {
+                            Pseudo::Where(sels)
+                        } else {
+                            Pseudo::Is(sels)
+                        }
                     }
                     "lang" | "dir" => continue,
                     _ => Pseudo::Never,
@@ -620,7 +707,7 @@ fn compound_matches(doc: &Document, node: NodeId, c: &Compound) -> bool {
             Pseudo::Root => e.tag == "html",
             Pseudo::Empty => doc.nodes[node].children.is_empty(),
             Pseudo::Not(inner) => !compound_matches(doc, node, inner),
-            Pseudo::Is(sels) => sels.iter().any(|s| selector_matches(doc, node, s)),
+            Pseudo::Is(sels) | Pseudo::Where(sels) => sels.iter().any(|s| selector_matches(doc, node, s)),
         };
         if !ok {
             return false;
@@ -645,5 +732,33 @@ fn match_from(doc: &Document, node: NodeId, parts: &[(Compound, Combinator)], k:
         Combinator::Descendant => doc.ancestors(node).any(|a| match_from(doc, a, parts, k + 1)),
         Combinator::Adjacent => doc.prev_element_siblings(node).first().map(|&s| match_from(doc, s, parts, k + 1)).unwrap_or(false),
         Combinator::Sibling => doc.prev_element_siblings(node).into_iter().any(|s| match_from(doc, s, parts, k + 1)),
+    }
+}
+
+#[cfg(test)]
+mod nesting_tests {
+    use super::*;
+
+    fn sels(sheet: &Stylesheet) -> Vec<(usize, Vec<String>, bool)> {
+        sheet.rules.iter().map(|r| (r.selectors.len(), r.decls.iter().map(|d| format!("{}:{}", d.name, d.value)).collect(), r.layered)).collect()
+    }
+
+    #[test]
+    fn nested_rules_and_media() {
+        let s = parse_stylesheet(".a, .b { color: red; &:hover { color: blue } .c { margin: 0 } @media (min-width: 10px) { padding: 1px } }", 800.0);
+        let r = sels(&s);
+        assert_eq!(r.len(), 4, "{r:?}");
+        assert_eq!(r[0], (2, vec!["color:red".to_string()], false));
+        assert_eq!(r[1].1, vec!["color:blue".to_string()]);
+        assert_eq!(r[2].0, 2);
+        assert_eq!(r[3].1, vec!["padding:1px".to_string()]);
+    }
+
+    #[test]
+    fn where_is_zero_and_layers_flagged() {
+        let s = parse_stylesheet("@layer base { :where(button) { background: grey } } .x { color: red }", 800.0);
+        assert_eq!(s.rules.len(), 2);
+        assert!(s.rules[0].layered && !s.rules[1].layered);
+        assert_eq!(s.rules[0].selectors[0].specificity, 0);
     }
 }

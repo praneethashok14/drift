@@ -223,7 +223,9 @@ fn is_hidden(st: &Style) -> bool {
             }
         }
     }
-    st.opacity <= 0.01
+    // a transparent block still takes its space (block() skips painting it); animated
+    // elements are shown in their end state, which is nearly always visible
+    st.opacity <= 0.01 && !st.animated && !st.display.is_block_level()
 }
 
 fn roman(mut n: usize, upper: bool) -> String {
@@ -444,6 +446,22 @@ impl<'a> Layout<'a> {
             if dx != 0.0 || dy != 0.0 {
                 self.out.shift_from(Mark(bg_idx, mark.1, mark.2, mark.3), dx, dy);
             }
+        }
+        if let Some((tx, ty)) = st.translate {
+            let dx = tx.resolve(bw);
+            let dy = ty.resolve(bh);
+            if dx != 0.0 || dy != 0.0 {
+                self.out.shift_from(Mark(bg_idx, mark.1, mark.2, mark.3), dx, dy);
+            }
+        }
+        if st.opacity <= 0.01 && !st.animated {
+            // invisible but still in the flow: keep the space, drop what it painted
+            self.out.items.truncate(bg_idx);
+            self.out.links.truncate(mark.1);
+            self.out.inputs.truncate(mark.2);
+            self.out.boxes.truncate(mark.3);
+            self.depth -= 1;
+            return (ml + bw + mr, mt + bh + mb);
         }
         if !st.visible {
             for it in &mut self.out.items[bg_idx..] {
@@ -1615,9 +1633,10 @@ impl<'a> Layout<'a> {
         for &c in &kids {
             let b = if self.doc.element(c).is_some() {
                 let cs = self.st(c).clone();
-                match cs.width {
+                let basis = if cs.flex_basis.is_auto() { cs.width } else { cs.flex_basis };
+                match basis {
                     Len::Px(_) | Len::Percent(_) => {
-                        let inner = cs.width.resolve(w);
+                        let inner = basis.resolve(w);
                         let hp = len_px(cs.padding[1], w) + len_px(cs.padding[3], w) + cs.border_w[1] + cs.border_w[3];
                         (if cs.border_box { inner } else { inner + hp }) + len_px(cs.margin[1], w) + len_px(cs.margin[3], w)
                     }
@@ -1626,9 +1645,12 @@ impl<'a> Layout<'a> {
             } else {
                 self.intrinsic(c, true)
             };
-            let mn = if self.doc.element(c).is_some() { self.intrinsic(c, false) } else { 0.0 };
-            let grow = if self.doc.element(c).is_some() { self.st(c).flex_grow } else { 0.0 };
-            bases.push((b, mn.min(b), grow));
+            let el = self.doc.element(c).is_some();
+            let mn = if el { self.intrinsic(c, false) } else { 0.0 };
+            let (grow, shrink) = if el { (self.st(c).flex_grow, self.st(c).flex_shrink) } else { (0.0, 1.0) };
+            // an explicit basis may start below min-content; the item still won't end up narrower
+            let floor = if el && !self.st(c).flex_basis.is_auto() && !self.st(c).overflow_hidden && self.st(c).width.is_auto() { mn } else { 0.0 };
+            bases.push((b, if shrink <= 0.0 { b } else { mn.min(b) }, grow, floor));
         }
         // split into lines
         let mut lines: Vec<Vec<usize>> = vec![vec![]];
@@ -1669,6 +1691,9 @@ impl<'a> Layout<'a> {
                         widths[j] += free * bases[i].2 / grow;
                     }
                 }
+            }
+            for (j, &i) in line.iter().enumerate() {
+                widths[j] = widths[j].max(bases[i].3);
             }
             let used: f32 = widths.iter().sum::<f32>() + total_gap;
             let free = (w - used).max(0.0);

@@ -255,6 +255,59 @@ fn parse_gpair(v: &str) -> (GLine, GLine) {
     (a, b)
 }
 
+/// The translation in a transform list (`translateX(-50%) rotate(3deg)` → (-50%, 0)).
+/// Other functions are ignored, so they paint untransformed.
+fn parse_translate(v: &str, bare: bool, em: f32, vw: f32) -> Option<(Len, Len)> {
+    if v == "none" {
+        return None;
+    }
+    let l = |t: &str| match parse_len(t.trim(), em, vw) {
+        Some(Len::Auto) | None => Len::Px(0.0),
+        Some(x) => x,
+    };
+    if bare {
+        let p: Vec<&str> = v.split_whitespace().collect();
+        return Some((l(p.first()?), p.get(1).map(|t| l(t)).unwrap_or(Len::Px(0.0))));
+    }
+    let (mut x, mut y) = (0.0f32, 0.0f32);
+    let (mut xp, mut yp) = (0.0f32, 0.0f32);
+    let mut found = false;
+    let mut add = |len: Len, horiz: bool| {
+        let (px, pc) = match len {
+            Len::Px(v) => (v, 0.0),
+            Len::Percent(p) => (0.0, p),
+            Len::Auto => (0.0, 0.0),
+        };
+        if horiz { x += px; xp += pc } else { y += px; yp += pc }
+    };
+    let mut rest = v;
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open].trim().rsplit(|c: char| c.is_whitespace() || c == ')').next().unwrap_or("").to_string();
+        let Some(close) = rest[open..].find(')') else { break };
+        let args: Vec<&str> = rest[open + 1..open + close].split(',').collect();
+        match name.as_str() {
+            "translate" | "translate3d" => {
+                found = true;
+                add(l(args[0]), true);
+                if let Some(a) = args.get(1) {
+                    add(l(a), false);
+                }
+            }
+            "translatex" => { found = true; add(l(args[0]), true) }
+            "translatey" => { found = true; add(l(args[0]), false) }
+            _ => {}
+        }
+        rest = &rest[open + close + 1..];
+    }
+    if !found {
+        return None;
+    }
+    // mixed px + % in one axis can't be one Len; percentages win when present
+    let ax = if xp != 0.0 { Len::Percent(xp) } else { Len::Px(x) };
+    let ay = if yp != 0.0 { Len::Percent(yp) } else { Len::Px(y) };
+    Some((ax, ay))
+}
+
 fn parse_align(v: &str) -> Align {
     match v.trim_start_matches("safe ").trim_start_matches("unsafe ") {
         "center" => Align::Center,
@@ -331,6 +384,10 @@ pub struct Style {
     /// Gap between grid rows (`gap: <row> <column>`, `row-gap`).
     pub row_gap: f32,
     pub justify_items: Align,
+    /// Has a CSS animation. Drift doesn't run animations, so it paints their end state.
+    pub animated: bool,
+    /// The translate part of `transform` / `translate`, as (x, y); percentages are of the box.
+    pub translate: Option<(Len, Len)>,
     pub align_self: Option<Align>,
     pub justify_self: Option<Align>,
     pub grid_cols: Option<Arc<Tracks>>,
@@ -339,6 +396,9 @@ pub struct Style {
     pub grid_areas: Option<Arc<Vec<Vec<String>>>>,
     pub grid_place: Option<Arc<GridPlace>>,
     pub flex_grow: f32,
+    pub flex_shrink: f32,
+    /// `auto` means "use width" (or the content size).
+    pub flex_basis: Len,
     pub overflow_hidden: bool,
     pub vertical_middle: bool,
     pub collapse: bool,
@@ -390,6 +450,8 @@ impl Default for Style {
             gap: 0.0,
             row_gap: 0.0,
             justify_items: Align::Stretch,
+            animated: false,
+            translate: None,
             align_self: None,
             justify_self: None,
             grid_cols: None,
@@ -397,6 +459,8 @@ impl Default for Style {
             grid_auto_rows: None,
             grid_areas: None,
             grid_place: None,
+            flex_shrink: 1.0,
+            flex_basis: Len::Auto,
             flex_grow: 0.0,
             overflow_hidden: false,
             vertical_middle: false,
@@ -996,6 +1060,8 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
         }
         "visibility" => st.visible = lv == "visible",
         "cursor" => st.cursor_pointer = lv == "pointer",
+        "animation" | "animation-name" => st.animated = !(lv == "none" || lv.is_empty() || lv.starts_with("none ")),
+        "transform" | "translate" => st.translate = parse_translate(&lv, name == "translate", em, cx.vw),
         "opacity" => {
             if let Ok(o) = lv.parse::<f32>() {
                 st.opacity = o.clamp(0.0, 1.0)
@@ -1208,14 +1274,32 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
             st.grid_place = Some(Arc::new(gp));
         }
         "flex" => {
-            let first = lv.split_whitespace().next().unwrap_or("");
-            st.flex_grow = match first {
-                "none" | "auto" if first == "none" => 0.0,
-                "auto" => 1.0,
-                n => n.parse().unwrap_or(0.0),
+            // none | auto | initial | <grow> [<shrink>] [<basis>] | <basis>
+            let (g, sh, b) = match lv.as_str() {
+                "none" => (0.0, 0.0, Len::Auto),
+                "auto" => (1.0, 1.0, Len::Auto),
+                "initial" => (0.0, 1.0, Len::Auto),
+                _ => {
+                    let (mut g, mut sh, mut b) = (None, None, None);
+                    for t in lv.split_whitespace() {
+                        match t.parse::<f32>() {
+                            Ok(n) if g.is_none() => g = Some(n),
+                            Ok(n) if sh.is_none() => sh = Some(n),
+                            _ => b = if t == "content" { Some(Len::Auto) } else { len(t) },
+                        }
+                    }
+                    // a bare number means a 0% basis
+                    let b = b.unwrap_or(if g.is_some() { Len::Percent(0.0) } else { Len::Auto });
+                    (g.unwrap_or(1.0), sh.unwrap_or(1.0), b)
+                }
             };
+            st.flex_grow = g;
+            st.flex_shrink = sh;
+            st.flex_basis = b;
         }
         "flex-grow" => st.flex_grow = lv.parse().unwrap_or(0.0),
+        "flex-shrink" => st.flex_shrink = lv.parse().unwrap_or(1.0),
+        "flex-basis" => st.flex_basis = if lv == "content" { Len::Auto } else { len(&lv).unwrap_or(Len::Auto) },
         "overflow" | "overflow-x" | "overflow-y" => st.overflow_hidden = lv == "hidden" || lv == "clip",
         "vertical-align" => st.vertical_middle = lv == "middle",
         "border-collapse" => st.collapse = lv == "collapse",
@@ -1299,6 +1383,8 @@ pub fn compute(doc: &Document, sheets: &[(Stylesheet, u8)], vw: f32) -> Vec<Arc<
                         let rule = &sheet.rules[ri as usize];
                         let best = rule.selectors.iter().filter(|s| selector_matches(doc, n, s)).map(|s| s.specificity).max();
                         if let Some(spec) = best {
+                            // unlayered rules beat layered ones at the same level
+                            let spec = if rule.layered { spec } else { spec + (1 << 24) };
                             for d in rule.decls.iter() {
                                 let lvl = if d.important { 10 + level } else { *level };
                                 matched.push((lvl, spec, (si as u32) << 20 | ri, 0, d));
@@ -1311,7 +1397,7 @@ pub fn compute(doc: &Document, sheets: &[(Stylesheet, u8)], vw: f32) -> Vec<Arc<
                     inline = parse_declarations(s);
                     for d in &inline {
                         let lvl = if d.important { 20 } else { 5 };
-                        matched.push((lvl, 1_000_000, u32::MAX, 0, d));
+                        matched.push((lvl, u32::MAX, u32::MAX, 0, d));
                     }
                 }
                 matched.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
