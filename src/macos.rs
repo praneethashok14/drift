@@ -24,8 +24,9 @@ define_class!(
     impl UrlHandler {
         #[unsafe(method(handleGetURL:withReplyEvent:))]
         fn handle_get_url(&self, event: &NSAppleEventDescriptor, _reply: &NSAppleEventDescriptor) {
-            #[allow(unused_unsafe)]
-            let url = unsafe { event.paramDescriptorForKeyword(DIRECT_OBJECT) }.and_then(|d| unsafe { d.stringValue() });
+            // AEKeyword is a FourCharCode (u32); called directly so no CoreServices bindings are needed.
+            let param: Option<Retained<NSAppleEventDescriptor>> = unsafe { msg_send![event, paramDescriptorForKeyword: DIRECT_OBJECT] };
+            let url = param.and_then(|d| d.stringValue());
             if let (Some(url), Some(sink)) = (url, SINK.get()) {
                 sink(url.to_string());
             }
@@ -39,11 +40,8 @@ pub fn listen_for_urls(f: impl Fn(String) + Send + Sync + 'static) {
         return;
     }
     let handler: Retained<UrlHandler> = unsafe { msg_send![UrlHandler::alloc(), init] };
-    #[allow(unused_unsafe)]
-    unsafe {
-        let manager = NSAppleEventManager::sharedAppleEventManager();
-        manager.setEventHandler_andSelector_forEventClass_andEventID(&handler, sel!(handleGetURL:withReplyEvent:), GURL, GURL);
-    }
+    let manager = NSAppleEventManager::sharedAppleEventManager();
+    let _: () = unsafe { msg_send![&manager, setEventHandler: &*handler, andSelector: sel!(handleGetURL:withReplyEvent:), forEventClass: GURL, andEventID: GURL] };
     // The event manager doesn't keep the handler alive; it lives as long as Drift.
     std::mem::forget(handler);
 }
