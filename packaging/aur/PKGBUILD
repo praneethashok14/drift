@@ -1,4 +1,4 @@
-# Maintainer: praneethashok14
+# Maintainer: Praneeth Ashok Kumar <praneethashok14@gmail.com>
 pkgname=drift-browser-git
 _name=drift
 pkgver=0.1.0.r0.g0000000
