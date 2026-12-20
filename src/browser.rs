@@ -806,6 +806,8 @@ pub struct Browser {
     pub pick_geoms: [Option<crate::picker::Geom>; 3],
     pub wheel_cache: Option<(u32, bool, f32, Pixmap)>,
     pub grain_tile: Option<Pixmap>,
+    /// The window background, rendered once per size and theme.
+    pub bg_cache: Option<((u32, u32, [Color; 3], u8, u32), Pixmap)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -901,6 +903,7 @@ impl Browser {
             pick_geoms: [None; 3],
             wheel_cache: None,
             grain_tile: None,
+            bg_cache: None,
         };
         if !b.load_state() {
             b.first_run();

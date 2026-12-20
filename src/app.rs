@@ -82,6 +82,7 @@ fn map_key(k: &Key) -> Option<K> {
 impl App {
     fn create_window(&mut self, el: &ActiveEventLoop, title: &str, w: f64, h: f64, little: Option<u64>) -> Option<WindowId> {
         let mut attrs = Window::default_attributes().with_title(title).with_inner_size(LogicalSize::new(w, h)).with_min_inner_size(LogicalSize::new(420.0, 320.0));
+        attrs = attrs.with_window_icon(app_icon());
         if little.is_some() {
             // Little Drift: frameless floating card with its own chrome
             attrs = attrs.with_decorations(false).with_min_inner_size(LogicalSize::new(360.0, 260.0));
@@ -537,4 +538,12 @@ pub fn run(start_url: Option<String>, decorations: bool, little_only: bool) {
     app.handoff_tx = Some(htx);
     let _ = el.run_app(&mut app);
     crate::instance::release();
+}
+
+/// Drift's logo (hand-drawn pixel art) as the window and taskbar icon.
+fn app_icon() -> Option<winit::window::Icon> {
+    static PNG: &[u8] = include_bytes!("../assets/logo/drift-256.png");
+    let img = image::load_from_memory(PNG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
 }

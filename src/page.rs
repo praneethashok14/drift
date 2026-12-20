@@ -115,7 +115,7 @@ pub fn spawn_load(page: u64, load: u64, src: Source, vw: f32, jar: Option<Jar>, 
                     if show_ours {
                         let html = crate::errpages::page(crate::errpages::Problem::Status(resp.status), &final_url.to_string());
                         (final_url, html)
-                    } else if ct.starts_with("image/") && !ct.contains("svg") {
+                    } else if ct.starts_with("image/") && (!ct.contains("svg") || is_svg(&resp.body)) {
                         let src = final_url.to_string();
                         if let Some(img) = decode_image(&resp.body) {
                             let (w, h) = (img.width(), img.height());
@@ -159,7 +159,8 @@ pub fn spawn_load(page: u64, load: u64, src: Source, vw: f32, jar: Option<Jar>, 
                 }
             },
         };
-        let doc = html::parse(&text);
+        let mut doc = html::parse(&text);
+        inline_svgs(&mut doc);
         // <base href>
         let mut base = url.clone();
         if let Some(b) = doc.find_tag(0, "base") {
@@ -224,7 +225,7 @@ pub fn spawn_load(page: u64, load: u64, src: Source, vw: f32, jar: Option<Jar>, 
 
         // images
         let mut srcs: Vec<String> = vec![];
-        for n in doc.find_all("img") {
+        for n in doc.find_all("img").into_iter().chain(doc.find_all("svg")) {
             let e = doc.element(n).unwrap();
             let src = e.attr("src").or_else(|| e.attr("data-src")).unwrap_or("").to_string();
             if images_ok && !src.is_empty() && !srcs.contains(&src) && srcs.len() < 200 {
@@ -330,7 +331,63 @@ fn ua_sheet() -> Stylesheet {
     UA.get_or_init(|| css::parse_stylesheet(style::UA_CSS, 1000.0)).clone()
 }
 
+/// Inline `<svg>` drawings become images: each gets a `src` holding its own markup as a
+/// data: URL, and layout treats `svg` like `img`. (The parser keeps an svg's insides as
+/// raw text, so the markup is still all there.)
+pub fn inline_svgs(doc: &mut crate::engine::dom::Document) {
+    for n in doc.find_all("svg") {
+        let Some(e) = doc.element(n) else { continue };
+        if e.attr("src").is_some() {
+            continue;
+        }
+        let inner = doc.text_content(n);
+        let mut markup = String::from("<svg");
+        let mut has_ns = false;
+        for (k, v) in &e.attrs {
+            has_ns |= k == "xmlns";
+            markup.push_str(&format!(" {}=\"{}\"", k, v.replace('&', "&amp;").replace('"', "&quot;")));
+        }
+        if !has_ns {
+            markup.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+        }
+        if inner.contains("xlink:") && !e.attrs.iter().any(|(k, _)| k == "xmlns:xlink") {
+            markup.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+        }
+        markup.push('>');
+        markup.push_str(&inner);
+        markup.push_str("</svg>");
+        let uri = format!("data:image/svg+xml;base64,{}", crate::errpages::b64(markup.as_bytes()));
+        doc.set_attr(n, "src", &uri);
+    }
+}
+
+/// True when `bytes` look like an SVG document rather than a bitmap.
+pub fn is_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    let text = String::from_utf8_lossy(head);
+    let t = text.trim_start_matches('\u{feff}').trim_start();
+    (t.starts_with("<?xml") || t.starts_with("<svg") || t.starts_with("<!DOCTYPE svg") || t.starts_with("<!--")) && text.contains("<svg")
+}
+
+/// Renders an SVG at its natural size (from width/height or the viewBox).
+pub fn decode_svg(bytes: &[u8]) -> Option<Pixmap> {
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(bytes, &opt).ok()?;
+    let size = tree.size();
+    let (mut w, mut h) = (size.width(), size.height());
+    // keep it sane: huge drawings are scaled down, empty ones refused
+    let k = (2400.0 / w.max(h)).min(1.0);
+    w *= k;
+    h *= k;
+    let mut pm = Pixmap::new(w.ceil().max(1.0) as u32, h.ceil().max(1.0) as u32)?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pm.as_mut());
+    Some(pm)
+}
+
 pub fn decode_image(bytes: &[u8]) -> Option<Pixmap> {
+    if is_svg(bytes) {
+        return decode_svg(bytes);
+    }
     let img = image::load_from_memory(bytes).ok()?;
     let img = if img.width() > 2400 || img.height() > 2400 { img.thumbnail(2400, 2400) } else { img };
     let rgba = img.to_rgba8();
@@ -515,6 +572,12 @@ impl Page {
     }
 
     pub fn restyle(&mut self, vw: f32) {
+        let t0 = std::time::Instant::now();
+        self.restyle_inner(vw);
+        timing("style", t0, self.styles.len());
+    }
+
+    fn restyle_inner(&mut self, vw: f32) {
         if let Some(doc) = &self.doc {
             let mut sheets: Vec<(Stylesheet, u8)> = vec![(ua_sheet(), 0)];
             if self.js.is_some() {
@@ -555,7 +618,9 @@ impl Page {
         if self.styles.len() != doc.nodes.len() {
             return;
         }
+        let t0 = std::time::Instant::now();
         let res = Layout::new(doc, &self.styles, fonts, &self.image_dims, &self.form).run(lw);
+        timing("layout", t0, doc.nodes.len());
         if let Some(js) = &self.js {
             if let Ok(mut sh) = js.shared.lock() {
                 sh.rects.clear();
@@ -618,6 +683,12 @@ impl Page {
     }
 
     pub fn paint(&self, cv: &mut Canvas, view_h: f32, hover_link: Option<&str>) {
+        let t0 = std::time::Instant::now();
+        self.paint_inner(cv, view_h, hover_link);
+        timing("paint", t0, self.layout.as_ref().map(|l| l.out.items.len()).unwrap_or(0));
+    }
+
+    fn paint_inner(&self, cv: &mut Canvas, view_h: f32, hover_link: Option<&str>) {
         let Some(l) = &self.layout else { return };
         let zoom = self.zoom();
         let base_scale = cv.scale;
@@ -1004,4 +1075,12 @@ pub fn tint(c: Color, hue: f32, amt: f32) -> Color {
     let m = 0.35 + 0.65 * a;
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * m).round().clamp(0.0, 255.0) as u8;
     Color { r: f(c.r, t.r), g: f(c.g, t.g), b: f(c.b, t.b), a: c.a }
+}
+
+/// With DRIFT_TIMING set, prints how long each engine stage took (for finding lag).
+pub fn timing(stage: &str, t0: std::time::Instant, n: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("DRIFT_TIMING").is_some()) {
+        eprintln!("[timing] {stage:6} {:7.1} ms  ({n})", t0.elapsed().as_secs_f64() * 1000.0);
+    }
 }

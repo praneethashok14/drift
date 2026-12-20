@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo/drift-256.png" width="128" alt="Drift logo: hand-drawn pixel waves"></p>
+
 # Drift
 
 **Drift is an Arc successor**: a calm, sidebar-first browser that carries on the ideas of Arc. It is an independent project, not affiliated with or endorsed by The Browser Company.
@@ -40,6 +42,10 @@ Drift is early software. Many websites render well, but its engine is young, so 
 
 - [Inter](https://rsms.me/inter/) and [Instrument Serif](https://github.com/Instrument/instrument-serif) fonts, SIL Open Font License; DejaVu fonts, Bitstream Vera licence.
 - Search engine logos from [SVG Logos](https://github.com/gilbarbara/logos) and [Simple Icons](https://simpleicons.org/), both CC0. The logos are trademarks of their owners and are shown only to identify each search engine.
+
+## Logo
+
+The Drift logo is hand-drawn pixel art by Praneeth Ashok Kumar. It lives in `assets/logo/` at several sizes, plus `drift.ico` for Windows.
 
 ## License
 

@@ -23,6 +23,12 @@ fn black(a: u8) -> Color {
 impl Browser {
     // ======================= PAINT =======================
     pub fn paint(&mut self, pm: &mut Pixmap) {
+        let t0 = std::time::Instant::now();
+        self.paint_frame(pm);
+        crate::page::timing("frame", t0, (pm.width() * pm.height()) as usize);
+    }
+
+    fn paint_frame(&mut self, pm: &mut Pixmap) {
         let fonts = self.fonts.clone();
         self.hits.clear();
         self.rows.clear();
@@ -40,8 +46,19 @@ impl Browser {
         }
         let grain = self.space().grain;
         let tile = self.grain_tile.clone().unwrap();
-        cv.stops_rect(0.0, 0.0, self.w, self.h, 0.0, &th.stops[..th.nstops as usize]);
-        cv.grain(&tile, 0.0, 0.0, self.w, self.h, 0.0, grain);
+        // the window background (gradient + grain) only changes with size or theme
+        let key = (cv.pm.width(), cv.pm.height(), th.stops, th.nstops, grain.to_bits());
+        if self.bg_cache.as_ref().map(|(k, _)| *k != key).unwrap_or(true) {
+            self.bg_cache = Pixmap::new(cv.pm.width(), cv.pm.height()).map(|mut bpm| {
+                let mut bcv = Canvas::new(&mut bpm, &fonts, self.scale);
+                bcv.stops_rect(0.0, 0.0, self.w, self.h, 0.0, &th.stops[..th.nstops as usize]);
+                bcv.grain(&tile, 0.0, 0.0, self.w, self.h, 0.0, grain);
+                (key, bpm)
+            });
+        }
+        if let Some((_, bpm)) = &self.bg_cache {
+            cv.pm.data_mut().copy_from_slice(bpm.data());
+        }
         self.paint_panes(&mut cv, &th);
         if self.sidebar_visible {
             self.paint_sidebar(&mut cv, &th, 0.0, false);
@@ -123,7 +140,7 @@ impl Browser {
         let fonts = self.fonts.clone();
         for (pi, (r, tid, focused)) in panes.iter().enumerate() {
             let (r, tid, focused) = (*r, *tid, *focused);
-            cv.shadow(r.x, r.y, r.w, r.h, 10.0, 10.0, black(if th.dark { 70 } else { 28 }));
+            cv.shadow_ring(r.x, r.y, r.w, r.h, 10.0, 10.0, black(if th.dark { 70 } else { 28 }));
             self.hits.push((r, if split { Hit::Pane(pi == 1) } else { Hit::Page }));
             let hover_link = self.hover_link.clone();
             let mouse_in = r.contains(self.mouse.0, self.mouse.1);

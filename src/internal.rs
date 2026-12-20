@@ -191,7 +191,7 @@ fn shortcuts() -> String {
         ("Library", "Ctrl Y"),
         ("Rename a tab", "Double-click it"),
     ];
-    let mut h = String::from("<h1>Keyboard Shortcuts</h1><p class=\"lead\">On macOS, Cmd works wherever Ctrl is listed.</p><table>");
+    let mut h = String::from("<h1>Keyboard Shortcuts</h1><p class=\"lead\">Everything you can do from the keyboard.</p><table>");
     for (a, k) in rows {
         let keys: Vec<String> = k.split(" · ").map(|grp| grp.split(' ').map(|x| format!("<kbd>{}</kbd>", esc(x))).collect::<Vec<_>>().join(" ")).collect();
         h.push_str(&format!("<tr><td class=\"k\">{}</td><td>{}</td></tr>", a, keys.join(" &nbsp;or&nbsp; ")));

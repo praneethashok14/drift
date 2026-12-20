@@ -262,7 +262,7 @@ html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, pre, blockqu
 section, article, aside, main, figure, figcaption, address, hr, fieldset, legend, details, summary, center,
 dialog, menu, hgroup, search, picture { display: block }
 li { display: list-item }
-head, script, style, title, meta, link, template, svg, base, noscript[hidden], [hidden], datalist, iframe, video, audio, canvas, object, embed, dialog, map, area, param, source, track { display: none }
+head, script, style, title, meta, link, template, base, noscript[hidden], [hidden], datalist, iframe, video, audio, canvas, object, embed, dialog, map, area, param, source, track { display: none }
 table { display: table; border-collapse: separate }
 thead, tbody, tfoot { display: table-row-group }
 tr { display: table-row }
@@ -1132,7 +1132,7 @@ fn presentational(e: &Element, st: &mut Style) {
     }
     for (attr, is_w) in [("width", true), ("height", false)] {
         if let Some(v) = e.attr(attr) {
-            if matches!(e.tag.as_str(), "img" | "table" | "td" | "th" | "input" | "iframe" | "video" | "canvas" | "hr") {
+            if matches!(e.tag.as_str(), "img" | "svg" | "table" | "td" | "th" | "input" | "iframe" | "video" | "canvas" | "hr") {
                 let v = v.trim();
                 let l = if let Some(p) = v.strip_suffix('%') { p.parse().ok().map(Len::Percent) } else { v.trim_end_matches("px").parse().ok().map(Len::Px) };
                 if let Some(l) = l {

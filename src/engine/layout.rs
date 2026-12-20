@@ -139,6 +139,14 @@ pub struct Layout<'a> {
     baseline_probe: Option<f32>,
     intrinsic_cache: HashMap<(NodeId, bool), f32>,
     depth: u32,
+    /// Absolutely positioned boxes waiting for their containing block to finish:
+    /// one frame per open positioned ancestor, each entry (node, static x, static y).
+    abs: Vec<Vec<(NodeId, f32, f32)>>,
+    /// The next `block` call opens a containing-block frame even if it isn't positioned
+    /// (inline-blocks are laid out apart and moved, so their abs children stay inside).
+    cb_next: bool,
+    /// A used height for the next `block` call (absolute boxes with top and bottom set).
+    force_h: Option<f32>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -230,7 +238,7 @@ fn roman(mut n: usize, upper: bool) -> String {
 
 impl<'a> Layout<'a> {
     pub fn new(doc: &'a Document, styles: &'a [Arc<Style>], fonts: &'a Fonts, images: &'a HashMap<String, (u32, u32)>, form: &'a FormState) -> Self {
-        Layout { doc, styles, fonts, images, form, out: Output::default(), baseline_probe: None, intrinsic_cache: HashMap::new(), depth: 0 }
+        Layout { doc, styles, fonts, images, form, out: Output::default(), baseline_probe: None, intrinsic_cache: HashMap::new(), depth: 0, abs: vec![], cb_next: false, force_h: None }
     }
 
     fn st(&self, n: NodeId) -> &Arc<Style> {
@@ -250,7 +258,11 @@ impl<'a> Layout<'a> {
         if bg.is_transparent() {
             bg = Color::WHITE;
         }
+        // the initial containing block is the viewport
+        self.abs.push(vec![]);
         let (_, h) = self.block(html, 0.0, 0.0, width, WMode::Fill);
+        let vh = crate::engine::style::view_h().max(1.0);
+        self.place_abs_frame(R::new(0.0, 0.0, width, vh.max(h.min(vh))));
         LayoutResult { out: self.out, height: h, width, bg }
     }
 
@@ -275,7 +287,7 @@ impl<'a> Layout<'a> {
         match &self.doc.nodes[n].kind {
             NodeKind::Element(_) => {
                 let st = self.st(n);
-                st.display.is_block_level() || (st.float != Float::None && self.doc.tag(n) != "img") || (matches!(st.position, Position::Absolute | Position::Fixed) && st.display != Display::Inline)
+                st.display.is_block_level() || (st.float != Float::None && !matches!(self.doc.tag(n), "img" | "svg")) || (matches!(st.position, Position::Absolute | Position::Fixed) && st.display != Display::Inline)
             }
             _ => false,
         }
@@ -293,9 +305,16 @@ impl<'a> Layout<'a> {
         self.depth += 1;
         if self.depth > 120 {
             self.depth -= 1;
+            self.cb_next = false;
+            self.force_h = None;
             return (0.0, 0.0);
         }
         let st = self.st(n).clone();
+        let forced_h = self.force_h.take();
+        let is_cb = st.position != Position::Static || std::mem::take(&mut self.cb_next);
+        if is_cb {
+            self.abs.push(vec![]);
+        }
         let ml = len_px(st.margin[3], cb_w);
         let mr = len_px(st.margin[1], cb_w);
         let mt = len_px(st.margin[0], cb_w);
@@ -307,7 +326,7 @@ impl<'a> Layout<'a> {
         let [bt, br, bb, bl] = st.border_w;
         let hpad = pl + pr + bl + br;
         let tag = self.doc.tag(n).to_string();
-        let replaced = tag == "img";
+        let replaced = tag == "img" || tag == "svg";
 
         let avail = (cb_w - ml - mr - hpad).max(0.0);
         let mut w = match st.width.resolve_opt(cb_w) {
@@ -388,7 +407,10 @@ impl<'a> Layout<'a> {
             Len::Px(v) => {
                 if st.border_box { (v - pt - pb - bt - bb).max(0.0) } else { v }
             }
-            _ => content_h,
+            _ => match forced_h {
+                Some(fh) => (fh - mt - mb - pt - pb - bt - bb).max(0.0),
+                None => content_h,
+            },
         };
         if let Some(mn) = st.min_height.resolve_opt(0.0) {
             let mn = if st.border_box { mn - pt - pb - bt - bb } else { mn };
@@ -408,6 +430,10 @@ impl<'a> Layout<'a> {
         // list marker
         if st.display == Display::ListItem && st.list_style != ListStyle::None {
             self.marker(n, &st, cx, cy);
+        }
+        if is_cb {
+            // our absolutely positioned descendants, against our padding box
+            self.place_abs_frame(R::new(bx + bl, by + bt, w + pl + pr, h + pt + pb));
         }
         if st.position == Position::Relative {
             let dx = st.offsets[3].resolve_opt(cb_w).or(st.offsets[1].resolve_opt(cb_w).map(|v| -v)).unwrap_or(0.0);
@@ -529,12 +555,8 @@ impl<'a> Layout<'a> {
             }
             let cst = self.st(c).clone();
             if matches!(cst.position, Position::Absolute | Position::Fixed) {
-                let ox = cst.offsets[3].resolve_opt(w).unwrap_or(0.0);
-                let oy = cst.offsets[0].resolve_opt(0.0).unwrap_or(0.0);
-                let m = self.out.mark();
-                let mode = if cst.width.is_auto() { WMode::Shrink } else { WMode::Fill };
-                self.block(c, x, cy + pending_margin, w, mode);
-                self.out.shift_from(m, ox, oy);
+                // placed when its containing block is done; this is its static position
+                self.defer_abs(c, cst.position, x, cy + pending_margin);
                 i += 1;
                 continue;
             }
@@ -682,6 +704,11 @@ impl<'a> Layout<'a> {
                 if is_hidden(&st) {
                     return;
                 }
+                if matches!(st.position, Position::Absolute | Position::Fixed) && self.depth > 0 {
+                    // out of the text flow; its static position isn't known here
+                    self.defer_abs(n, st.position, f32::NAN, f32::NAN);
+                    return;
+                }
                 let tag = e.tag.as_str();
                 let lh = st.line_height_px();
                 let link = if tag == "a" { e.attr("href").map(|h| Rc::from(h.trim())).or(link) } else { link };
@@ -689,7 +716,7 @@ impl<'a> Layout<'a> {
                     items.push(II::Break { lh });
                     return;
                 }
-                if tag == "img" {
+                if tag == "img" || tag == "svg" {
                     let (w, h) = self.image_size(n, &st, avail);
                     if w <= 0.0 || h <= 0.0 {
                         // alt text fallback
@@ -727,6 +754,7 @@ impl<'a> Layout<'a> {
                     }
                     let saved = std::mem::take(&mut self.out);
                     let probe = self.baseline_probe.take();
+                    self.cb_next = true;
                     let (w, h) = self.block(n, 0.0, 0.0, avail, mode);
                     let base = self.baseline_probe.unwrap_or(h);
                     self.baseline_probe = probe;
@@ -1175,6 +1203,73 @@ impl<'a> Layout<'a> {
     }
 
     // ---------- intrinsic sizes ----------
+    /// Queues an absolutely (or fixed) positioned box with its static position.
+    fn defer_abs(&mut self, c: NodeId, pos: Position, sx: f32, sy: f32) {
+        let frame = if pos == Position::Fixed { self.abs.first_mut() } else { self.abs.last_mut() };
+        match frame {
+            Some(f) => f.push((c, sx, sy)),
+            None => {
+                // no frame open (shouldn't happen): lay it out where it stands
+                let mode = if self.st(c).width.is_auto() { WMode::Shrink } else { WMode::Fill };
+                self.block(c, sx, sy, 300.0, mode);
+            }
+        }
+    }
+
+    /// Splits absolutely positioned children out of a flex container's items.
+    fn take_abs_kids(&mut self, kids: Vec<NodeId>, x: f32, y: f32) -> Vec<NodeId> {
+        let mut rest = Vec::with_capacity(kids.len());
+        for c in kids {
+            let pos = if self.doc.element(c).is_some() { self.st(c).position } else { Position::Static };
+            if matches!(pos, Position::Absolute | Position::Fixed) {
+                self.defer_abs(c, pos, x, y);
+            } else {
+                rest.push(c);
+            }
+        }
+        rest
+    }
+
+    /// Lays out the boxes queued in the innermost frame against containing block `cb`.
+    fn place_abs_frame(&mut self, cb: R) {
+        let Some(list) = self.abs.pop() else { return };
+        let mut seen = std::collections::HashSet::new();
+        for (c, sx, sy) in list {
+            if !seen.insert(c) {
+                continue;
+            }
+            let (sx, sy) = (if sx.is_nan() { cb.x } else { sx }, if sy.is_nan() { cb.y } else { sy });
+            let st = self.st(c).clone();
+            let left = st.offsets[3].resolve_opt(cb.w);
+            let right = st.offsets[1].resolve_opt(cb.w);
+            let top = st.offsets[0].resolve_opt(cb.h);
+            let bottom = st.offsets[2].resolve_opt(cb.h);
+            let (cbw, mode) = match (left, right) {
+                (Some(l), Some(r)) if st.width.is_auto() => ((cb.w - l - r).max(0.0), WMode::Forced((cb.w - l - r).max(0.0))),
+                (Some(l), Some(r)) => ((cb.w - l - r).max(0.0), WMode::Fill),
+                _ if st.width.is_auto() => ((cb.w - left.or(right).unwrap_or(0.0)).max(0.0), WMode::Shrink),
+                _ => (cb.w, WMode::Fill),
+            };
+            if let (Some(t), Some(b), true) = (top, bottom, st.height.is_auto()) {
+                self.force_h = Some((cb.h - t - b).max(0.0));
+            }
+            let m = self.out.mark();
+            let (bw, bh) = self.block(c, 0.0, 0.0, cbw, mode);
+            self.force_h = None;
+            let px = match (left, right) {
+                (Some(l), _) => cb.x + l,
+                (None, Some(r)) => cb.x + cb.w - r - bw,
+                _ => sx,
+            };
+            let py = match (top, bottom) {
+                (Some(t), _) => cb.y + t,
+                (None, Some(b)) => cb.y + cb.h - b - bh,
+                _ => sy,
+            };
+            self.out.shift_from(m, px, py);
+        }
+    }
+
     pub fn intrinsic(&mut self, n: NodeId, max: bool) -> f32 {
         if let Some(v) = self.intrinsic_cache.get(&(n, max)) {
             return *v;
@@ -1219,7 +1314,7 @@ impl<'a> Layout<'a> {
                     let inner = if st.border_box { wv } else { wv + hp(st.padding[1]) + hp(st.padding[3]) + st.border_w[1] + st.border_w[3] };
                     return inner + hp(st.margin[1]) + hp(st.margin[3]);
                 }
-                if tag == "img" {
+                if tag == "img" || tag == "svg" {
                     let (w, _) = self.image_size(n, &st, 10000.0);
                     return if !max && matches!(st.max_width, Len::Percent(_)) { 0.0f32.max(w.min(50.0)) } else { w } + edges;
                 }
@@ -1293,7 +1388,7 @@ impl<'a> Layout<'a> {
                 *cur = 0.0;
                 continue;
             }
-            let is_plain_inline = matches!(self.doc.nodes[c].kind, NodeKind::Element(_)) && self.st(c).display == Display::Inline && !matches!(self.doc.tag(c), "img" | "input" | "select" | "textarea" | "button");
+            let is_plain_inline = matches!(self.doc.nodes[c].kind, NodeKind::Element(_)) && self.st(c).display == Display::Inline && !matches!(self.doc.tag(c), "img" | "svg" | "input" | "select" | "textarea" | "button");
             if is_plain_inline {
                 let st = self.st(c).clone();
                 let hp = |l: Len| if let Len::Px(v) = l { v } else { 0.0 };
@@ -1506,6 +1601,7 @@ impl<'a> Layout<'a> {
         let st = self.st(n).clone();
         let mut kids = vec![];
         self.element_children(n, &mut kids);
+        let kids = self.take_abs_kids(kids, x, y);
         let kids: Vec<NodeId> = kids.into_iter().filter(|&c| !self.text_is_blank(c)).collect();
         // text children become anonymous items: lay them out inline
         let gap = st.gap;
@@ -1622,6 +1718,7 @@ impl<'a> Layout<'a> {
         let st = self.st(n).clone();
         let mut kids = vec![];
         self.element_children(n, &mut kids);
+        let kids = self.take_abs_kids(kids, x, y);
         let mut cy = y;
         let mut first = true;
         for c in kids {
@@ -1632,7 +1729,7 @@ impl<'a> Layout<'a> {
                 cy += st.gap;
             }
             first = false;
-            if self.doc.element(c).is_none() || self.st(c).display == Display::Inline && !matches!(self.doc.tag(c), "img" | "input" | "button" | "select") {
+            if self.doc.element(c).is_none() || self.st(c).display == Display::Inline && !matches!(self.doc.tag(c), "img" | "svg" | "input" | "button" | "select") {
                 cy += self.inline_layout(&[c], x, cy, w, &st);
                 continue;
             }

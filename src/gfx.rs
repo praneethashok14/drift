@@ -37,6 +37,9 @@ static FONT_DATA: [&[u8]; 12] = [
 
 pub struct Fonts {
     fonts: Vec<fontdue::Font>,
+    /// The system's fonts for scripts the bundled ones lack (CJK, Arabic, Indic...),
+    /// loaded the first time a page needs one. Their ids follow the bundled fonts.
+    system: std::cell::OnceCell<Vec<fontdue::Font>>,
     advance: RefCell<HashMap<(FontId, char, u32), f32>>,
     glyphs: RefCell<HashMap<(FontId, char, u32), (fontdue::Metrics, Vec<u8>)>>,
 }
@@ -61,16 +64,27 @@ impl Fonts {
             .iter()
             .map(|d| fontdue::Font::from_bytes(*d, fontdue::FontSettings::default()).expect("font"))
             .collect();
-        Fonts { fonts, advance: RefCell::new(HashMap::new()), glyphs: RefCell::new(HashMap::new()) }
+        Fonts { fonts, system: std::cell::OnceCell::new(), advance: RefCell::new(HashMap::new()), glyphs: RefCell::new(HashMap::new()) }
+    }
+
+    fn font(&self, id: FontId) -> &fontdue::Font {
+        match id.checked_sub(self.fonts.len()) {
+            Some(i) => &self.system.get().expect("system fonts")[i],
+            None => &self.fonts[id],
+        }
     }
 
     fn resolve(&self, font: FontId, c: char) -> FontId {
-        if self.fonts[font].lookup_glyph_index(c) != 0 || c.is_whitespace() {
+        if self.fonts[font].lookup_glyph_index(c) != 0 || c.is_whitespace() || c.is_control() {
             font
         } else if self.fonts[FALLBACK].lookup_glyph_index(c) != 0 {
             FALLBACK
         } else {
-            font
+            let sys = self.system.get_or_init(load_system_fonts);
+            match sys.iter().position(|f| f.lookup_glyph_index(c) != 0) {
+                Some(i) => self.fonts.len() + i,
+                None => font,
+            }
         }
     }
 
@@ -80,7 +94,7 @@ impl Fonts {
             return *w;
         }
         let f = self.resolve(font, c);
-        let w = if c == '\u{a0}' { self.fonts[f].metrics(' ', size).advance_width } else { self.fonts[f].metrics(c, size).advance_width };
+        let w = if c == '\u{a0}' { self.font(f).metrics(' ', size).advance_width } else { self.font(f).metrics(c, size).advance_width };
         self.advance.borrow_mut().insert(key, w);
         w
     }
@@ -120,7 +134,7 @@ impl Fonts {
         let key = (font, c, (px * 4.0) as u32);
         if !self.glyphs.borrow().contains_key(&key) {
             let real = self.resolve(font, c);
-            let g = self.fonts[real].rasterize(c, px);
+            let g = self.font(real).rasterize(c, px);
             let mut cache = self.glyphs.borrow_mut();
             if cache.len() > 20000 {
                 cache.clear();
@@ -280,6 +294,32 @@ impl<'a> Canvas<'a> {
         self.polyline(&[(x1, y1), (x2, y2)], w, c);
     }
     /// Soft drop shadow built from layered translucent rounded rects.
+    /// A shadow for an opaque box drawn on top of it afterwards: only the part outside
+    /// the box is painted, which for a page-sized box is a tiny fraction of `shadow`'s work.
+    pub fn shadow_ring(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, c: Color) {
+        let steps = 10;
+        let tf = self.tf();
+        for i in 0..steps {
+            let t = (i + 1) as f32 / steps as f32;
+            let grow = blur * (1.0 - t);
+            let a = c.a as f32 * 0.2 * t * t;
+            if a < 1.0 {
+                continue;
+            }
+            let mut pb = PathBuilder::new();
+            if let Some(outer) = rrect_path(x - grow, y - grow + blur * 0.3, w + grow * 2.0, h + grow * 2.0, r + grow) {
+                pb.push_path(&outer);
+            }
+            // the hole, a hair inside the box so no seam shows at its edge
+            if let Some(inner) = rrect_path(x + 1.0, y + 1.0, w - 2.0, h - 2.0, r) {
+                pb.push_path(&inner);
+            }
+            if let Some(path) = pb.finish() {
+                self.pm.fill_path(&path, &paint_of(Color { a: a as u8, ..c }), FillRule::EvenOdd, tf, None);
+            }
+        }
+    }
+
     pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, c: Color) {
         let steps = 10;
         for i in 0..steps {
@@ -373,14 +413,56 @@ impl<'a> Canvas<'a> {
         self.pm.draw_pixmap(((x + self.dx) * self.scale).round() as i32, ((y + self.dy) * self.scale).round() as i32, src.as_ref(), &paint, Transform::identity(), None);
     }
     /// Blit with rounded-corner mask.
+    /// Copies `src` (device pixels) to (x, y) with rounded corners. Rows clear of the
+    /// corners are copied straight across; only corner rows are blended.
     pub fn blit_rounded(&mut self, src: &Pixmap, x: f32, y: f32, r: f32) {
-        let w = src.width() as f32 / self.scale;
-        let h = src.height() as f32 / self.scale;
-        let Some(path) = rrect_path(x, y, w, h, r) else { return };
-        let Some(mut mask) = tiny_skia::Mask::new(self.pm.width(), self.pm.height()) else { return };
-        mask.fill_path(&path, FillRule::Winding, true, self.tf());
-        let paint = PixmapPaint::default();
-        self.pm.draw_pixmap(((x + self.dx) * self.scale).round() as i32, ((y + self.dy) * self.scale).round() as i32, src.as_ref(), &paint, Transform::identity(), Some(&mask));
+        let s = self.scale;
+        let ox = ((x + self.dx) * s).round() as i32;
+        let oy = ((y + self.dy) * s).round() as i32;
+        let (sw, sh) = (src.width() as i32, src.height() as i32);
+        let (dw, dh) = (self.pm.width() as i32, self.pm.height() as i32);
+        let rr = (r * s).min(sw as f32 / 2.0).min(sh as f32 / 2.0).max(0.0);
+        let x0 = (-ox).max(0);
+        let x1 = sw.min(dw - ox);
+        if x1 <= x0 {
+            return;
+        }
+        let sd = src.data();
+        let dd = self.pm.data_mut();
+        for row in 0..sh {
+            let dy = oy + row;
+            if dy < 0 || dy >= dh {
+                continue;
+            }
+            let fy = row as f32 + 0.5;
+            let cy = if fy < rr { rr - fy } else if fy > sh as f32 - rr { fy - (sh as f32 - rr) } else { -1.0 };
+            let srow = (row * sw) as usize * 4;
+            let drow = (dy * dw + ox) as usize * 4;
+            let opaque = sd[srow + x0 as usize * 4..srow + x1 as usize * 4].chunks_exact(4).all(|p| p[3] == 255);
+            for col in x0..x1 {
+                let cover = if cy < 0.0 {
+                    1.0
+                } else {
+                    let fx = col as f32 + 0.5;
+                    let cx = if fx < rr { rr - fx } else if fx > sw as f32 - rr { fx - (sw as f32 - rr) } else { -1.0 };
+                    if cx < 0.0 { 1.0 } else { (rr - (cx * cx + cy * cy).sqrt() + 0.5).clamp(0.0, 1.0) }
+                };
+                if cy < 0.0 && opaque {
+                    break; // a row clear of the corners: copied below in one go
+                }
+                let si = srow + col as usize * 4;
+                let di = drow + col as usize * 4;
+                let sa = sd[si + 3] as f32 * cover / 255.0;
+                for k in 0..4 {
+                    let v = sd[si + k] as f32 * cover + dd[di + k] as f32 * (1.0 - sa);
+                    dd[di + k] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            if opaque && cy < 0.0 {
+                let (a, b) = (x0 as usize * 4, x1 as usize * 4);
+                dd[drow + a..drow + b].copy_from_slice(&sd[srow + a..srow + b]);
+            }
+        }
     }
 }
 
@@ -499,4 +581,72 @@ pub fn color_wheel(size: u32, dark: bool) -> Pixmap {
         }
     }
     pm
+}
+
+/// Fonts the system offers for scripts Drift's bundled fonts don't cover, best first.
+/// Only files that exist are loaded; a missing one is simply skipped.
+fn load_system_fonts() -> Vec<fontdue::Font> {
+    let mut files: Vec<(std::path::PathBuf, u32)> = vec![];
+    if cfg!(target_os = "windows") {
+        let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts");
+        for f in ["msyh.ttc", "YuGothM.ttc", "meiryo.ttc", "msgothic.ttc", "malgun.ttf", "simsun.ttc", "Nirmala.ttf", "arial.ttf", "tahoma.ttf", "seguisym.ttf", "ebrima.ttf"] {
+            files.push((dir.join(f), 0));
+        }
+    } else if cfg!(target_os = "macos") {
+        for f in [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "/Library/Fonts/Arial Unicode.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/GeezaPro.ttc",
+            "/System/Library/Fonts/Kohinoor.ttc",
+            "/System/Library/Fonts/Thonburi.ttc",
+            "/System/Library/Fonts/Apple Symbols.ttf",
+        ] {
+            files.push((f.into(), 0));
+        }
+    } else {
+        // Linux and friends: look through the usual font folders for well-known fallbacks
+        let home = crate::platform::home();
+        let roots = [std::path::PathBuf::from("/usr/share/fonts"), "/usr/local/share/fonts".into(), home.join(".local/share/fonts"), home.join(".fonts")];
+        let wanted = [
+            "NotoSansCJK-Regular.ttc", "NotoSansCJKsc-Regular.otf", "NotoSansCJKjp-Regular.otf", "NotoSansSC-Regular", "NotoSansJP-Regular",
+            "SourceHanSans-Regular", "SourceHanSansSC-Regular", "wqy-microhei.ttc", "wqy-zenhei.ttc", "DroidSansFallbackFull.ttf", "DroidSansFallback.ttf",
+            "NotoSansKR-Regular", "NotoSansArabic-Regular", "NotoNaskhArabic-Regular", "NotoSansHebrew-Regular", "NotoSansDevanagari-Regular",
+            "NotoSansBengali-Regular", "NotoSansTamil-Regular", "NotoSansThai-Regular", "NotoSansSymbols2-Regular", "NotoSans-Regular",
+        ];
+        let mut found: Vec<(usize, std::path::PathBuf)> = vec![];
+        fn walk(dir: &std::path::Path, depth: u32, wanted: &[&str], found: &mut Vec<(usize, std::path::PathBuf)>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if depth < 5 {
+                        walk(&p, depth + 1, wanted, found);
+                    }
+                } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if let Some(rank) = wanted.iter().position(|w| name.starts_with(w)) {
+                        found.push((rank, p));
+                    }
+                }
+            }
+        }
+        for r in &roots {
+            walk(r, 0, &wanted, &mut found);
+        }
+        found.sort();
+        found.dedup_by(|a, b| a.0 == b.0);
+        files.extend(found.into_iter().map(|(_, p)| (p, 0)));
+    }
+    files
+        .into_iter()
+        .filter_map(|(p, idx)| {
+            let data = std::fs::read(&p).ok()?;
+            fontdue::Font::from_bytes(data, fontdue::FontSettings { collection_index: idx, ..Default::default() }).ok()
+        })
+        .take(8)
+        .collect()
 }
