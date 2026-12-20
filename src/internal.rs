@@ -93,7 +93,7 @@ fn welcome() -> String {
         ("Library", "Archived tabs, history, downloads and captures in one place. <kbd>Ctrl</kbd>+<kbd>Y</kbd>."),
         ("Air Traffic Control", "Tell a site to always open in a specific Space from the Command Bar."),
     ];
-    let mut html = String::from("<span class=\"pill\">Drift 0.1 · based on the system's WebView</span><h1 style=\"margin-top:14px\">Welcome to Drift</h1><p class=\"lead\">A calmer browser, inspired by Arc — based on the system's WebView, with everything around the page built for Drift.</p><div class=\"grid\">");
+    let mut html = String::from("<span class=\"pill\">Drift 1 · based on the system's WebView</span><h1 style=\"margin-top:14px\">Welcome to Drift</h1><p class=\"lead\">A calmer browser, inspired by Arc — based on the system's WebView, with everything around the page built for Drift.</p><div class=\"grid\">");
     for (t, d) in cards {
         html.push_str(&format!("<div class=\"card\"><h3>{t}</h3><p>{d}</p></div>"));
     }

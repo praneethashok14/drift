@@ -1,6 +1,6 @@
 pkgbase = drift-browser-git
 	pkgdesc = Drift: an Arc-inspired browser based on the system's WebView
-	pkgver = 0.1.0.r0.g0000000
+	pkgver = 1.0.0.r0.g0000000
 	pkgrel = 1
 	url = https://github.com/praneethashok14/drift
 	arch = x86_64
@@ -14,6 +14,7 @@ pkgbase = drift-browser-git
 	depends = libxkbcommon
 	depends = wayland
 	depends = libx11
+	depends = libxfixes
 	depends = libxcursor
 	depends = libxrandr
 	depends = libxi
