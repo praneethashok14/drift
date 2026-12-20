@@ -182,6 +182,9 @@ impl Browser {
                         let mut pcv = Canvas::new(pm, &fonts, scale);
                         pcv.clear(p.bg());
                         p.paint(&mut pcv, r.h, if mouse_in { hover_link.as_deref() } else { None });
+                        if p.web {
+                            pcv.clear(Color::WHITE);
+                        }
                         if p.layout.is_none() {
                             pcv.clear(Color::WHITE);
                         }
@@ -202,6 +205,16 @@ impl Browser {
                 cv.blit_rounded(pm, r.x, r.y, 10.0);
             }
             if pi == 0 { self.page_pm = pm_slot } else { self.page_pm2 = pm_slot }
+            let info = self.tab(id).and_then(|t| t.page.as_ref()).and_then(Browser::web_info);
+            if info.is_some() && self.peek.is_none() {
+                // the find bar sits above the web view rather than under it
+                let mut wr = r;
+                if focused && self.find.is_some() {
+                    wr.y += 60.0;
+                    wr.h = (wr.h - 60.0).max(0.0);
+                }
+                self.web_slot(None, info, wr);
+            }
             if split && focused {
                 cv.stroke_rrect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, 12.0, 2.0, th.accent);
             }
@@ -892,11 +905,16 @@ impl Browser {
             let mut pcv = Canvas::new(pm, &fonts, scale);
             pcv.clear(p.bg());
             p.paint(&mut pcv, h, hover_link.as_deref());
+            if p.web {
+                pcv.clear(Color::WHITE);
+            }
             title = if p.title.is_empty() { p.url.host.clone() } else { p.title.clone() };
             loading = p.loading;
             cv.blit_rounded(pm, x, y, 12.0);
         }
         self.page_pm2 = pm;
+        let info = self.peek.as_ref().and_then(|pk| Browser::web_info(&pk.page));
+        self.web_slot(None, info, r);
         if loading {
             let t = self.started.elapsed().as_secs_f32();
             cv.fill_rrect(x + 8.0, y + 2.0, (w - 16.0) * (0.3 + (t * 1.3).sin().abs() * 0.5), 3.0, 1.5, th.accent);
@@ -1929,6 +1947,12 @@ impl Browser {
         let q = self.find.as_ref().map(|f| f.text.clone()).unwrap_or_default();
         let (_, vh) = self.view_size();
         if let Some(p) = self.active_page_mut() {
+            if p.web {
+                let js = crate::webtab::find_js(&q);
+                let id = p.id;
+                self.web_cmds.push((id, crate::webtab::WebCmd::Eval(js)));
+                return;
+            }
             p.refine_find(&fonts, &q);
             p.scroll_to_find(vh);
         }
@@ -1936,12 +1960,22 @@ impl Browser {
 
     fn find_step(&mut self, d: i32) {
         let (_, vh) = self.view_size();
+        let q = self.find.as_ref().map(|f| f.text.clone()).unwrap_or_default();
+        let mut web = None;
         if let Some(p) = self.active_page_mut() {
             let n = p.find.len();
             if n > 0 {
                 p.find_idx = ((p.find_idx as i32 + d).rem_euclid(n as i32)) as usize;
-                p.scroll_to_find(vh);
+                if p.web {
+                    web = Some(p.id);
+                } else {
+                    p.scroll_to_find(vh);
+                }
             }
+        }
+        if let Some(id) = web {
+            let js = format!("window.find({}, false, {}, true)", serde_json::to_string(&q).unwrap_or_default(), d < 0);
+            self.web_cmds.push((id, crate::webtab::WebCmd::Eval(js)));
         }
     }
 
@@ -2742,6 +2776,9 @@ impl Browser {
             let mut pcv = Canvas::new(&mut ppm, &fonts, l.scale);
             pcv.clear(l.page.bg());
             l.page.paint(&mut pcv, pr.h, l.hover_link.as_deref());
+            if l.page.web {
+                pcv.clear(Color::WHITE);
+            }
         }
         cv.shadow(pr.x, pr.y, pr.w, pr.h, 10.0, 10.0, black(35));
         cv.blit_rounded(&ppm, pr.x, pr.y, 10.0);
@@ -2791,6 +2828,8 @@ impl Browser {
                 l.flash = None;
             }
         }
+        let info = Browser::web_info(&l.page);
+        self.web_slot(Some(wid), info, pr);
     }
 
     pub fn handle_little(&mut self, wid: u64, ev: Ev) {

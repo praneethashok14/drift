@@ -1,6 +1,6 @@
 // No console window behind Drift on Windows (debug builds keep it, for logs).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! Drift — an Arc-inspired browser with its own from-scratch engine.
+//! Drift — an Arc-inspired browser based on the system's WebView.
 mod app;
 mod boostedit;
 mod errpages;
@@ -25,12 +25,14 @@ mod macos;
 mod instance;
 mod state;
 mod ui;
+mod webtab;
+mod webhost;
 
 use browser::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const HELP: &str = "Drift — an Arc-inspired browser with its own engine
+const HELP: &str = "Drift — an Arc-inspired browser based on the system's WebView
 
 USAGE:
   drift [URL]                 Open Drift (optionally with a URL in a new tab)

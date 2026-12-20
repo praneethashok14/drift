@@ -82,6 +82,33 @@ impl Boost {
         }
         Some(sheet)
     }
+    /// The boost as CSS for a page the system web engine shows.
+    pub fn web_css(&self) -> String {
+        let mut css = String::new();
+        for z in &self.zaps {
+            css.push_str(&format!("{z} {{ display: none !important }}\n"));
+        }
+        match self.font {
+            1 => css.push_str("* { font-family: system-ui, sans-serif !important }\n"),
+            2 => css.push_str("* { font-family: Georgia, serif !important }\n"),
+            3 => css.push_str("* { font-family: ui-monospace, monospace !important }\n"),
+            _ => {}
+        }
+        if self.night {
+            // invert the page, then invert media back so photos keep their colours
+            css.push_str("html { filter: invert(1) hue-rotate(180deg) !important; background: #fff !important }\n");
+            css.push_str("img, video, picture, canvas, iframe, [style*=\"background-image\"] { filter: invert(1) hue-rotate(180deg) !important }\n");
+        }
+        if let Some((h, a)) = self.tint {
+            // recolour everything toward the hue, like Arc's colour boost
+            css.push_str(&format!(
+                "html::after {{ content: \"\"; position: fixed; inset: 0; pointer-events: none; z-index: 2147483647; background: hsl({h:.0} 75% 50% / {:.2}); mix-blend-mode: color }}\n",
+                a.clamp(0.0, 1.0)
+            ));
+        }
+        css.push_str(&self.custom_css);
+        css
+    }
     pub fn is_active(&self) -> bool {
         self.night || self.tint.is_some() || self.reader || self.font != 0 || !self.zaps.is_empty() || !self.custom_css.trim().is_empty()
     }
@@ -439,6 +466,10 @@ pub struct Page {
     pub perm_used: Vec<String>,
     /// Pop-ups Drift blocked on this page.
     pub blocked_popups: Vec<String>,
+    /// Shown by the system web engine (a native web view), not Drift's own.
+    pub web: bool,
+    /// The next navigation the web view reports is the one Drift asked for.
+    pub web_expect: bool,
 }
 
 static NEXT_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -477,6 +508,8 @@ impl Page {
             console: vec![],
             perm_used: vec![],
             blocked_popups: vec![],
+            web: false,
+            web_expect: false,
         }
     }
 

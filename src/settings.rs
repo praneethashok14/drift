@@ -273,12 +273,11 @@ pub fn page(b: &Browser, url: &Url) -> String {
         }
         _ => {
             h.push_str(&format!(
-                "<h1>About Drift</h1><p class=\"lead\">Drift {} — an Arc successor on its own engine.</p><div class=\"list\">",
+                "<h1>About Drift</h1><p class=\"lead\">Drift {} — an Arc successor, based on the system's WebView.</p><div class=\"list\">",
                 env!("CARGO_PKG_VERSION")
             ));
-            h.push_str(&row("Engine", "Drift's own HTML parser, CSS cascade, layout and painting. No Chromium, Gecko or WebKit.", "<a class=\"btn\" href=\"drift://about\">Details</a>"));
-            h.push_str(&row("JavaScript", "Boa, a JavaScript engine written in Rust, with Drift's own DOM and Web APIs.", ""));
-            h.push_str(&row("Networking", "HTTP/1.1 with TLS by rustls.", ""));
+            h.push_str(&row("Web pages", &format!("{}, the system's web view.", crate::platform::web_engine_name()), "<a class=\"btn\" href=\"drift://about\">Details</a>"));
+            h.push_str(&row("Drift's own pages", "drift:// pages, error pages and Drift Fishing use Drift's own small HTML/CSS engine.", ""));
             h.push_str(&row("Platform", &format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH), ""));
             h.push_str("</div>");
         }

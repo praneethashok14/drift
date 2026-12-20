@@ -93,11 +93,11 @@ fn welcome() -> String {
         ("Library", "Archived tabs, history, downloads and captures in one place. <kbd>Ctrl</kbd>+<kbd>Y</kbd>."),
         ("Air Traffic Control", "Tell a site to always open in a specific Space from the Command Bar."),
     ];
-    let mut html = String::from("<span class=\"pill\">Drift 0.1 · own engine</span><h1 style=\"margin-top:14px\">Welcome to Drift</h1><p class=\"lead\">A calmer browser, inspired by Arc — built on its own from-scratch HTML/CSS engine and network stack. No Chromium, no Gecko, no WebKit.</p><div class=\"grid\">");
+    let mut html = String::from("<span class=\"pill\">Drift 0.1 · based on the system's WebView</span><h1 style=\"margin-top:14px\">Welcome to Drift</h1><p class=\"lead\">A calmer browser, inspired by Arc — based on the system's WebView, with everything around the page built for Drift.</p><div class=\"grid\">");
     for (t, d) in cards {
         html.push_str(&format!("<div class=\"card\"><h3>{t}</h3><p>{d}</p></div>"));
     }
-    html.push_str("</div><h2>Try it</h2><p>Press <kbd>Ctrl</kbd>+<kbd>T</kbd> and type a search, or open <a href=\"drift://shortcuts\">all keyboard shortcuts</a> · <a href=\"drift://about\">about the engine</a> · <a href=\"drift://library\">your Library</a>.</p>");
+    html.push_str("</div><h2>Try it</h2><p>Press <kbd>Ctrl</kbd>+<kbd>T</kbd> and type a search, or open <a href=\"drift://shortcuts\">all keyboard shortcuts</a> · <a href=\"drift://about\">about Drift</a> · <a href=\"drift://library\">your Library</a>.</p>");
     shell("Welcome to Drift", &html)
 }
 
@@ -201,19 +201,20 @@ fn shortcuts() -> String {
 }
 
 fn about() -> String {
-    let h = r#"<span class="pill">Engine: Current</span><h1 style="margin-top:14px">About Drift</h1>
-<p class="lead">Drift is an Arc-inspired browser whose engine was written from scratch in Rust.</p>
+    let h = format!(
+        r#"<span class="pill">Based on the system's WebView</span><h1 style="margin-top:14px">About Drift</h1>
+<p class="lead">Drift is an Arc-inspired browser based on the system's WebView. On this computer, web pages are shown by <b>{engine}</b>; everything around them is Drift.</p>
 <div class="grid">
-<div class="card"><h3>HTML</h3><p>Tokenizer with entity decoding and a forgiving tree builder (implied tags, auto-closing, tables).</p></div>
-<div class="card"><h3>CSS</h3><p>Selectors (combinators, attributes, :not/:is/:nth-child), specificity, @media, @import, custom properties with var(), calc().</p></div>
-<div class="card"><h3>Layout</h3><p>Block &amp; inline formatting, margin collapsing, floats, flexbox (row, wrap, grow, justify, align), tables, lists, inline-block.</p></div>
-<div class="card"><h3>Paint</h3><p>Anti-aliased software rasterizer with its own glyph cache. Rounded corners, borders and images (PNG, JPEG, GIF, WebP).</p></div>
-<div class="card"><h3>Network</h3><p>Its own HTTP/1.1 client: TLS, chunked transfer, gzip, redirects, cookies per Space, proxies, file: and data: URLs.</p></div>
-<div class="card"><h3>Forms</h3><p>Text fields, checkboxes, radios, selects and buttons, submitted as GET or POST.</p></div>
-</div>
-<h2>Honest limitations</h2>
-<p>JavaScript runs on Boa, so many scripts work, but large web apps that lean on modern browser APIs may not. No video or audio, no SVG yet, no CSS grid placement or positioned layering. Documents, blogs, wikis, forums, docs and search results work well.</p>"#;
-    shell("About Drift", h)
+<div class="card"><h3>Web pages</h3><p>Sites, sign-ins and captchas run in {engine}, the web view built into your system, kept up to date with it.</p></div>
+<div class="card"><h3>Drift</h3><p>The sidebar, Spaces, Command Bar, Little Drift, Peek, Split View, Boosts, the setup walkthrough and these drift:// pages are Drift's own, written in Rust.</p></div>
+<div class="card"><h3>Boosts</h3><p>Night mode, Zap, fonts, colour tint, zoom and custom CSS are applied to each site's page as it loads.</p></div>
+<div class="card"><h3>Profiles</h3><p>Each Space keeps its own cookies and site data, in Drift's profile folder.</p></div>
+<div class="card"><h3>Drift's own pages</h3><p>drift:// pages, the error and offline pages and Drift Fishing are drawn by Drift's own small HTML/CSS engine.</p></div>
+<div class="card"><h3>Platforms</h3><p>WebKit on macOS, WebKitGTK on Linux and WebView2 on Windows.</p></div>
+</div>"#,
+        engine = crate::platform::web_engine_name()
+    );
+    shell("About Drift", &h)
 }
 
 pub fn error_page(url: &str, msg: &str) -> String {

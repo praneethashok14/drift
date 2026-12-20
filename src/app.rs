@@ -51,6 +51,15 @@ struct App {
     /// Hand-overs from later launches (see instance.rs).
     handoff: Option<std::sync::mpsc::Receiver<crate::instance::Msg>>,
     handoff_tx: Option<std::sync::mpsc::Sender<crate::instance::Msg>>,
+    /// Native web views for http(s) pages (None when DRIFT_ENGINE=drift).
+    web: Option<crate::webhost::WebHost>,
+    /// The find bar was open last time we looked (it needs the keyboard when it opens).
+    find_open: bool,
+}
+
+/// http(s) pages use the system web engine unless DRIFT_ENGINE=drift asks for Drift's own.
+fn system_engine() -> bool {
+    std::env::var("DRIFT_ENGINE").map(|v| v != "drift").unwrap_or(true)
 }
 
 fn map_key(k: &Key) -> Option<K> {
@@ -225,6 +234,44 @@ impl App {
         }
     }
 
+    /// Sends queued commands to the web views and drops views of closed pages.
+    fn web_tick(&mut self) {
+        let (Some(b), Some(h)) = (self.browser.as_mut(), self.web.as_mut()) else { return };
+        let find = b.find.is_some();
+        if !b.web_cmds.is_empty() {
+            h.apply(b.web_cmds.drain(..).collect());
+            // window.find() gives the page the keyboard; the find bar keeps it
+            if find {
+                if let Some(w) = self.main.and_then(|m| self.wins.get(&m)) {
+                    h.unfocus(None, &w.window);
+                }
+            }
+        }
+        h.retain(&b.live_pages());
+        if find != self.find_open {
+            // the page hands its typing to the find bar while it's open
+            if let Some(p) = b.active_tab().and_then(|t| t.page.as_ref()).filter(|p| p.web) {
+                h.apply(vec![(p.id, crate::webtab::WebCmd::Eval(format!("window.__driftGrab = {find}")))]);
+            }
+            if find {
+                if let Some(w) = self.main.and_then(|m| self.wins.get(&m)) {
+                    h.unfocus(None, &w.window);
+                }
+            }
+        }
+        self.find_open = find;
+    }
+
+    /// Applies what the web views reported.
+    fn web_events(&mut self) -> bool {
+        let (Some(b), Some(h)) = (self.browser.as_mut(), self.web.as_mut()) else { return false };
+        let evs: Vec<_> = h.rx.try_iter().collect();
+        for (pid, e) in &evs {
+            b.web_event(*pid, e.clone());
+        }
+        !evs.is_empty()
+    }
+
     fn redraw_all(&self) {
         for w in self.wins.values() {
             w.window.request_redraw();
@@ -250,7 +297,11 @@ impl ApplicationHandler<Wake> for App {
             }
         };
         crate::instance::listen(htx, waker.clone());
+        if system_engine() {
+            self.web = Some(crate::webhost::WebHost::new(waker.clone()));
+        }
         let mut b = Browser::new(waker, self.decorations);
+        b.web_engine = self.web.is_some();
         let lo = self.little_only;
         if let Some(u) = self.start_url.take().filter(|_| !lo) {
             let url = b.input_to_url(&u);
@@ -297,6 +348,11 @@ impl ApplicationHandler<Wake> for App {
                 self.redraw_all();
             }
         }
+        if self.web_events() {
+            self.process_requests(el);
+            self.redraw_all();
+        }
+        self.web_tick();
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -311,6 +367,9 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::CloseRequested => {
                 if let Some(wid) = little {
                     b.little.retain(|l| l.wid != wid);
+                    if let Some(h) = self.web.as_mut() {
+                        h.close_window(Some(wid));
+                    }
                     self.wins.remove(&id);
                     if self.main.is_none() && self.wins.is_empty() {
                         b.save_state();
@@ -367,6 +426,12 @@ impl ApplicationHandler<Wake> for App {
                     _ => return,
                 };
                 let (x, y) = if little.is_some() { b.little.iter().find(|l| Some(l.wid) == little).map(|l| l.mouse).unwrap_or((0.0, 0.0)) } else { b.mouse };
+                // a click on Drift's own UI takes the keyboard back from the page
+                if state == ElementState::Pressed {
+                    if let Some(h) = &self.web {
+                        h.unfocus(little, &window);
+                    }
+                }
                 ev = Some(if state == ElementState::Pressed { Ev::Down(btn, x, y) } else { Ev::Up(btn, x, y) });
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -392,6 +457,9 @@ impl ApplicationHandler<Wake> for App {
                 }
                 ev = Some(e);
             }
+            // keys still held when the window gets the keyboard back (e.g. the F of a Ctrl+F
+            // pressed inside a web page) arrive again as synthetic presses: not new typing
+            WindowEvent::KeyboardInput { is_synthetic: true, .. } => {}
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Released && little.is_none() {
                     if let Some(k @ (K::Space | K::Enter)) = map_key(&event.logical_key) {
@@ -444,6 +512,7 @@ impl ApplicationHandler<Wake> for App {
                     let _ = win.surface.resize(NonZeroU32::new(pw).unwrap(), NonZeroU32::new(ph).unwrap());
                 }
                 let pm = win.pm.as_mut().unwrap();
+                b.web_slots.retain(|s| s.win != little);
                 if let Some(wid) = little {
                     b.paint_little(wid, pm);
                 } else {
@@ -451,6 +520,10 @@ impl ApplicationHandler<Wake> for App {
                     b.w = pw as f32 / scale;
                     b.h = ph as f32 / scale;
                     b.paint(pm);
+                }
+                if let Some(h) = self.web.as_mut() {
+                    let hide = little.is_none() && b.web_covered();
+                    h.sync(little, &window, &b.web_slots, hide);
                 }
                 if let Ok(mut buf) = win.surface.buffer_mut() {
                     let data = pm.data();
@@ -489,6 +562,7 @@ impl ApplicationHandler<Wake> for App {
             }
         }
         self.process_requests(el);
+        self.web_tick();
         if want_all {
             self.redraw_all();
         }
@@ -501,11 +575,19 @@ impl ApplicationHandler<Wake> for App {
             b.auto_archive();
             self.last_tick = Instant::now();
         }
-        if b.wants_animation() {
+        let anim = b.wants_animation();
+        if anim {
             self.redraw_all();
             el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16)));
         } else {
             el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(1000)));
+        }
+        if let Some(h) = &self.web {
+            h.pump();
+            // GTK's work doesn't wake winit, so look in on it while pages are open
+            if cfg!(target_os = "linux") && h.has_views() && !anim {
+                el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(8)));
+            }
         }
     }
 
@@ -517,9 +599,19 @@ impl ApplicationHandler<Wake> for App {
 }
 
 pub fn run(start_url: Option<String>, decorations: bool, little_only: bool) {
-    let el = EventLoop::<Wake>::with_user_event().build().expect("event loop");
+    if system_engine() {
+        crate::webhost::WebHost::init_platform();
+    }
+    let mut builder = EventLoop::<Wake>::with_user_event();
+    #[cfg(target_os = "linux")]
+    if system_engine() {
+        // web views embed into X11 windows (XWayland on Wayland desktops)
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        builder.with_x11();
+    }
+    let el = builder.build().expect("event loop");
     let proxy = el.create_proxy();
-    let mut app = App { browser: None, proxy, wins: HashMap::new(), main: None, little_only, start_little: if little_only { start_url.clone() } else { None }, mods: ModifiersState::empty(), decorations, start_url, last_tick: Instant::now(), handoff: None, handoff_tx: None };
+    let mut app = App { browser: None, proxy, wins: HashMap::new(), main: None, little_only, start_little: if little_only { start_url.clone() } else { None }, mods: ModifiersState::empty(), decorations, start_url, last_tick: Instant::now(), handoff: None, handoff_tx: None, web: None, find_open: false };
     // Hand-overs (a second launch, or on a Mac a link from another app) queue here
     // until the browser is up.
     let (htx, hrx) = std::sync::mpsc::channel();

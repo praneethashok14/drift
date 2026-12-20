@@ -808,6 +808,12 @@ pub struct Browser {
     pub grain_tile: Option<Pixmap>,
     /// The window background, rendered once per size and theme.
     pub bg_cache: Option<((u32, u32, [Color; 3], u8, u32), Pixmap)>,
+    /// http(s) pages go to the system web engine (off in --headless, or with DRIFT_ENGINE=drift).
+    pub web_engine: bool,
+    /// Commands for web views, drained by the app.
+    pub web_cmds: Vec<(u64, crate::webtab::WebCmd)>,
+    /// Where web views go this frame, filled while painting.
+    pub web_slots: Vec<crate::webtab::WebSlot>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -904,6 +910,9 @@ impl Browser {
             wheel_cache: None,
             grain_tile: None,
             bg_cache: None,
+            web_engine: false,
+            web_cmds: vec![],
+            web_slots: vec![],
         };
         if !b.load_state() {
             b.first_run();
@@ -1328,6 +1337,9 @@ impl Browser {
         page.url = url.clone();
         page.boost = self.boost_for(&url.host);
         page.find.clear();
+        if self.web_load(page, &url) {
+            return;
+        }
         let (vw, _) = self.view_size();
         let reader = self.boosts.get(&url.host).map(|b| b.reader).unwrap_or(false);
         if url.scheme == "drift" {
@@ -1504,7 +1516,7 @@ impl Browser {
         if t.back.last().map(|(b, _)| b == url).unwrap_or(false) {
             t.back.pop();
             t.fwd.push(cur);
-        } else {
+        } else if cur.0 != url {
             t.back.push(cur);
             t.fwd.clear();
         }
@@ -1815,6 +1827,7 @@ impl Browser {
                 pk.page.restyle(vw);
             }
         }
+        self.web_reboost(&host);
         self.dirty_state = true;
     }
 

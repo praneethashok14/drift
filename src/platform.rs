@@ -6,6 +6,17 @@ pub const MAC: bool = cfg!(target_os = "macos");
 pub const WINDOWS: bool = cfg!(target_os = "windows");
 
 /// The user's home folder.
+/// The system web view that shows web pages on this platform.
+pub fn web_engine_name() -> &'static str {
+    if MAC {
+        "WebKit (WKWebView)"
+    } else if WINDOWS {
+        "WebView2 (Microsoft Edge)"
+    } else {
+        "WebKitGTK"
+    }
+}
+
 pub fn home() -> PathBuf {
     let var = if WINDOWS { "USERPROFILE" } else { "HOME" };
     std::env::var_os(var).or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))

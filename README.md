@@ -4,7 +4,7 @@
 
 **Drift is an Arc successor**: a calm, sidebar-first browser that carries on the ideas of Arc. It is an independent project, not affiliated with or endorsed by The Browser Company.
 
-Drift runs on its own engine. It uses no Chromium, no Gecko and no WebKit. The HTML parser, CSS cascade and layout, display list, painting, networking (rustls) and UI were written for Drift in Rust. JavaScript runs on [Boa](https://github.com/boa-dev/boa), a pure-Rust JS engine, with Drift's own DOM and Web API layer.
+Drift is **based on the system's WebView**: web pages are shown by the web view built into your system (WebKit on macOS, WebKitGTK on Linux, WebView2 on Windows), so sites, sign-ins and captchas work as they do in other browsers. Everything around the page — the sidebar, Spaces, Command Bar, Little Drift, Boosts and the rest — is Drift's own, written in Rust. Drift's built-in pages (drift://, error pages, Drift Fishing) use a small HTML/CSS engine written for Drift.
 
 ## Features
 
@@ -16,8 +16,7 @@ Drift runs on its own engine. It uses no Chromium, no Gecko and no WebKit. The H
 - **Boosts.** Per-site Night mode, Reader, font, zoom, Zap (hide elements), a colour tint, and a custom CSS editor.
 - **Split View, Peek, Folders, Capture, Air Traffic Control** (route sites to a Space).
 - **Status pages.** Drift's own pages for HTTP errors and for no connection.
-- **JavaScript.** DOM, events, timers, fetch/XHR, storage, history, URL, and more.
-- **Site permissions.** Ask, Allow, Allow this time and Block for notifications, clipboard read and write, local network access, automatic downloads, JavaScript, images, pop-ups and third-party cookies.
+- **Site permissions** (Drift's own permission prompts are not yet connected to pages shown by the system WebView; those use its defaults for now). Ask, Allow, Allow this time and Block for notifications, clipboard read and write, local network access, automatic downloads, JavaScript, images, pop-ups and third-party cookies.
   - Choices are saved per site.
   - The address bar shows an indicator for each site.
   - `drift://permissions` manages them.
@@ -25,6 +24,8 @@ Drift runs on its own engine. It uses no Chromium, no Gecko and no WebKit. The H
   - APIs Drift doesn't implement are reported as unsupported instead of being faked.
 
 ## Build and run
+
+On Linux, install WebKitGTK first (Debian/Ubuntu: `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev`; Arch: `sudo pacman -S webkit2gtk-4.1 gtk3`). macOS and Windows need nothing extra: WebKit and WebView2 come with the system.
 
 ```sh
 cargo build --release
@@ -36,7 +37,7 @@ The profile (spaces, tabs, history, boosts, `permissions.json`) lives in the pla
 
 ## Status
 
-Drift is early software. Many websites render well, but its engine is young, so expect gaps in CSS and Web API coverage. Bug reports with a URL and a screenshot are very welcome.
+Drift is early software. Web pages render as they do in the system's browser; the newest parts are the glue between Drift and the web view, so expect rough edges there. Set `DRIFT_ENGINE=drift` to view sites with Drift's own experimental engine instead. Bug reports with a URL and a screenshot are very welcome.
 
 ## Credits
 
