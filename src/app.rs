@@ -84,6 +84,17 @@ impl App {
         if little.is_some() {
             // Little Drift: frameless floating card with its own chrome
             attrs = attrs.with_decorations(false).with_min_inner_size(LogicalSize::new(360.0, 260.0));
+            // Centre it on the screen (each further Little Drift a little lower-right), as
+            // Little Arc does, rather than wherever the window manager drops new windows.
+            if let Some(m) = el.primary_monitor().or_else(|| el.available_monitors().next()) {
+                let (ms, mp, sf) = (m.size(), m.position(), m.scale_factor());
+                let (pw, ph) = ((w * sf) as i32, (h * sf) as i32);
+                let n = self.wins.values().filter(|x| x.little.is_some()).count() as i32 % 6;
+                let off = (28.0 * sf) as i32 * n;
+                let x = mp.x + (ms.width as i32 - pw).max(0) / 2 + off;
+                let y = mp.y + (ms.height as i32 - ph).max(0) / 2 + off;
+                attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
+            }
         } else if !self.decorations {
             attrs = attrs.with_decorations(false);
         }
@@ -164,9 +175,13 @@ impl App {
                     if let Some(id) = self.create_window(el, "Little Drift", 560.0, 640.0, Some(wid)) {
                         let win = &self.wins[&id];
                         let s = win.window.scale_factor() as f32;
+                        let sz = win.window.inner_size();
                         if let Some(b) = self.browser.as_mut() {
                             if let Some(l) = b.little.iter_mut().find(|l| l.wid == wid) {
+                                // lay out for the window's real size, not the default
                                 l.scale = s;
+                                l.w = sz.width as f32 / s;
+                                l.h = sz.height as f32 / s;
                             }
                         }
                         win.window.request_redraw();

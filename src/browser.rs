@@ -1886,8 +1886,8 @@ impl Browser {
         self.little.push(Little {
             wid,
             page: p,
-            w: 600.0,
-            h: 700.0,
+            w: 560.0,
+            h: 640.0,
             scale: self.scale,
             hits: vec![],
             mouse: (0.0, 0.0),
