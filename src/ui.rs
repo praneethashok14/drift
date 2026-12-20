@@ -130,9 +130,9 @@ impl Browser {
             let Some(id) = tid else {
                 cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, if th.dark { Color::rgb(30, 30, 36) } else { white(235) });
                 cv.text_mid(r.x, r.y + r.h / 2.0 - 20.0, 40.0, "", UI_MEDIUM, 14.0, th.sub);
-                let msg = "No tab open — press Ctrl+T to start";
-                let tw = fonts.measure(UI_MEDIUM, 15.0, msg);
-                cv.text_mid(r.x + (r.w - tw) / 2.0, r.y + r.h / 2.0 - 20.0, 40.0, msg, UI_MEDIUM, 15.0, Color::rgb(120, 120, 130));
+                let msg = crate::platform::keys("No tab open — press Ctrl+T to start");
+                let tw = fonts.measure(UI_MEDIUM, 15.0, &msg);
+                cv.text_mid(r.x + (r.w - tw) / 2.0, r.y + r.h / 2.0 - 20.0, 40.0, &msg, UI_MEDIUM, 15.0, Color::rgb(120, 120, 130));
                 continue;
             };
             let scale = self.scale;
@@ -330,7 +330,25 @@ impl Browser {
         // drag region
         self.hits.push((R::new(x0, top, sw, 40.0), Hit::DragArea));
         let mut bx = x0 + 20.0;
-        if !self.decorations {
+        if !self.decorations && crate::platform::WINDOWS {
+            // Windows-style caption buttons: minimise, maximise, close
+            for (i, hit) in [Hit::WinMin, Hit::WinMax, Hit::WinClose].into_iter().enumerate() {
+                let r = R::new(x0 + 4.0 + i as f32 * 22.0, top + 8.0, 22.0, 24.0);
+                let hov = r.contains(mx, my);
+                if hov {
+                    cv.fill_rrect(r.x, r.y, r.w, r.h, 6.0, if i == 2 { Color::rgb(196, 43, 28) } else if th.dark { white(28) } else { black(18) });
+                }
+                let g = if hov && i == 2 { Color::WHITE } else { th.text };
+                let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                match i {
+                    0 => cv.line(cx - 4.5, cy, cx + 4.5, cy, 1.2, g),
+                    1 => cv.stroke_rrect(cx - 4.0, cy - 4.0, 8.0, 8.0, 1.5, 1.2, g),
+                    _ => icons::draw(cv, Icon::Close, cx, cy, 9.0, g),
+                }
+                self.hits.push((r, hit));
+            }
+            bx = x0 + 74.0;
+        } else if !self.decorations {
             for (i, (c, hit)) in [(Color::rgb(255, 95, 87), Hit::WinClose), (Color::rgb(254, 188, 46), Hit::WinMin), (Color::rgb(40, 200, 64), Hit::WinMax)].into_iter().enumerate() {
                 let cx = x0 + 20.0 + i as f32 * 20.0;
                 let r = R::new(cx - 8.0, top + 12.0, 16.0, 16.0);
@@ -750,7 +768,7 @@ impl Browser {
             cv.fill_rect(x + 14.0, y + 58.0, w - 28.0, 1.0, if th.dark { white(20) } else { black(14) });
         }
         let sel = cb.sel;
-        let results: Vec<(Icon, String, String, String, Option<Pixmap>, Action)> = cb.results.iter().map(|r| (r.icon, r.title.clone(), r.sub.clone(), r.hint.clone(), r.favicon.as_ref().map(|p| (**p).clone()), r.action.clone())).collect();
+        let results: Vec<(Icon, String, String, String, Option<Pixmap>, Action)> = cb.results.iter().map(|r| (r.icon, r.title.clone(), r.sub.clone(), crate::platform::keys(&r.hint), r.favicon.as_ref().map(|p| (**p).clone()), r.action.clone())).collect();
         let mut ry = y + 66.0;
         for (i, (icon, title, sub, hint, fav, action)) in results.into_iter().enumerate() {
             let rr = R::new(x + 8.0, ry, w - 16.0, 44.0);
@@ -793,7 +811,7 @@ impl Browser {
     fn paint_menu(&mut self, cv: &mut Canvas) {
         let fonts = self.fonts.clone();
         let Some(m) = &self.menu else { return };
-        let w = m.items.iter().map(|i| fonts.measure(UI_MEDIUM, 13.0, &i.label) + fonts.measure(gfx::SANS, 12.0, &i.hint) + 74.0).fold(200.0, f32::max).min(360.0);
+        let w = m.items.iter().map(|i| fonts.measure(UI_MEDIUM, 13.0, &i.label) + fonts.measure(gfx::SANS, 12.0, &crate::platform::keys(&i.hint)) + 74.0).fold(200.0, f32::max).min(360.0);
         let h: f32 = m.items.iter().map(|i| if i.label == "-" { 9.0 } else { 30.0 }).sum::<f32>() + 10.0;
         let x = m.x.min(self.w - w - 8.0).max(4.0);
         let y = if m.y + h > self.h - 8.0 { (m.y - h).max(4.0) } else { m.y };
@@ -801,7 +819,7 @@ impl Browser {
         cv.fill_rrect(x, y, w, h, 10.0, Color::rgb(250, 250, 251));
         cv.stroke_rrect(x, y, w, h, 10.0, 1.0, black(18));
         let mut iy = y + 5.0;
-        let items: Vec<(String, String, Option<Icon>)> = m.items.iter().map(|i| (i.label.clone(), i.hint.clone(), i.icon)).collect();
+        let items: Vec<(String, String, Option<Icon>)> = m.items.iter().map(|i| (i.label.clone(), crate::platform::keys(&i.hint), i.icon)).collect();
         for (i, (label, hint, icon)) in items.into_iter().enumerate() {
             if label == "-" {
                 cv.fill_rect(x + 10.0, iy + 4.0, w - 20.0, 1.0, black(18));
@@ -2175,6 +2193,11 @@ impl Browser {
         };
         if let Some(c) = cmd {
             self.run_cmd(c);
+            return true;
+        }
+        // Cmd+Q quits on a Mac, like every Mac app
+        if crate::platform::MAC && m.meta && !m.shift && *k == K::Char('q') {
+            self.requests.push(Req::Close);
             return true;
         }
         if p {

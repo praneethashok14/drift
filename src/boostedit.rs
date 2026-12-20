@@ -234,7 +234,7 @@ impl Browser {
         let fy = p.y + p.h - 50.0;
         let ed = self.boost_editor.as_ref().unwrap();
         let file = format!("boosts/{}.css", if ed.site.text.is_empty() { "<site>".to_string() } else { norm_host(&ed.site.text) });
-        cv.text_mid(lx, fy, 34.0, &fonts.ellipsize(gfx::SANS, 11.5, &format!("Saved as {file} · Ctrl+Enter to save"), p.w - 300.0), gfx::SANS, 11.5, soft);
+        cv.text_mid(lx, fy, 34.0, &fonts.ellipsize(gfx::SANS, 11.5, &crate::platform::keys(&format!("Saved as {file} · Ctrl+Enter to save")), p.w - 300.0), gfx::SANS, 11.5, soft);
         let save = R::new(p.x + p.w - 20.0 - 130.0, fy, 130.0, 34.0);
         let cancel = R::new(save.x - 96.0, fy, 88.0, 34.0);
         let can_save = !norm_host(&ed.site.text).is_empty();

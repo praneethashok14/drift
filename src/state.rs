@@ -150,11 +150,5 @@ pub fn now() -> u64 {
 }
 
 pub fn data_dir() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("DRIFT_PROFILE") {
-        return p.into();
-    }
-    let base = std::env::var("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".local/share")
-    });
-    base.join("drift")
+    crate::platform::data_dir()
 }

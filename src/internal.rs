@@ -55,11 +55,11 @@ pub fn page(b: &Browser, url: &Url) -> String {
     let raw = url.raw.clone().unwrap_or_default();
     let name = name(url);
     match name.as_str() {
-        "welcome" | "" | "newtab" => welcome(),
+        "welcome" | "" | "newtab" => crate::platform::keys(&welcome()),
         "library" | "history" | "archive" | "downloads" => library(b),
-        "shortcuts" => shortcuts(),
+        "shortcuts" => crate::platform::keys(&shortcuts()),
         "about" => about(),
-        "little" => little(),
+        "little" => crate::platform::keys(&little()),
         "permissions" | "settings" => crate::settings::page(b, url),
         "status" => {
             // drift://status/404 previews a status page

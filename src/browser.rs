@@ -1977,8 +1977,7 @@ impl Browser {
             p.paint(&mut cv, h, None);
         }
         p.scroll = saved;
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        let dir = std::path::PathBuf::from(home).join("Pictures").join("Drift Captures");
+        let dir = crate::platform::pictures_dir().join("Drift Captures");
         let _ = std::fs::create_dir_all(&dir);
         let name = format!("Capture {}.png", now());
         let path = dir.join(&name);

@@ -123,7 +123,7 @@ fn wrap(fonts: &gfx::Fonts, font: gfx::FontId, size: f32, s: &str, w: f32) -> Ve
 
 /// Bookmarks from a Chromium-family browser on this computer, if any.
 pub fn find_bookmarks() -> Option<(String, Vec<(String, String)>)> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from)?;
+    let home = crate::platform::home();
     let mut cands: Vec<(&str, std::path::PathBuf)> = vec![];
     if cfg!(target_os = "macos") {
         let s = home.join("Library/Application Support");
@@ -182,7 +182,11 @@ fn make_default_browser() -> String {
     use std::process::Command;
     if cfg!(windows) {
         // Windows only lets the user choose; open the page where they do.
-        return match Command::new("cmd").args(["/C", "start", "", "ms-settings:defaultapps"]).spawn() {
+        // Windows only lists browsers that registered themselves; then the user picks.
+        if let Err(e) = crate::platform::register_windows(false) {
+            return format!("Couldn't register Drift with Windows ({e}).");
+        }
+        return match Command::new("cmd").args(["/C", "start", "", "ms-settings:defaultapps?registeredAppUser=Drift"]).spawn() {
             Ok(_) => "Windows Settings is open: pick Drift under Web browser.".into(),
             Err(e) => format!("Couldn't open Windows Settings ({e})."),
         };

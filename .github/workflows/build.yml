@@ -1,0 +1,44 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-latest, bin: drift }
+          - { name: Windows, os: windows-latest, bin: drift.exe }
+          - { name: macOS, os: macos-latest, bin: drift }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --release --locked
+      - name: Smoke test (headless render)
+        shell: bash
+        env:
+          DRIFT_PROFILE: profile
+        run: |
+          mkdir -p shots
+          ./target/release/${{ matrix.bin }} --headless --size 1000x700 --script "open:drift://shortcuts;wait:500;shot:shots/shortcuts.png;open:drift://fishing;wait:2500;shot:shots/fishing.png"
+          test -s shots/shortcuts.png && test -s shots/fishing.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drift-${{ runner.os }}
+          path: |
+            target/release/${{ matrix.bin }}
+            shots/*.png

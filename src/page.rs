@@ -298,8 +298,7 @@ fn substantial_html(t: &str) -> bool {
 }
 
 pub fn downloads_dir() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    std::path::PathBuf::from(home).join("Downloads")
+    crate::platform::downloads_dir()
 }
 
 /// Fetch a stylesheet's text, inlining @imports (they must precede other rules, so prepend them).

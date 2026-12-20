@@ -1,3 +1,5 @@
+// No console window behind Drift on Windows (debug builds keep it, for logs).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! Drift — an Arc-inspired browser with its own from-scratch engine.
 mod app;
 mod boostedit;
@@ -17,6 +19,7 @@ mod permui;
 mod settings;
 mod setup;
 mod picker;
+mod platform;
 mod instance;
 mod state;
 mod ui;
@@ -30,6 +33,8 @@ const HELP: &str = "Drift — an Arc-inspired browser with its own engine
 USAGE:
   drift [URL]                 Open Drift (optionally with a URL in a new tab)
   drift --little [URL]        Open just a Little Drift window (set as your default browser for links from other apps)
+  drift --register            Windows: register Drift as a browser (for Default apps)
+  drift --unregister          Windows: remove that registration
   drift --decorations [URL]   Use the system title bar instead of Drift's frameless window
   drift --headless [--size WxH] [--scale S] --script \"STEPS\"
       Drive the UI without a window and save screenshots. Steps separated by ';':
@@ -251,6 +256,17 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{HELP}");
+        return;
+    }
+    if let Some(flag) = args.iter().find(|a| *a == "--register" || *a == "--unregister") {
+        // used by the Windows installer and uninstaller
+        match platform::register_windows(flag == "--unregister") {
+            Ok(()) => println!("done"),
+            Err(e) => {
+                eprintln!("drift {flag}: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     if args.iter().any(|a| a == "--headless") {
