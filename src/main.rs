@@ -13,6 +13,8 @@ mod net;
 mod page;
 mod perms;
 mod permui;
+mod settings;
+mod instance;
 mod state;
 mod ui;
 
@@ -228,5 +230,17 @@ fn main() {
     let decorations = args.iter().any(|a| a == "--decorations");
     let url = args.iter().find(|a| !a.starts_with("--")).cloned();
     let little = args.iter().any(|a| a == "--little");
+    // A Drift is already running: hand the link (or "come forward") to it.
+    let msg = match &url {
+        Some(u) => instance::Msg::External(u.clone()),
+        None if little => instance::Msg::External(String::new()),
+        None => instance::Msg::Show,
+    };
+    if instance::forward(&msg) {
+        return;
+    }
+    // A link from another app (an OAuth sign-in, "open in browser") gets a Little Drift
+    // window, like Arc, unless the user turned that off in Settings.
+    let little = little || (url.is_some() && state::saved_external_little());
     app::run(url, decorations, little);
 }

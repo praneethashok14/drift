@@ -48,6 +48,8 @@ struct App {
     decorations: bool,
     start_url: Option<String>,
     last_tick: Instant,
+    /// Hand-overs from later launches (see instance.rs).
+    handoff: Option<std::sync::mpsc::Receiver<crate::instance::Msg>>,
 }
 
 fn map_key(k: &Key) -> Option<K> {
@@ -222,6 +224,9 @@ impl ApplicationHandler<Wake> for App {
         let waker: crate::page::Waker = Arc::new(move || {
             let _ = proxy.send_event(Wake);
         });
+        let (htx, hrx) = std::sync::mpsc::channel();
+        crate::instance::listen(htx, waker.clone());
+        self.handoff = Some(hrx);
         let mut b = Browser::new(waker, self.decorations);
         let lo = self.little_only;
         if let Some(u) = self.start_url.take().filter(|_| !lo) {
@@ -242,7 +247,28 @@ impl ApplicationHandler<Wake> for App {
         self.process_requests(el);
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, _e: Wake) {
+    fn user_event(&mut self, el: &ActiveEventLoop, _e: Wake) {
+        let msgs: Vec<crate::instance::Msg> = self.handoff.as_ref().map(|r| r.try_iter().collect()).unwrap_or_default();
+        if !msgs.is_empty() {
+            if let Some(b) = self.browser.as_mut() {
+                for m in msgs {
+                    match m {
+                        crate::instance::Msg::External(u) => {
+                            if b.external_little || u.is_empty() {
+                                b.open_little(&u);
+                            } else {
+                                let url = b.input_to_url(&u);
+                                b.new_tab(&url);
+                                b.requests.push(Req::ShowMain);
+                            }
+                        }
+                        crate::instance::Msg::Show => b.requests.push(Req::ShowMain),
+                    }
+                }
+            }
+            self.process_requests(el);
+            self.redraw_all();
+        }
         if let Some(b) = self.browser.as_mut() {
             if b.pump() {
                 self.redraw_all();
@@ -448,6 +474,7 @@ impl ApplicationHandler<Wake> for App {
 pub fn run(start_url: Option<String>, decorations: bool, little_only: bool) {
     let el = EventLoop::<Wake>::with_user_event().build().expect("event loop");
     let proxy = el.create_proxy();
-    let mut app = App { browser: None, proxy, wins: HashMap::new(), main: None, little_only, start_little: if little_only { start_url.clone() } else { None }, mods: ModifiersState::empty(), decorations, start_url, last_tick: Instant::now() };
+    let mut app = App { browser: None, proxy, wins: HashMap::new(), main: None, little_only, start_little: if little_only { start_url.clone() } else { None }, mods: ModifiersState::empty(), decorations, start_url, last_tick: Instant::now(), handoff: None };
     let _ = el.run_app(&mut app);
+    crate::instance::release();
 }

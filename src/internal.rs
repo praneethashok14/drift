@@ -17,7 +17,7 @@ pre, code { font-size: 15px !important; background: #f0ebe0 !important }
 table { font-size: 16px !important }
 "#;
 
-const BASE_CSS: &str = r#"
+pub(crate) const BASE_CSS: &str = r#"
 body { margin: 0; background: #f7f6f3; color: #24232b; font-family: Inter, sans-serif; line-height: 1.5 }
 .wrap { max-width: 860px; margin: 0 auto; padding: 48px 32px 64px }
 h1 { font-size: 34px; margin: 0 0 6px; letter-spacing: -0.5px }
@@ -54,7 +54,7 @@ pub fn page(b: &Browser, url: &Url) -> String {
         "shortcuts" => shortcuts(),
         "about" => about(),
         "little" => little(),
-        "permissions" | "settings" => permissions(url),
+        "permissions" | "settings" => crate::settings::page(b, url),
         "status" => {
             // drift://status/404 previews a status page
             let code = raw.rsplit('/').next().and_then(|c| c.parse().ok()).unwrap_or(404);
@@ -238,7 +238,7 @@ fn little() -> String {
 
 // ---------------- drift://permissions ----------------
 
-fn q_param(url: &Url, k: &str) -> Option<String> {
+pub(crate) fn q_param(url: &Url, k: &str) -> Option<String> {
     let raw = url.raw.clone().unwrap_or_else(|| url.path.clone());
     let q = raw.split_once('?').map(|x| x.1.split('#').next().unwrap_or("").to_string())?;
     q.split('&').find_map(|kv| {
@@ -247,13 +247,13 @@ fn q_param(url: &Url, k: &str) -> Option<String> {
     })
 }
 
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     crate::net::url_encode(s)
 }
 
 /// The permission manager. Its links carry the change in the query string; the change
 /// is applied to the permission store before the page is drawn.
-fn permissions(url: &Url) -> String {
+pub(crate) fn permissions_body(url: &Url) -> String {
     use crate::perms::{self, Kind, Setting};
     let mut note = String::new();
     // ---- actions ----
@@ -290,7 +290,7 @@ fn permissions(url: &Url) -> String {
 .note { background:#ece9ff; color:#3d2a9e; border-radius:10px; padding:9px 14px; margin:0 0 18px; font-size:13.5px }
 .tag { display:inline-block; font-size:11px; border-radius:5px; padding:1px 7px; background:#f0eee9; color:#55545f; margin-left:6px }
 .danger { color:#c8322a }
-</style><span class="pill">drift://permissions</span><h1 style="margin-top:14px">Site permissions</h1>
+</style><h1>Site permissions</h1>
 <p class="lead">What websites may do in Drift. Sites ask before using anything set to Ask; nothing sensitive is ever granted silently. Permissions that only work on secure (https) pages are refused elsewhere.</p>"#);
     if !note.is_empty() {
         h.push_str(&format!("<div class=\"note\">{}</div>", esc(&note)));
@@ -300,7 +300,7 @@ fn permissions(url: &Url) -> String {
         let cur = perms::default_setting(c.key);
         let mut seg = String::new();
         for ch in c.choices {
-            seg.push_str(&format!("<a class=\"{}{}\" href=\"drift://permissions?default={}&v={}\">{}</a>", if *ch == cur { "on" } else { "" }, if *ch == Setting::Block { " block" } else { "" }, c.key, ch.label().to_ascii_lowercase(), ch.label()));
+            seg.push_str(&format!("<a class=\"{}{}\" href=\"drift://settings/permissions?default={}&v={}\">{}</a>", if *ch == cur { "on" } else { "" }, if *ch == Setting::Block { " block" } else { "" }, c.key, ch.label().to_ascii_lowercase(), ch.label()));
         }
         let tags = format!("{}{}", if c.kind == Kind::SiteSetting { "<span class=\"tag\">site setting</span>" } else { "<span class=\"tag\">permission</span>" }, if c.secure { "<span class=\"tag\">https only</span>" } else { "" });
         h.push_str(&format!("<div class=\"row\"><div class=\"l\"><div class=\"t\">{}{}</div><div class=\"d\">{}</div></div><div class=\"seg\">{}</div></div>", esc(c.label), tags, esc(c.about), seg));
@@ -312,18 +312,18 @@ fn permissions(url: &Url) -> String {
     }
     for (o, list) in &sites {
         let shown = if o == "file:" { "Files on this computer".to_string() } else { o.clone() };
-        h.push_str(&format!("<h3 style=\"margin:20px 0 8px;font-size:15px\">{} <a class=\"danger\" style=\"font-size:12.5px;font-weight:400;margin-left:8px\" href=\"drift://permissions?clear={}\">Clear all for this site</a></h3><div class=\"list\">", esc(&shown), enc(o)));
+        h.push_str(&format!("<h3 style=\"margin:20px 0 8px;font-size:15px\">{} <a class=\"danger\" style=\"font-size:12.5px;font-weight:400;margin-left:8px\" href=\"drift://settings/permissions?clear={}\">Clear all for this site</a></h3><div class=\"list\">", esc(&shown), enc(o)));
         for (k, v, once) in list {
             let label = perms::cap(k).map(|c| c.label).unwrap_or(k);
             if *once {
-                h.push_str(&format!("<div class=\"row\"><div class=\"l\"><div class=\"t\">{}</div><div class=\"d\">Allowed this time — forgotten when Drift quits</div></div><div class=\"seg\"><a href=\"drift://permissions?clear={}\">Revoke</a></div></div>", esc(label), enc(o)));
+                h.push_str(&format!("<div class=\"row\"><div class=\"l\"><div class=\"t\">{}</div><div class=\"d\">Allowed this time — forgotten when Drift quits</div></div><div class=\"seg\"><a href=\"drift://settings/permissions?clear={}\">Revoke</a></div></div>", esc(label), enc(o)));
                 continue;
             }
             let mut seg = String::new();
             for ch in perms::cap(k).map(|c| c.choices).unwrap_or(&[]) {
-                seg.push_str(&format!("<a class=\"{}{}\" href=\"drift://permissions?site={}&key={}&v={}\">{}</a>", if ch == v { "on" } else { "" }, if *ch == Setting::Block { " block" } else { "" }, enc(o), k, ch.label().to_ascii_lowercase(), ch.label()));
+                seg.push_str(&format!("<a class=\"{}{}\" href=\"drift://settings/permissions?site={}&key={}&v={}\">{}</a>", if ch == v { "on" } else { "" }, if *ch == Setting::Block { " block" } else { "" }, enc(o), k, ch.label().to_ascii_lowercase(), ch.label()));
             }
-            seg.push_str(&format!("<a href=\"drift://permissions?site={}&key={}\">Use default</a>", enc(o), k));
+            seg.push_str(&format!("<a href=\"drift://settings/permissions?site={}&key={}\">Use default</a>", enc(o), k));
             h.push_str(&format!("<div class=\"row\"><div class=\"l\"><div class=\"t\">{}</div></div><div class=\"seg\">{}</div></div>", esc(label), seg));
         }
         h.push_str("</div>");
@@ -338,9 +338,9 @@ fn permissions(url: &Url) -> String {
     }
     h.push_str("</div><h2>Reset</h2>");
     if reset.as_deref() == Some("ask") {
-        h.push_str("<p>Forget every website's permissions and restore all defaults? <a class=\"danger\" href=\"drift://permissions?reset=confirm\"><b>Reset everything</b></a> · <a href=\"drift://permissions\">Cancel</a></p>");
+        h.push_str("<p>Forget every website's permissions and restore all defaults? <a class=\"danger\" href=\"drift://settings/permissions?reset=confirm\"><b>Reset everything</b></a> · <a href=\"drift://settings/permissions\">Cancel</a></p>");
     } else {
-        h.push_str("<p><a class=\"danger\" href=\"drift://permissions?reset=ask\">Reset all permission preferences…</a></p>");
+        h.push_str("<p><a class=\"danger\" href=\"drift://settings/permissions?reset=ask\">Reset all permission preferences…</a></p>");
     }
-    shell("Site permissions", &h)
+    h
 }

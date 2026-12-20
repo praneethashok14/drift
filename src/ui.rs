@@ -2273,6 +2273,7 @@ impl Browser {
             (K::Char('0'), true, false, _) => Some(Cmd::ZoomReset),
             (K::Char('2'), true, true, _) | (K::Char('@'), true, true, _) => Some(Cmd::Capture),
             (K::Char('/'), true, _, _) => Some(Cmd::Shortcuts),
+            (K::Char(','), true, _, _) => Some(Cmd::Settings),
             (K::Char('['), true, _, _) => Some(Cmd::Back),
             (K::Char(']'), true, _, _) => Some(Cmd::Forward),
             (K::Left, _, _, true) if !p => Some(Cmd::Back),
@@ -2656,6 +2657,7 @@ impl Browser {
                 }
             }
             Cmd::Shortcuts => self.open_internal("drift://shortcuts"),
+            Cmd::Settings => self.open_internal("drift://settings"),
             Cmd::About => self.open_internal("drift://about"),
             Cmd::Welcome => self.open_internal("drift://welcome"),
             Cmd::ArchiveAfter => {

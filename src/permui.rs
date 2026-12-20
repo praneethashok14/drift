@@ -545,7 +545,7 @@ impl Browser {
                 }
                 PermHit::All => {
                     self.site_panel = false;
-                    self.new_tab("drift://permissions");
+                    self.new_tab("drift://settings/permissions");
                 }
                 PermHit::Reload => {
                     self.site_panel = false;

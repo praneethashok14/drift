@@ -110,6 +110,21 @@ pub struct StateS {
     pub sidebar_visible: bool,
     #[serde(default)]
     pub next_id: u64,
+    /// Search engine key (see browser::SEARCH_ENGINES).
+    #[serde(default)]
+    pub search: String,
+    /// Links from other apps open in Little Drift (else a new tab in the main window).
+    #[serde(default = "yes")]
+    pub external_little: bool,
+}
+
+/// Read one setting before the browser starts (for deciding how to launch).
+pub fn saved_external_little() -> bool {
+    std::fs::read_to_string(data_dir().join("state.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("external_little").and_then(|b| b.as_bool()))
+        .unwrap_or(true)
 }
 
 fn default_archive() -> u64 {

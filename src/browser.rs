@@ -349,6 +349,16 @@ pub enum CursorKind {
     Grab,
 }
 
+/// (key, name, query prefix)
+pub const SEARCH_ENGINES: &[(&str, &str, &str)] = &[
+    ("duckduckgo", "DuckDuckGo", "https://html.duckduckgo.com/html/?q="),
+    ("google", "Google", "https://www.google.com/search?q="),
+    ("bing", "Bing", "https://www.bing.com/search?q="),
+    ("brave", "Brave Search", "https://search.brave.com/search?q="),
+    ("startpage", "Startpage", "https://www.startpage.com/do/search?query="),
+    ("ecosia", "Ecosia", "https://www.ecosia.org/search?q="),
+];
+
 pub enum Req {
     Close,
     Minimize,
@@ -385,6 +395,7 @@ pub enum Cmd {
     ClearToday,
     Duplicate,
     CopyUrl,
+    Settings,
     Reload,
     Back,
     Forward,
@@ -454,6 +465,7 @@ pub fn cmd_info(c: Cmd) -> (&'static str, &'static str, Icon) {
         Cmd::RenameTab => ("Rename Tab", "", Icon::Edit),
         Cmd::Shortcuts => ("Keyboard Shortcuts", "Ctrl+/", Icon::Keyboard),
         Cmd::About => ("About Drift", "", Icon::Info),
+        Cmd::Settings => ("Settings", "Ctrl+,", Icon::Sliders),
         Cmd::ArchiveAfter => ("Change Auto-Archive Time", "", Icon::Archive),
         Cmd::Route => ("Always Open This Site in This Space", "", Icon::Route),
         Cmd::ReopenArchived => ("Reopen Last Archived Tab", "Ctrl+Shift+T", Icon::Clock),
@@ -469,7 +481,7 @@ pub const ALL_CMDS: &[Cmd] = &[
     Cmd::CloseTab, Cmd::ReopenArchived, Cmd::ClearToday, Cmd::NewFolder, Cmd::NewSpace, Cmd::RenameSpace, Cmd::SpaceTheme,
     Cmd::ToggleDark, Cmd::NextSpace, Cmd::PrevSpace, Cmd::DeleteSpace, Cmd::Route, Cmd::ToggleSidebar, Cmd::Library,
     Cmd::ArchiveAfter, Cmd::ZoomIn, Cmd::ZoomOut, Cmd::ZoomReset, Cmd::Reload, Cmd::Back, Cmd::Forward, Cmd::ResetPinned,
-    Cmd::Shortcuts, Cmd::Welcome, Cmd::About,
+    Cmd::Settings, Cmd::Shortcuts, Cmd::Welcome, Cmd::About,
 ];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -691,6 +703,10 @@ pub struct Browser {
     pub boosts: HashMap<String, BoostS>,
     pub routes: Vec<(String, u64)>,
     pub archive_hours: u64,
+    /// Search engine key from SEARCH_ENGINES.
+    pub search: String,
+    /// Links from other apps (sign-ins, "open in browser") open in Little Drift.
+    pub external_little: bool,
     pub sidebar_w: f32,
     pub sidebar_visible: bool,
     pub sidebar_reveal: f32,
@@ -742,6 +758,8 @@ pub struct Browser {
     pub site_panel: bool,
     /// A site setting that only applies on reload (JavaScript, images, cookies) changed.
     pub site_reload: bool,
+    /// Confirmation shown at the top of drift://settings after a change.
+    pub settings_note: String,
     /// In-window notifications from sites: (host, title, body, shown at).
     pub notes: Vec<(String, String, String, Instant)>,
     /// A page is fullscreen; remembers whether the sidebar was showing.
@@ -779,6 +797,8 @@ impl Browser {
             boosts: HashMap::new(),
             routes: vec![],
             archive_hours: 12,
+            search: "duckduckgo".into(),
+            external_little: true,
             sidebar_w: 248.0,
             sidebar_visible: true,
             sidebar_reveal: 0.0,
@@ -827,6 +847,7 @@ impl Browser {
             perm_prompts: vec![],
             site_panel: false,
             site_reload: false,
+            settings_note: String::new(),
             notes: vec![],
             page_fullscreen: None,
             boost_amt_track: (0.0, 1.0),
@@ -922,6 +943,10 @@ impl Browser {
         self.boosts = s.boosts;
         self.routes = s.routes;
         self.archive_hours = s.archive_hours;
+        self.external_little = s.external_little;
+        if SEARCH_ENGINES.iter().any(|e| e.0 == s.search) {
+            self.search = s.search;
+        }
         self.sidebar_w = s.sidebar_w.clamp(180.0, 420.0);
         self.sidebar_visible = s.sidebar_visible;
         self.next_id = s.next_id.max(1000);
@@ -966,6 +991,8 @@ impl Browser {
             sidebar_w: self.sidebar_w,
             sidebar_visible: self.sidebar_visible,
             next_id: self.next_id,
+            search: self.search.clone(),
+            external_little: self.external_little,
         };
         let _ = std::fs::create_dir_all(data_dir());
         if let Ok(j) = serde_json::to_string_pretty(&s) {
@@ -986,6 +1013,9 @@ impl Browser {
 
     // ---------- archive ----------
     pub fn auto_archive(&mut self) {
+        if self.archive_hours == 0 {
+            return; // "Never"
+        }
         let cutoff = now().saturating_sub(self.archive_hours * 3600);
         for si in 0..self.spaces.len() {
             let active = self.spaces[si].active;
@@ -1244,6 +1274,9 @@ impl Browser {
         page.find.clear();
         let (vw, _) = self.view_size();
         let reader = self.boosts.get(&url.host).map(|b| b.reader).unwrap_or(false);
+        if url.scheme == "drift" {
+            self.settings_action(&url);
+        }
         let src = if url.scheme == "drift" {
             Source::Html { url: url.clone(), html: crate::internal::page(self, &url) }
         } else {
@@ -1610,7 +1643,11 @@ impl Browser {
             }
             return format!("https://{q}");
         }
-        format!("https://html.duckduckgo.com/html/?q={}", crate::net::url_encode(q))
+        format!("{}{}", self.search_prefix(), crate::net::url_encode(q))
+    }
+
+    pub fn search_prefix(&self) -> &'static str {
+        SEARCH_ENGINES.iter().find(|e| e.0 == self.search).unwrap_or(&SEARCH_ENGINES[0]).2
     }
 
     pub fn current_host(&self) -> String {
@@ -1665,7 +1702,7 @@ impl Browser {
         let mut res: Vec<CmdResult> = vec![];
         if !q.is_empty() {
             let url = self.input_to_url(&q);
-            let is_search = url.starts_with("https://html.duckduckgo.com/html/?q=") && !q.contains("duckduckgo");
+            let is_search = url.starts_with(self.search_prefix()) && !q.contains("://");
             let action = match mode {
                 CmdMode::NewTab => Action::OpenNewTab(url.clone()),
                 CmdMode::EditUrl => Action::Open(url.clone()),
@@ -1674,7 +1711,7 @@ impl Browser {
             res.push(CmdResult {
                 icon: if is_search { Icon::Search } else { Icon::Globe },
                 title: q.clone(),
-                sub: if is_search { "Search with DuckDuckGo".into() } else { url.clone() },
+                sub: if is_search { format!("Search with {}", SEARCH_ENGINES.iter().find(|e| e.0 == self.search).map(|e| e.1).unwrap_or("DuckDuckGo")) } else { url.clone() },
                 hint: "Enter".into(),
                 action,
                 favicon: None,
