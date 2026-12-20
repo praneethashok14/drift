@@ -35,3 +35,8 @@ The profile (spaces, tabs, history, boosts, `permissions.json`) lives in the pla
 ## Status
 
 Drift is early software. Many websites render well, but its engine is young, so expect gaps in CSS and Web API coverage. Bug reports with a URL and a screenshot are very welcome.
+
+## Credits
+
+- [Inter](https://rsms.me/inter/) and [Instrument Serif](https://github.com/Instrument/instrument-serif) fonts, SIL Open Font License; DejaVu fonts, Bitstream Vera licence.
+- Search engine logos from [SVG Logos](https://github.com/gilbarbara/logos) and [Simple Icons](https://simpleicons.org/), both CC0. The logos are trademarks of their owners and are shown only to identify each search engine.

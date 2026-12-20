@@ -361,6 +361,23 @@ pub const SEARCH_ENGINES: &[(&str, &str, &str)] = &[
     ("ecosia", "Ecosia", "https://www.ecosia.org/search?q="),
 ];
 
+/// Logos for SEARCH_ENGINES, in the same order (SVG Logos and Simple Icons, both CC0;
+/// the marks belong to their owners and only identify each service).
+pub const ENGINE_ICONS: [&[u8]; 6] = [
+    include_bytes!("../assets/engines/duckduckgo.png"),
+    include_bytes!("../assets/engines/google.png"),
+    include_bytes!("../assets/engines/bing.png"),
+    include_bytes!("../assets/engines/brave.png"),
+    include_bytes!("../assets/engines/startpage.png"),
+    include_bytes!("../assets/engines/ecosia.png"),
+];
+
+/// The decoded logo of search engine `i`.
+pub fn engine_icon(i: usize) -> Option<&'static tiny_skia::Pixmap> {
+    static ICONS: std::sync::OnceLock<Vec<Option<tiny_skia::Pixmap>>> = std::sync::OnceLock::new();
+    ICONS.get_or_init(|| ENGINE_ICONS.iter().map(|d| tiny_skia::Pixmap::decode_png(d).ok()).collect()).get(i).and_then(|p| p.as_ref())
+}
+
 pub enum Req {
     Close,
     Minimize,
@@ -628,6 +645,7 @@ pub struct Drag {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
+    Setup(crate::setup::SH),
     Pick(crate::picker::PickTarget, crate::picker::PH),
     Perm(crate::permui::PermHit),
     WinClose,
@@ -700,6 +718,9 @@ pub struct Browser {
     pub spaces: Vec<Space>,
     pub active_space: usize,
     pub favorites: Vec<Tab>,
+    /// The first-run walkthrough, while it is showing.
+    pub setup: Option<crate::setup::Setup>,
+    pub setup_done: bool,
     pub history: Vec<HistS>,
     pub archive: Vec<ArchS>,
     pub downloads: Vec<DownloadS>,
@@ -797,6 +818,8 @@ impl Browser {
             spaces: vec![],
             active_space: 0,
             favorites: vec![],
+            setup: None,
+            setup_done: true,
             history: vec![],
             archive: vec![],
             downloads: vec![],
@@ -866,6 +889,10 @@ impl Browser {
         };
         if !b.load_state() {
             b.first_run();
+            b.setup_done = false;
+        }
+        if !b.setup_done {
+            b.start_setup();
         }
         b.auto_archive();
         b
@@ -952,6 +979,7 @@ impl Browser {
         self.routes = s.routes;
         self.archive_hours = s.archive_hours;
         self.external_little = s.external_little;
+        self.setup_done = s.setup_done;
         if SEARCH_ENGINES.iter().any(|e| e.0 == s.search) {
             self.search = s.search;
         }
@@ -1001,6 +1029,7 @@ impl Browser {
             sidebar_visible: self.sidebar_visible,
             next_id: self.next_id,
             search: self.search.clone(),
+            setup_done: self.setup_done,
             external_little: self.external_little,
         };
         let _ = std::fs::create_dir_all(data_dir());
@@ -1971,6 +2000,9 @@ impl Browser {
     }
 
     pub fn wants_animation(&self) -> bool {
+        if self.setup_animating() {
+            return true;
+        }
         let anim_page = |p: &Page| (p.target_scroll - p.scroll).abs() > 0.5;
         if let Some(t) = self.active_tab() {
             if let Some(p) = &t.page {

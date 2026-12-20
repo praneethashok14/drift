@@ -31,6 +31,13 @@ impl Browser {
         if self.grain_tile.is_none() {
             self.grain_tile = Some(gfx::noise_tile());
         }
+        if self.setup.is_some() && !self.setup_fading() {
+            self.paint_setup(&mut cv, &th);
+            if self.setup.is_some() && !self.setup_fading() {
+                return;
+            }
+            self.hits.clear();
+        }
         let grain = self.space().grain;
         let tile = self.grain_tile.clone().unwrap();
         cv.stops_rect(0.0, 0.0, self.w, self.h, 0.0, &th.stops[..th.nstops as usize]);
@@ -92,6 +99,9 @@ impl Browser {
             } else {
                 self.toast = None;
             }
+        }
+        if self.setup.is_some() {
+            self.paint_setup(&mut cv, &th);
         }
     }
 
@@ -1169,6 +1179,12 @@ impl Browser {
             }
         }
         let hit = self.hit_at(x, y);
+        if self.setup.is_some() {
+            if b == Btn::Left {
+                self.setup_down(&hit, x, y);
+            }
+            return;
+        }
         if self.boost_editor.is_none() && self.menu.is_none() && b == Btn::Left && self.perm_down(&hit, x, y) {
             return;
         }
@@ -1483,6 +1499,9 @@ impl Browser {
     }
 
     fn on_wheel(&mut self, _dx: f32, dy: f32) {
+        if self.setup.is_some() {
+            return;
+        }
         if self.cmd.is_some() || self.menu.is_some() {
             return;
         }
@@ -1863,6 +1882,12 @@ impl Browser {
     }
 
     fn on_key_inner(&mut self, k: &K, m: Mods, clip: &mut Option<arboard::Clipboard>) -> bool {
+        if self.setup.is_some() {
+            if *k == K::Enter {
+                self.setup_key_enter();
+            }
+            return true;
+        }
         if self.boost_editor.is_some() {
             return self.boost_ed_key(k, m, clip);
         }

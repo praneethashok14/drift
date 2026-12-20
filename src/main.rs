@@ -14,6 +14,7 @@ mod page;
 mod perms;
 mod permui;
 mod settings;
+mod setup;
 mod picker;
 mod instance;
 mod state;
@@ -67,6 +68,8 @@ fn parse_key(s: &str) -> Option<(K, Mods)> {
 
 fn headless(w: f32, h: f32, scale: f32, script: &str) {
     let mut b = Browser::new(Arc::new(|| {}), false);
+    // Headless runs skip the walkthrough unless a script asks for it with `setup`.
+    b.setup = None;
     b.w = w;
     b.h = h;
     b.scale = scale;
@@ -192,6 +195,7 @@ fn headless(w: f32, h: f32, scale: f32, script: &str) {
                     }
                 }
             }
+            "setup" => b.start_setup(),
             "little" => {
                 // render the first Little Drift window
                 if let Some(l) = b.little.first_mut() {

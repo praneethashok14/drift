@@ -17,8 +17,10 @@ pub const MONO_BOLD: FontId = 7;
 pub const FALLBACK: FontId = 8;
 pub const UI_MEDIUM: FontId = 9;
 pub const UI_SEMIBOLD: FontId = 10;
+/// Instrument Serif, for display titles (SIL Open Font License).
+pub const DISPLAY_SERIF: FontId = 11;
 
-static FONT_DATA: [&[u8]; 11] = [
+static FONT_DATA: [&[u8]; 12] = [
     include_bytes!("../assets/fonts/Inter-Regular.otf"),
     include_bytes!("../assets/fonts/Inter-Bold.otf"),
     include_bytes!("../assets/fonts/Inter-Italic.otf"),
@@ -30,6 +32,7 @@ static FONT_DATA: [&[u8]; 11] = [
     include_bytes!("../assets/fonts/DejaVuSans.ttf"),
     include_bytes!("../assets/fonts/Inter-Medium.otf"),
     include_bytes!("../assets/fonts/Inter-SemiBold.otf"),
+    include_bytes!("../assets/fonts/InstrumentSerif-Regular.ttf"),
 ];
 
 pub struct Fonts {

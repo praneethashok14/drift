@@ -103,10 +103,11 @@ pub fn page(b: &Browser, url: &Url) -> String {
     match sec.as_str() {
         "general" => {
             h.push_str("<h1>General</h1><p class=\"lead\">How Drift searches and starts up.</p><h2>Search engine</h2><div class=\"list\">");
-            for (k, name, prefix) in SEARCH_ENGINES {
+            for (i, (k, name, prefix)) in SEARCH_ENGINES.iter().enumerate() {
                 let on = b.search == *k;
+                let logo = format!("<img src=\"data:image/png;base64,{}\" style=\"width:16px;height:16px;margin-right:8px;vertical-align:middle\" alt=\"\">", crate::errpages::b64(crate::browser::ENGINE_ICONS[i]));
                 let ctl = if on { "<span class=\"btn\">Default</span>".to_string() } else { format!("<a class=\"btn\" href=\"{base}?do=search&v={k}\">Use</a>") };
-                h.push_str(&row(&format!("{}{}", esc(name), if on { " <span class=\"tag\">in use</span>" } else { "" }), &esc(prefix.split('?').next().unwrap_or("")), &ctl));
+                h.push_str(&row(&format!("{logo}{}{}", esc(name), if on { " <span class=\"tag\">in use</span>" } else { "" }), &esc(prefix.split('?').next().unwrap_or("")), &ctl));
             }
             h.push_str("</div><p class=\"muted\">Typing anything that isn't an address in the Command Bar searches with this engine.</p>");
             h.push_str("<h2>Links from other apps</h2><div class=\"list\">");
@@ -118,6 +119,7 @@ pub fn page(b: &Browser, url: &Url) -> String {
             h.push_str("</div>");
             h.push_str("<h2>Startup</h2><div class=\"list\">");
             h.push_str(&row("Restore your Spaces and tabs", "Drift always reopens where you left off; tabs load when you open them.", "<span class=\"tag\">always on</span>"));
+            h.push_str(&row("Setup walkthrough", "Default browser, bookmarks, search engine, favourites and colours, one step at a time.", &format!("<a class=\"btn\" href=\"{base}?do=setup\">Run again</a>")));
             h.push_str(&row("Welcome page", "Drift's feature tour.", "<a class=\"btn\" href=\"drift://welcome\">Open</a>"));
             h.push_str(&row("Keyboard shortcuts", "Every shortcut Drift knows.", "<a class=\"btn\" href=\"drift://shortcuts\">Open</a>"));
             h.push_str("</div>");
@@ -361,6 +363,10 @@ impl Browser {
                 } else {
                     String::new()
                 }
+            }
+            "setup" => {
+                self.start_setup();
+                String::new()
             }
             "unboost" => {
                 let host = q_param(url, "host").unwrap_or_default();

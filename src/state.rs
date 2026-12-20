@@ -118,6 +118,9 @@ pub struct StateS {
     /// Links from other apps open in Little Drift (else a new tab in the main window).
     #[serde(default = "yes")]
     pub external_little: bool,
+    /// The first-run walkthrough has been finished (older profiles count as done).
+    #[serde(default = "yes")]
+    pub setup_done: bool,
 }
 
 /// Read one setting before the browser starts (for deciding how to launch).
