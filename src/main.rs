@@ -20,6 +20,8 @@ mod settings;
 mod setup;
 mod picker;
 mod platform;
+#[cfg(target_os = "macos")]
+mod macos;
 mod instance;
 mod state;
 mod ui;

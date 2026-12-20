@@ -50,6 +50,7 @@ struct App {
     last_tick: Instant,
     /// Hand-overs from later launches (see instance.rs).
     handoff: Option<std::sync::mpsc::Receiver<crate::instance::Msg>>,
+    handoff_tx: Option<std::sync::mpsc::Sender<crate::instance::Msg>>,
 }
 
 fn map_key(k: &Key) -> Option<K> {
@@ -239,9 +240,15 @@ impl ApplicationHandler<Wake> for App {
         let waker: crate::page::Waker = Arc::new(move || {
             let _ = proxy.send_event(Wake);
         });
-        let (htx, hrx) = std::sync::mpsc::channel();
+        let htx = match self.handoff_tx.take() {
+            Some(tx) => tx,
+            None => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.handoff = Some(rx);
+                tx
+            }
+        };
         crate::instance::listen(htx, waker.clone());
-        self.handoff = Some(hrx);
         let mut b = Browser::new(waker, self.decorations);
         let lo = self.little_only;
         if let Some(u) = self.start_url.take().filter(|_| !lo) {
@@ -511,7 +518,23 @@ impl ApplicationHandler<Wake> for App {
 pub fn run(start_url: Option<String>, decorations: bool, little_only: bool) {
     let el = EventLoop::<Wake>::with_user_event().build().expect("event loop");
     let proxy = el.create_proxy();
-    let mut app = App { browser: None, proxy, wins: HashMap::new(), main: None, little_only, start_little: if little_only { start_url.clone() } else { None }, mods: ModifiersState::empty(), decorations, start_url, last_tick: Instant::now(), handoff: None };
+    let mut app = App { browser: None, proxy, wins: HashMap::new(), main: None, little_only, start_little: if little_only { start_url.clone() } else { None }, mods: ModifiersState::empty(), decorations, start_url, last_tick: Instant::now(), handoff: None, handoff_tx: None };
+    // Hand-overs (a second launch, or on a Mac a link from another app) queue here
+    // until the browser is up.
+    let (htx, hrx) = std::sync::mpsc::channel();
+    #[cfg(target_os = "macos")]
+    {
+        let tx = std::sync::Mutex::new(htx.clone());
+        let proxy = app.proxy.clone();
+        crate::macos::listen_for_urls(move |u| {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(crate::instance::Msg::External(u));
+            }
+            let _ = proxy.send_event(Wake);
+        });
+    }
+    app.handoff = Some(hrx);
+    app.handoff_tx = Some(htx);
     let _ = el.run_app(&mut app);
     crate::instance::release();
 }
