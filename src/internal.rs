@@ -67,7 +67,13 @@ pub fn page(b: &Browser, url: &Url) -> String {
             crate::errpages::page(crate::errpages::Problem::Status(code), &raw)
         }
         "cert" => crate::errpages::cert_details(&q_param(url, "u").unwrap_or_default(), &q_param(url, "e").unwrap_or_else(|| "ERR_CERT_INVALID".into())),
-        "offline" => crate::errpages::page(crate::errpages::Problem::NoConnection, &raw),
+        "offline" => {
+            // drift://offline?u=URL&e=ERROR shows the no-connection page for URL
+            let e = q_param(url, "e").unwrap_or_default();
+            crate::errpages::page(crate::errpages::Problem::NoConnection(&e), &q_param(url, "u").unwrap_or(raw))
+        }
+        // drawn natively by the browser (see ui.rs); this is the page underneath
+        "fishing" => "<!doctype html><html><head><title>Drift Fishing</title></head><body style=\"margin:0;background:#0c1228\"></body></html>".into(),
         _ => crate::errpages::page(crate::errpages::Problem::Status(404), &raw),
     }
 }

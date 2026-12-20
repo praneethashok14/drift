@@ -106,6 +106,18 @@ impl Browser {
     }
 
     fn paint_panes(&mut self, cv: &mut Canvas, th: &Theme) {
+        let had_fish = self.fish_at.take().is_some();
+        self.paint_panes_inner(cv, th);
+        if had_fish && self.fish_at.is_none() {
+            if let Some(g) = &mut self.fishing {
+                g.hidden();
+            }
+            self.fish_grab = false;
+            self.fish_keys.clear();
+        }
+    }
+
+    fn paint_panes_inner(&mut self, cv: &mut Canvas, th: &Theme) {
         let panes = self.pane_rects();
         let split = self.space().split.is_some();
         let fonts = self.fonts.clone();
@@ -131,7 +143,20 @@ impl Browser {
             }
             let mut loading = false;
             let mut progress_t = 0.0;
-            if let Some(pm) = pm_slot.as_mut() {
+            let fish_url = self.tab(id).map(|t| t.url.clone()).filter(|u| Browser::is_fishing(u));
+            if let (Some(pm), Some(fu)) = (pm_slot.as_mut(), fish_url) {
+                // Drift Fishing draws itself straight into the tab
+                let g = self.fishing.get_or_insert_with(crate::fishing::Game::new);
+                if self.fish_url != fu {
+                    let u = Url::parse(&fu);
+                    let q = |k: &str| u.as_ref().and_then(|u| crate::internal::q_param(u, k));
+                    g.set_context(q("from"), q("err"));
+                    self.fish_url = fu;
+                }
+                g.frame(pm);
+                self.fish_at = Some((id, r));
+                cv.blit_rounded(pm, r.x, r.y, 10.0);
+            } else if let Some(pm) = pm_slot.as_mut() {
                 if let Some(t) = self.tab_mut(id) {
                     if let Some(p) = &mut t.page {
                         p.ensure_layout(r.w, r.h, &fonts);
@@ -1069,6 +1094,14 @@ impl Browser {
             Ev::Wheel(dx, dy) => self.on_wheel(dx, dy),
             Ev::Key(k, m) => self.on_key(k, m),
             Ev::Text(t) => self.on_text(&t),
+            Ev::KeyUp(k) => {
+                self.fish_keys.retain(|x| *x != k);
+                if self.fish_at.is_some() {
+                    if let (Some(g), Some(gk)) = (&mut self.fishing, game_key(&k)) {
+                        g.key(gk, false);
+                    }
+                }
+            }
             Ev::Leave => {
                 self.mouse = (-1.0, -1.0);
                 self.hover_link = None;
@@ -1079,6 +1112,12 @@ impl Browser {
 
     fn on_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
+        if self.fish_grab {
+            if let (Some(g), Some((_, r))) = (&mut self.fishing, self.fish_at) {
+                g.pointer(crate::fishing::Ptr::Move, (x - r.x) * self.scale, (y - r.y) * self.scale);
+            }
+            return;
+        }
         if self.theme_drag.is_some() {
             self.theme_drag_to(x, y);
             return;
@@ -1406,6 +1445,14 @@ impl Browser {
     }
 
     fn on_up(&mut self, b: Btn, x: f32, y: f32) {
+        if self.fish_grab && b == Btn::Left {
+            self.fish_grab = false;
+            if let (Some(g), Some((_, r))) = (&mut self.fishing, self.fish_at) {
+                g.pointer(crate::fishing::Ptr::Up, (x - r.x) * self.scale, (y - r.y) * self.scale);
+            }
+            self.fish_requests();
+            return;
+        }
         self.theme_drag = None;
         self.resizing_sidebar = false;
         self.resizing_split = false;
@@ -1542,6 +1589,16 @@ impl Browser {
 
     fn page_click(&mut self, x: f32, y: f32, mods: Mods) {
         let Some((tid, r)) = self.page_under(x, y) else { return };
+        if let Some((fid, fr)) = self.fish_at {
+            if tid == Some(fid) && fr.contains(x, y) && self.peek.is_none() {
+                if let Some(g) = &mut self.fishing {
+                    g.pointer(crate::fishing::Ptr::Down, (x - fr.x) * self.scale, (y - fr.y) * self.scale);
+                    self.fish_grab = true;
+                }
+                self.fish_requests();
+                return;
+            }
+        }
         let (px, py) = (x - r.x, y - r.y);
         if self.zap_mode && tid.is_some() {
             let target = self.with_page(tid, |p| p.box_at(px, py).map(|(n, _)| p.selector_for(n))).flatten();
@@ -1776,6 +1833,19 @@ impl Browser {
         if t.chars().all(|c| c.is_control()) {
             return;
         }
+        if let Some((fid, _)) = self.fish_at {
+            if self.active_id() == Some(fid) && self.peek.is_none() && self.cmd.is_none() && self.find.is_none() && self.rename.is_none() && self.boost_editor.is_none() {
+                let mut c = t.chars();
+                if let (Some(ch), None) = (c.next(), c.next()) {
+                    if ch != ' ' {
+                        if let Some(g) = &mut self.fishing {
+                            g.key(crate::fishing::GKey::Char(ch), true);
+                        }
+                    }
+                }
+                return;
+            }
+        }
         if self.boost_editor.is_some() {
             self.boost_ed_text(t);
             return;
@@ -1950,6 +2020,25 @@ impl Browser {
                 _ => {
                     if f.key(k, m, clip) {
                         self.update_find();
+                        return true;
+                    }
+                }
+            }
+        }
+        // Drift Fishing takes plain keys while it is on screen
+        if let Some((fid, _)) = self.fish_at {
+            if self.active_id() == Some(fid) && self.peek.is_none() && !m.primary() && !m.alt {
+                if let Some(gk) = game_key(k) {
+                    // ignore auto-repeat for held keys
+                    if self.fish_keys.contains(k) {
+                        return true;
+                    }
+                    if matches!(k, K::Space | K::Enter) {
+                        self.fish_keys.push(k.clone());
+                    }
+                    let used = self.fishing.as_mut().map(|g| g.key(gk, true)).unwrap_or(false);
+                    self.fish_requests();
+                    if used {
                         return true;
                     }
                 }
@@ -2855,4 +2944,20 @@ impl Browser {
         }
         self.little[idx].flash = Some(("Link copied".into(), Instant::now()));
     }
+}
+
+/// The keys Drift Fishing understands.
+fn game_key(k: &K) -> Option<crate::fishing::GKey> {
+    use crate::fishing::GKey;
+    Some(match k {
+        K::Up => GKey::Up,
+        K::Down => GKey::Down,
+        K::Left => GKey::Left,
+        K::Right => GKey::Right,
+        K::Enter => GKey::Enter,
+        K::Space => GKey::Space,
+        K::Esc => GKey::Esc,
+        K::Char(c) => GKey::Char(*c),
+        _ => return None,
+    })
 }

@@ -504,7 +504,7 @@ impl Page {
                 if cert.is_some() {
                     self.title = "Privacy error".into();
                 }
-                let prob = if let Some(c) = cert { crate::errpages::Problem::Cert(c) } else if msg.contains("decode") || msg.contains("Download failed") { crate::errpages::Problem::Other(&msg) } else { crate::errpages::Problem::NoConnection };
+                let prob = if let Some(c) = cert { crate::errpages::Problem::Cert(c) } else if msg.contains("decode") || msg.contains("Download failed") { crate::errpages::Problem::Other(&msg) } else { crate::errpages::Problem::NoConnection(&msg) };
                 let html = crate::errpages::page(prob, &url.to_string());
                 let doc = html::parse(&html);
                 self.css = doc.find_all("style").into_iter().map(|n| doc.text_content(n)).collect();

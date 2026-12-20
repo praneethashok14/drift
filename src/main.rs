@@ -6,6 +6,7 @@ mod js;
 mod jsglue;
 mod browser;
 mod engine;
+mod fishing;
 mod gfx;
 mod icons;
 mod internal;
@@ -112,13 +113,40 @@ fn headless(w: f32, h: f32, scale: f32, script: &str) {
             }
             "key" => {
                 if let Some((k, m)) = parse_key(arg) {
-                    b.handle(Ev::Key(k, m));
+                    b.handle(Ev::Key(k.clone(), m));
+                    b.handle(Ev::KeyUp(k));
                 }
             }
             "press" => {
                 if let Some((k, m)) = parse_key(arg) {
                     b.handle(Ev::Key(k, m));
                 }
+            }
+            "down" | "up" => {
+                // press or release the left button without the other half (to hold)
+                let (x, y) = xy(arg);
+                b.handle(Ev::Move(x, y));
+                b.handle(if cmd == "down" { Ev::Down(Btn::Left, x, y) } else { Ev::Up(Btn::Left, x, y) });
+            }
+            "keyup" => {
+                if let Some((k, _)) = parse_key(arg) {
+                    b.handle(Ev::KeyUp(k));
+                }
+            }
+            "touch" => {
+                // touch:X,Y>HOLD_MS — a finger press held for a while
+                let (at, ms) = arg.split_once('>').unwrap_or((arg, "60"));
+                let (x, y) = xy(at);
+                b.mouse = (x, y);
+                b.handle(Ev::Move(x, y));
+                b.handle(Ev::Down(Btn::Left, x, y));
+                let t0 = Instant::now();
+                while t0.elapsed() < Duration::from_millis(ms.parse().unwrap_or(60)) {
+                    b.pump();
+                    b.paint(&mut pm);
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+                b.handle(Ev::Up(Btn::Left, x, y));
             }
             "type" => {
                 b.handle(Ev::Text(arg.to_string()));

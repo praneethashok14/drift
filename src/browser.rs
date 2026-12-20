@@ -339,6 +339,8 @@ pub enum Ev {
     Wheel(f32, f32),
     Key(K, Mods),
     Text(String),
+    /// A key was released (only sent for keys a game cares about).
+    KeyUp(K),
     Leave,
 }
 
@@ -720,6 +722,14 @@ pub struct Browser {
     pub favorites: Vec<Tab>,
     /// The first-run walkthrough, while it is showing.
     pub setup: Option<crate::setup::Setup>,
+    /// Drift Fishing, created the first time drift://fishing is shown.
+    pub fishing: Option<crate::fishing::Game>,
+    /// Where the game was drawn this frame (tab and pane rect).
+    pub fish_at: Option<(TabId, R)>,
+    /// The drift://fishing URL whose ?from=&err= context the game holds.
+    pub fish_url: String,
+    pub fish_grab: bool,
+    pub fish_keys: Vec<K>,
     pub setup_done: bool,
     pub history: Vec<HistS>,
     pub archive: Vec<ArchS>,
@@ -819,6 +829,11 @@ impl Browser {
             active_space: 0,
             favorites: vec![],
             setup: None,
+            fishing: None,
+            fish_at: None,
+            fish_url: String::new(),
+            fish_grab: false,
+            fish_keys: vec![],
             setup_done: true,
             history: vec![],
             archive: vec![],
@@ -1452,6 +1467,53 @@ impl Browser {
         self.dirty_state = true;
     }
 
+    /// True when `url` is Drift Fishing.
+    pub fn is_fishing(url: &str) -> bool {
+        url == "drift://fishing" || url.starts_with("drift://fishing?") || url.starts_with("drift://fishing/")
+    }
+
+    /// Carries out what the game asked for (leaving, or going back to the error page).
+    pub fn fish_requests(&mut self) {
+        let Some(g) = &mut self.fishing else { return };
+        let reqs = g.take_requests();
+        let Some((id, r)) = self.fish_at else { return };
+        for rq in reqs {
+            match rq {
+                crate::fishing::GameReq::Leave => {
+                    let has_back = self.tab(id).map(|t| !t.back.is_empty()).unwrap_or(false);
+                    if has_back {
+                        self.go_back();
+                    } else if let Some(u) = Url::parse("drift://newtab") {
+                        self.navigate(id, u, "GET", None);
+                    }
+                }
+                crate::fishing::GameReq::ReturnTo { url, err } => self.show_offline(id, &url, &err, r.w),
+            }
+        }
+    }
+
+    /// Shows the no-connection page for `url` without trying to load it again, as a step
+    /// back in history when the previous entry is that URL.
+    pub fn show_offline(&mut self, id: TabId, url: &str, err: &str, vw: f32) {
+        let Some(u) = Url::parse(url) else { return };
+        let Some(t) = self.tab_mut(id) else { return };
+        let cur = (t.url.clone(), 0.0);
+        if t.back.last().map(|(b, _)| b == url).unwrap_or(false) {
+            t.back.pop();
+            t.fwd.push(cur);
+        } else {
+            t.back.push(cur);
+            t.fwd.clear();
+        }
+        t.url = url.to_string();
+        t.title = "No connection".into();
+        let mut p = Page::new(u.clone());
+        let msg = if err.is_empty() { "Couldn't connect.".to_string() } else { err.to_string() };
+        p.accept(LoadKind::Error { url: u, msg }, vw);
+        t.page = Some(p);
+        self.dirty_state = true;
+    }
+
     pub fn go_back(&mut self) {
         if let Some(pk) = &mut self.peek {
             if let Some(u) = pk.back.pop() {
@@ -2000,7 +2062,7 @@ impl Browser {
     }
 
     pub fn wants_animation(&self) -> bool {
-        if self.setup_animating() {
+        if self.setup_animating() || self.fish_at.is_some() {
             return true;
         }
         let anim_page = |p: &Page| (p.target_scroll - p.scroll).abs() > 0.5;

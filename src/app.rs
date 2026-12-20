@@ -368,7 +368,29 @@ impl ApplicationHandler<Wake> for App {
                 };
                 ev = Some(Ev::Wheel(dx, dy));
             }
+            WindowEvent::Touch(t) => {
+                // a finger acts as the left mouse button
+                let (x, y) = (t.location.x as f32 / scale, t.location.y as f32 / scale);
+                let e = match t.phase {
+                    winit::event::TouchPhase::Started => Ev::Down(Btn::Left, x, y),
+                    winit::event::TouchPhase::Moved => Ev::Move(x, y),
+                    _ => Ev::Up(Btn::Left, x, y),
+                };
+                if little.is_none() {
+                    b.mouse = (x, y);
+                    if matches!(e, Ev::Down(..)) {
+                        b.handle(Ev::Move(x, y));
+                    }
+                }
+                ev = Some(e);
+            }
             WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Released && little.is_none() {
+                    if let Some(k @ (K::Space | K::Enter)) = map_key(&event.logical_key) {
+                        b.handle(Ev::KeyUp(k));
+                        window.request_redraw();
+                    }
+                }
                 if event.state == ElementState::Pressed {
                     let m = Mods { ctrl: self.mods.control_key(), shift: self.mods.shift_key(), alt: self.mods.alt_key(), meta: self.mods.super_key() };
                     if let Some(k) = map_key(&event.logical_key) {

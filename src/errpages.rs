@@ -11,7 +11,8 @@ const YELLOW: &str = "#fdd60a";
 /// What went wrong. `Status` carries an HTTP code; 200 means an empty response.
 pub enum Problem<'a> {
     Status(u16),
-    NoConnection,
+    /// No network; carries the loader's error message for the fishing invitation.
+    NoConnection(&'a str),
     Other(&'a str),
     /// A certificate error, e.g. `ERR_CERT_AUTHORITY_INVALID`.
     Cert(&'a str),
@@ -76,7 +77,7 @@ pub fn page(p: Problem, url: &str) -> String {
     const CHECK: &str = "Check the address, or go back and try another way.";
     const THEM: &str = "It’s them, not you. Try again in a little while.";
     let (face, title, sub): (&str, String, String) = match p {
-        Problem::NoConnection => (":|", "No connection".into(), "The site can’t be reached from here.".into()),
+        Problem::NoConnection(_) => (":|", "No connection".into(), "The site can’t be reached from here.".into()),
         Problem::Other(m) => (":(", "Couldn’t open this".into(), m.to_string()),
         Problem::Cert(_) => unreachable!(),
         Problem::Status(code) => {
@@ -123,11 +124,20 @@ html, body {{ margin: 0; background: {YELLOW}; color: {INK}; font-family: Inter,
 h1 {{ font-size: 7.3vh; font-weight: 700; line-height: 1.15; letter-spacing: -0.01em; margin: 0 0 1.2vh; }}
 p {{ font-size: 2.8vh; line-height: 1.3; margin: 0 0 4.4vh; }}
 a.btn {{ display: inline-block; background: {INK}; color: {YELLOW}; border-radius: 999px; padding: 0 4.5vh; height: 7.1vh; line-height: 7.1vh; font-size: 2.5vh; font-weight: 600; text-decoration: none; }}
-</style></head><body><div class="wrap"><div class="box{tb}">{art}</div><h1>{title}</h1><p>{sub}</p><a class="btn" href="{href}">Try again</a></div></body></html>"#,
+p.fish {{ font-size: 2.1vh; margin: 3.4vh 0 0; }}
+p.fish a {{ color: {INK}; font-weight: 700; }}
+</style></head><body><div class="wrap"><div class="box{tb}">{art}</div><h1>{title}</h1><p>{sub}</p><a class="btn" href="{href}">Try again</a>{extra}</div></body></html>"#,
         title = esc(&title),
         sub = esc(&sub),
         href = esc(url),
         tb = if face == "teapot" { " tb" } else { "" },
+        extra = match p {
+            Problem::NoConnection(err) => format!(
+                r#"<p class="fish">Looks like you&#8217;ve drifted away from the internet. Fancy a little fishing? <a href="{}">Play Drift Fishing</a></p>"#,
+                esc(&format!("drift://fishing?from={}&err={}", enc(url), enc(err)))
+            ),
+            _ => String::new(),
+        },
     )
 }
 
