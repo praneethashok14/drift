@@ -3,6 +3,7 @@ name = "drift"
 version = "0.1.0"
 edition = "2021"
 description = "Drift — an Arc-inspired browser with its own from-scratch engine"
+license = "MIT"
 
 [dependencies]
 winit = "0.30"
