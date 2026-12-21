@@ -644,6 +644,8 @@ pub enum DropTarget {
     Folder(u64, usize),
     Today(usize),
     Space(usize),
+    /// The left (true) or right edge of the open page: make a Split View
+    SplitSide(bool),
 }
 
 pub struct Drag {
@@ -1326,6 +1328,8 @@ impl Browser {
                     self.spaces[si].today.insert(0, tab);
                 }
             }
+            // a split leaves the tab where it is; anything else lands at the top of Today
+            DropTarget::SplitSide(_) => self.space_mut().today.insert(0, tab),
         }
         self.dirty_state = true;
     }

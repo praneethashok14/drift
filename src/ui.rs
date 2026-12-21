@@ -97,6 +97,22 @@ impl Browser {
             self.paint_menu(&mut cv);
         }
         if let Some(d) = &self.drag {
+            if let (true, Some(DropTarget::SplitSide(left))) = (d.active, d.drop) {
+                // show where the tab will open
+                let (cx, cy, cw, ch) = self.content_rect();
+                let hw = (cw - 8.0) / 2.0;
+                let x = if left { cx } else { cx + cw - hw };
+                let a = th.accent;
+                cv.fill_rrect(x + 6.0, cy + 6.0, hw - 12.0, ch - 12.0, 10.0, Color::rgba(a.r, a.g, a.b, 46));
+                cv.stroke_rrect(x + 6.0, cy + 6.0, hw - 12.0, ch - 12.0, 10.0, 2.0, Color::rgba(a.r, a.g, a.b, 200));
+                let msg = if left { "Split left" } else { "Split right" };
+                let tw = fonts.measure(UI_MEDIUM, 14.0, msg) + 28.0;
+                let (lx, ly) = (x + (hw - tw) / 2.0, cy + ch / 2.0 - 17.0);
+                cv.fill_rrect(lx, ly, tw, 34.0, 17.0, Color::rgba(a.r, a.g, a.b, 230));
+                cv.text_mid(lx + 14.0, ly, 34.0, msg, UI_MEDIUM, 14.0, Color::WHITE);
+            }
+        }
+        if let Some(d) = &self.drag {
             if d.active {
                 let (mx, my) = self.mouse;
                 let lw = fonts.measure(UI_MEDIUM, 13.0, &d.label).min(200.0) + 24.0;
@@ -1323,6 +1339,7 @@ impl Browser {
     fn web_route(&mut self, ev: &Ev) {
         use crate::webtab::WebInput;
         match *ev {
+            Ev::Move(_, _) if self.drag.as_ref().map(|d| d.active).unwrap_or(false) => {}
             Ev::Move(x, y) => {
                 if let Some(pid) = self.web_press.or_else(|| self.web_at(x, y)) {
                     self.web_input(pid, WebInput::Move(x, y));
@@ -1407,6 +1424,9 @@ impl Browser {
                         }
                         break;
                     }
+                }
+                if target.is_none() {
+                    target = self.split_side_at(x, y);
                 }
                 if let Some(d) = &mut self.drag {
                     d.drop = target;
@@ -1744,7 +1764,45 @@ impl Browser {
         }
     }
 
+    /// Dragging a tab over the outer quarter of the page offers to split with it.
+    fn split_side_at(&self, x: f32, y: f32) -> Option<DropTarget> {
+        let d = self.drag.as_ref()?;
+        let cur = self.active_id()?;
+        if self.peek.is_some() || self.library.is_some() || d.tab == cur {
+            return None;
+        }
+        let (cx, cy, cw, ch) = self.content_rect();
+        if !R::new(cx, cy, cw, ch).contains(x, y) || (!self.sidebar_visible && self.sidebar_reveal > 0.5 && x < self.sidebar_w + 10.0) {
+            return None;
+        }
+        let edge = (cw * 0.3).min(320.0);
+        if x < cx + edge {
+            Some(DropTarget::SplitSide(true))
+        } else if x > cx + cw - edge {
+            Some(DropTarget::SplitSide(false))
+        } else {
+            None
+        }
+    }
+
+    /// Opens `id` beside the current page, on the left or right.
+    fn split_drop(&mut self, id: TabId, left: bool) {
+        let Some(cur) = self.active_id() else { return };
+        if cur == id {
+            return;
+        }
+        self.ensure_page(id);
+        self.ensure_page(cur);
+        let (a, b) = if left { (id, cur) } else { (cur, id) };
+        self.space_mut().split = Some(Split { a, b, ratio: 0.5, focus_b: !left });
+        self.dirty_state = true;
+    }
+
     fn do_drop(&mut self, id: TabId, target: DropTarget) {
+        if let DropTarget::SplitSide(left) = target {
+            self.split_drop(id, left);
+            return;
+        }
         // Compute index adjustment when moving within the same list
         let mut target = target;
         let src = self.locate(id);
