@@ -6,15 +6,9 @@ pub const MAC: bool = cfg!(target_os = "macos");
 pub const WINDOWS: bool = cfg!(target_os = "windows");
 
 /// The user's home folder.
-/// The system web view that shows web pages on this platform.
+/// The engine that shows web pages.
 pub fn web_engine_name() -> &'static str {
-    if MAC {
-        "WebKit (WKWebView)"
-    } else if WINDOWS {
-        "WebView2 (Microsoft Edge)"
-    } else {
-        "WebKitGTK"
-    }
+    "Servo"
 }
 
 pub fn home() -> PathBuf {

@@ -4,7 +4,7 @@
 
 **Drift is an Arc successor**: a calm, sidebar-first browser that carries on the ideas of Arc. It is an independent project, not affiliated with or endorsed by The Browser Company.
 
-Drift is **based on the system's WebView**: web pages are shown by the web view built into your system (WebKit on macOS, WebKitGTK on Linux, WebView2 on Windows), so sites, sign-ins and captchas work as they do in other browsers. Everything around the page — the sidebar, Spaces, Command Bar, Little Drift, Boosts and the rest — is Drift's own, written in Rust. Drift's built-in pages (drift://, error pages, Drift Fishing) use a small HTML/CSS engine written for Drift.
+Web pages are drawn by **[Servo](https://servo.org)**, an independent web engine written in Rust (not Chromium, not a system web view), the same on Linux, macOS and Windows. Drift renders each page offscreen with Servo and draws it into its own window, so Drift's sidebar, menus and find bar sit naturally on top. Everything around the page — the sidebar, Spaces, Command Bar, Little Drift, Boosts and the rest — is Drift's own, written in Rust. Drift's built-in pages (drift://, error pages, Drift Fishing) use a small HTML/CSS engine written for Drift.
 
 ## Features
 
@@ -16,7 +16,7 @@ Drift is **based on the system's WebView**: web pages are shown by the web view 
 - **Boosts.** Per-site Night mode, Reader, font, zoom, Zap (hide elements), a colour tint, and a custom CSS editor.
 - **Split View, Peek, Folders, Capture, Air Traffic Control** (route sites to a Space).
 - **Status pages.** Drift's own pages for HTTP errors and for no connection.
-- **Site permissions** (Drift's own permission prompts are not yet connected to pages shown by the system WebView; those use its defaults for now). Ask, Allow, Allow this time and Block for notifications, clipboard read and write, local network access, automatic downloads, JavaScript, images, pop-ups and third-party cookies.
+- **Site permissions** (Drift's own permission prompts are not yet connected to pages drawn by Servo; those use Servo's defaults for now). Ask, Allow, Allow this time and Block for notifications, clipboard read and write, local network access, automatic downloads, JavaScript, images, pop-ups and third-party cookies.
   - Choices are saved per site.
   - The address bar shows an indicator for each site.
   - `drift://permissions` manages them.
@@ -25,7 +25,7 @@ Drift is **based on the system's WebView**: web pages are shown by the web view 
 
 ## Build and run
 
-On Linux, install WebKitGTK first (Debian/Ubuntu: `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev`; Arch: `sudo pacman -S webkit2gtk-4.1 gtk3`). macOS and Windows need nothing extra: WebKit and WebView2 come with the system.
+The first build compiles Servo and SpiderMonkey, which takes a while (about 10 minutes on 4 cores) and needs clang, cmake and Python. On Linux also install the usual libraries (Debian/Ubuntu: `sudo apt install clang cmake libasound2-dev libfontconfig-dev libfreetype-dev libxkbcommon-dev libwayland-dev libegl-dev`; Arch: `sudo pacman -S clang cmake alsa-lib fontconfig freetype2 libxkbcommon wayland mesa`).
 
 ```sh
 cargo build --release
@@ -37,10 +37,11 @@ The profile (spaces, tabs, history, boosts, `permissions.json`) lives in the pla
 
 ## Status
 
-Drift is early software. Web pages render as they do in the system's browser; the newest parts are the glue between Drift and the web view, so expect rough edges there. Set `DRIFT_ENGINE=drift` to view sites with Drift's own experimental engine instead. Bug reports with a URL and a screenshot are very welcome.
+Drift is early software, and so is Servo: most sites work, but some will look or behave differently than in Chrome or Firefox. Web pages share one cookie store for now (Drift's per-Space profiles apply to its own engine). Set `DRIFT_ENGINE=drift` to view sites with Drift's own experimental engine instead. Bug reports with a URL and a screenshot are very welcome.
 
 ## Credits
 
+- [Servo](https://servo.org), MPL-2.0, draws web pages.
 - [Inter](https://rsms.me/inter/) and [Instrument Serif](https://github.com/Instrument/instrument-serif) fonts, SIL Open Font License; DejaVu fonts, Bitstream Vera licence.
 - Search engine logos from [SVG Logos](https://github.com/gilbarbara/logos) and [Simple Icons](https://simpleicons.org/), both CC0. The logos are trademarks of their owners and are shown only to identify each search engine.
 

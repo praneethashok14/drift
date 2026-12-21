@@ -1,294 +1,297 @@
-//! Native web views (via wry) placed over Drift's page panes. See webtab.rs for the
-//! browser side.
+//! Web pages rendered by Servo (https://servo.org), an independent web engine written in
+//! Rust. Each page gets a Servo WebView that renders offscreen; Drift copies its frames
+//! into the page panes it paints, so Drift's own UI (sidebar, menus, find bar) simply
+//! draws on top. Mouse and keyboard input reaches pages through Drift.
+//! See webtab.rs for the browser side.
 
-use crate::browser::{Mods, K};
-use crate::webtab::{WebCmd, WebEvt, WebSlot};
+use crate::browser::{Btn, CursorKind, Mods, K};
+use crate::webtab::{WebCmd, WebEvt, WebInput, WebSlot};
+use servo::{
+    Code, Cursor, DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePoint, EventLoopWaker, InputEvent, JSValue, Key, KeyState, KeyboardEvent, LoadStatus,
+    Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey, RenderingContext, Servo,
+    ServoBuilder, SoftwareRenderingContext, UserContentManager, UserScript, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent,
+    WheelMode,
+};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use winit::window::Window;
-use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
+use std::sync::Arc;
+use tiny_skia::Pixmap;
+use winit::dpi::PhysicalSize;
 
-/// Runs in every page: hands Drift's shortcuts back to Drift (the page has the keyboard
-/// while it's focused) and reports the page's icon.
+/// Runs in every page before its own scripts.
 const PAGE_JS: &str = r#"(() => {
   if (window.__drift) return; window.__drift = true;
-  const post = (o) => { try { window.ipc.postMessage(JSON.stringify(o)); } catch (_) {} };
-  const PAGE_KEYS = new Set(['c', 'v', 'x', 'a', 'z', 'y']);
-  addEventListener('keydown', (e) => {
-    const k = e.key || '';
-    if (['Control', 'Shift', 'Alt', 'Meta', 'AltGraph'].includes(k)) return;
-    // Drift's find bar is open: all typing goes to it
-    if (window.top.__driftGrab) {
-      if (k.length === 1 && !e.ctrlKey && !e.metaKey) post({ t: 'text', s: k });
-      else post({ t: 'key', key: k, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey });
-      e.preventDefault();
-      e.stopPropagation();
-      return;
-    }
-    const fkey = /^F([1-9]|1[0-2])$/.test(k);
-    if (!(e.ctrlKey || e.metaKey || e.altKey || fkey)) return;
-    // copy, paste, cut, select all, undo, redo stay with the page
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && PAGE_KEYS.has(k.toLowerCase())) return;
-    post({ t: 'key', key: k, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey });
-    e.preventDefault();
-    e.stopPropagation();
-  }, true);
-  if (window.top === window) {
-    const icon = () => {
-      const l = document.querySelector('link[rel~="icon" i]:not([href$=".svg"]), link[rel="shortcut icon" i]');
-      post({ t: 'icon', href: l ? l.href : location.origin + '/favicon.ico' });
-    };
-    if (document.readyState === 'loading') addEventListener('DOMContentLoaded', icon); else icon();
-  }
+  // Servo writes an inline <svg>'s namespace twice when an xmlns attribute is present,
+  // and the SVG then fails to draw (Google's logo, many icons): drop the attribute.
+  const strip = (e) => { for (const a of Array.from(e.attributes)) if (a.localName === 'xmlns' || a.name === 'xmlns') e.removeAttributeNS(a.namespaceURI, a.localName); };
+  const fix = (n) => { if (n.nodeType !== 1) return; if (n.localName === 'svg') strip(n); if (n.querySelectorAll) for (const s of n.querySelectorAll('svg')) strip(s); };
+  new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) fix(n); }).observe(document, { childList: true, subtree: true });
+  document.addEventListener('DOMContentLoaded', () => fix(document.documentElement));
 })();"#;
+
+/// Asks the page for its icon (Drift fetches and shows it in the sidebar).
+const ICON_JS: &str = r#"(() => { const l = document.querySelector('link[rel~="icon" i]:not([href$=".svg"]), link[rel="shortcut icon" i]'); return l ? l.href : location.origin + '/favicon.ico'; })()"#;
 
 struct View {
     wv: WebView,
+    ctx: Rc<SoftwareRenderingContext>,
     win: Option<u64>,
+    /// Physical size of the rendering context.
+    size: (u32, u32),
+    scale: f32,
     visible: bool,
-    rect: (i32, i32, i32, i32),
-    /// The shape last given to the view's window: (width, height, left cut), physical px.
-    shape: (i32, i32, i32),
+    /// Where the view was last drawn in its window (logical px), for input.
+    origin: (f32, f32),
+}
+
+/// Servo calls this from its threads when it has work for the main thread.
+struct Wake(crate::page::Waker);
+
+impl EventLoopWaker for Wake {
+    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+        Box::new(Wake(self.0.clone()))
+    }
+    fn wake(&self) {
+        (self.0)();
+    }
+}
+
+/// Receives what Servo reports about the pages, on the main thread.
+struct Delegate {
+    tx: Sender<(u64, WebEvt)>,
+    /// Servo's WebView ids → Drift page ids.
+    ids: RefCell<HashMap<servo::WebViewId, u64>>,
+    /// Pages with a new frame to copy.
+    dirty: RefCell<HashSet<u64>>,
+    /// Pages whose icon should be looked up now that they've loaded.
+    want_icon: RefCell<HashSet<u64>>,
+    /// Views opened by pages (window.open, target=_blank) waiting for their address,
+    /// with the page that opened them.
+    popups: RefCell<Vec<(WebView, Rc<SoftwareRenderingContext>, Option<u64>)>>,
+}
+
+impl Delegate {
+    fn pid(&self, wv: &WebView) -> Option<u64> {
+        self.ids.borrow().get(&wv.id()).copied()
+    }
+    fn send(&self, wv: &WebView, e: WebEvt) {
+        if let Some(pid) = self.pid(wv) {
+            if std::env::var_os("DRIFT_WEBDEBUG").is_some() {
+                eprintln!("web view {pid}: {e:?}");
+            }
+            let _ = self.tx.send((pid, e));
+        }
+    }
+}
+
+impl WebViewDelegate for Delegate {
+    fn notify_new_frame_ready(&self, wv: WebView) {
+        if std::env::var_os("DRIFT_WEBDEBUG").is_some() {
+            eprintln!("frame ready {:?}", self.pid(&wv));
+        }
+        if let Some(pid) = self.pid(&wv) {
+            self.dirty.borrow_mut().insert(pid);
+        }
+    }
+    fn notify_url_changed(&self, wv: WebView, url: url::Url) {
+        // a page-opened window: hand its address to Drift as a new tab
+        let popup = self.popups.borrow().iter().position(|(p, _, _)| p.id() == wv.id());
+        if let Some(i) = popup {
+            let u = url.to_string();
+            if u != "about:blank" {
+                let (_, _, opener) = self.popups.borrow_mut().remove(i);
+                if let Some(pid) = opener.or_else(|| self.ids.borrow().values().next().copied()) {
+                    let _ = self.tx.send((pid, WebEvt::NewWindow(u)));
+                }
+            }
+            return;
+        }
+        self.send(&wv, WebEvt::Url(url.to_string()));
+    }
+    fn notify_page_title_changed(&self, wv: WebView, title: Option<String>) {
+        self.send(&wv, WebEvt::Title(title.unwrap_or_default()));
+    }
+    fn notify_status_text_changed(&self, wv: WebView, status: Option<String>) {
+        self.send(&wv, WebEvt::Status(status.filter(|s| !s.is_empty())));
+    }
+    fn notify_load_status_changed(&self, wv: WebView, status: LoadStatus) {
+        let url = wv.url().map(|u| u.to_string()).unwrap_or_default();
+        match status {
+            LoadStatus::Started => self.send(&wv, WebEvt::Started(url)),
+            LoadStatus::Complete => {
+                if let Some(pid) = self.pid(&wv) {
+                    self.want_icon.borrow_mut().insert(pid);
+                }
+                self.send(&wv, WebEvt::Finished(url));
+            }
+            _ => {}
+        }
+    }
+    fn notify_cursor_changed(&self, wv: WebView, cursor: Cursor) {
+        let c = match cursor {
+            Cursor::Pointer => CursorKind::Pointer,
+            Cursor::Text | Cursor::VerticalText => CursorKind::Text,
+            Cursor::EResize | Cursor::WResize | Cursor::EwResize | Cursor::ColResize => CursorKind::ResizeH,
+            Cursor::Grab | Cursor::Grabbing | Cursor::Move => CursorKind::Grab,
+            _ => CursorKind::Default,
+        };
+        self.send(&wv, WebEvt::Cursor(c));
+    }
+    fn request_create_new(&self, parent: WebView, request: servo::CreateNewWebViewRequest) {
+        // Servo builds the new view; once it knows where it's going, Drift opens that
+        // address in a tab of its own.
+        let Ok(ctx) = SoftwareRenderingContext::new(PhysicalSize::new(64, 64)) else { return };
+        let ctx = Rc::new(ctx);
+        let wv = request.builder(ctx.clone()).build();
+        let opener = self.pid(&parent);
+        self.popups.borrow_mut().push((wv, ctx, opener));
+    }
 }
 
 pub struct WebHost {
+    servo: Servo,
+    delegate: Rc<Delegate>,
+    content: Rc<UserContentManager>,
     views: HashMap<u64, View>,
     /// Commands for pages whose view doesn't exist yet: the URL to open and a zoom.
     pending_url: HashMap<u64, String>,
-    pending_zoom: HashMap<u64, f64>,
-    /// One cookie/storage profile per Space. Must outlive the views made from it.
-    contexts: HashMap<u64, WebContext>,
-    tx: Sender<(u64, WebEvt)>,
+    pending_zoom: HashMap<u64, f32>,
     pub rx: Receiver<(u64, WebEvt)>,
-    wake: crate::page::Waker,
-}
-
-fn key_of(name: &str) -> Option<K> {
-    Some(match name {
-        "Enter" => K::Enter,
-        "Escape" => K::Esc,
-        "Backspace" => K::Back,
-        "Delete" => K::Del,
-        "Tab" => K::Tab,
-        "ArrowLeft" => K::Left,
-        "ArrowRight" => K::Right,
-        "ArrowUp" => K::Up,
-        "ArrowDown" => K::Down,
-        "Home" => K::Home,
-        "End" => K::End,
-        "PageUp" => K::PgUp,
-        "PageDown" => K::PgDn,
-        " " => K::Space,
-        "F5" => K::F5,
-        "F6" => K::F6,
-        s if s.chars().count() == 1 => K::Char(s.chars().next()?.to_ascii_lowercase()),
-        _ => return None,
-    })
-}
-
-fn parse_ipc(body: &str) -> Option<WebEvt> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    match v.get("t")?.as_str()? {
-        "key" => {
-            let b = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
-            let k = key_of(v.get("key")?.as_str()?)?;
-            Some(WebEvt::Key(k, Mods { ctrl: b("ctrl"), shift: b("shift"), alt: b("alt"), meta: b("meta") }))
-        }
-        "icon" => Some(WebEvt::Icon(v.get("href")?.as_str()?.to_string())),
-        "find" => Some(WebEvt::Found(v.get("n")?.as_u64()? as usize)),
-        "text" => Some(WebEvt::Text(v.get("s")?.as_str()?.to_string())),
-        _ => None,
-    }
-}
-
-/// Gives Drift's own window the keyboard. On X11 a web view is a child window that keeps
-/// the input focus until it's moved explicitly; elsewhere focus_parent() is enough.
-fn take_focus(window: &Window) {
-    #[cfg(target_os = "linux")]
-    {
-        use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-        let (Ok(d), Ok(w)) = (window.display_handle(), window.window_handle()) else { return };
-        let xid = match w.as_raw() {
-            RawWindowHandle::Xlib(h) => h.window,
-            RawWindowHandle::Xcb(h) => h.window.get() as _,
-            _ => return,
-        };
-        let RawDisplayHandle::Xlib(dh) = d.as_raw() else { return };
-        let Some(dpy) = dh.display else { return };
-        thread_local! {
-            static XLIB: Option<x11_dl::xlib::Xlib> = x11_dl::xlib::Xlib::open().ok();
-        }
-        XLIB.with(|x| {
-            if let Some(x) = x {
-                unsafe {
-                    (x.XSetInputFocus)(dpy.as_ptr() as _, xid, x11_dl::xlib::RevertToParent, x11_dl::xlib::CurrentTime);
-                    (x.XFlush)(dpy.as_ptr() as _);
-                }
-            }
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = window;
-}
-
-/// Corner radius of a web view, matching Drift's page panes.
-#[cfg(target_os = "linux")]
-const CORNER: f64 = 10.0;
-
-#[cfg(target_os = "linux")]
-fn bounds_w(b: &Rect) -> i32 {
-    match b.size {
-        wry::dpi::Size::Physical(p) => p.width as i32,
-        wry::dpi::Size::Logical(l) => l.width as i32,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn bounds_h(b: &Rect) -> i32 {
-    match b.size {
-        wry::dpi::Size::Physical(p) => p.height as i32,
-        wry::dpi::Size::Logical(l) => l.height as i32,
-    }
-}
-
-/// Gives a web view's X window rounded corners and cuts its left `cut` pixels away, so
-/// Drift's floating sidebar shows (and takes clicks) on top of the page without the page
-/// being resized. Uses an XFixes region for both the drawn shape and the input shape.
-#[cfg(target_os = "linux")]
-fn shape_view(wv: &WebView, (w, h, cut): (i32, i32, i32), radius: i32) {
-    use gtk::glib::translate::ToGlibPtr;
-    use gtk::prelude::WidgetExt;
-    use wry::WebViewExtUnix;
-    use x11_dl::xlib::XRectangle;
-    extern "C" {
-        fn gdk_x11_window_get_xid(window: *mut gtk::gdk::ffi::GdkWindow) -> std::os::raw::c_ulong;
-    }
-    struct X {
-        xlib: x11_dl::xlib::Xlib,
-        fixes: x11_dl::xfixes::Xlib,
-        dpy: *mut x11_dl::xlib::Display,
-    }
-    thread_local! {
-        static X11: Option<X> = (|| {
-            let xlib = x11_dl::xlib::Xlib::open().ok()?;
-            let fixes = x11_dl::xfixes::Xlib::open().ok()?;
-            let dpy = unsafe { (xlib.XOpenDisplay)(std::ptr::null()) };
-            if dpy.is_null() {
-                return None;
-            }
-            Some(X { xlib, fixes, dpy })
-        })();
-    }
-    let Some(top) = wv.webview().toplevel() else { return };
-    let Some(gw) = top.window() else { return };
-    let ptr: *mut gtk::gdk::ffi::GdkWindow = gw.to_glib_none().0;
-    let xid = unsafe { gdk_x11_window_get_xid(ptr) };
-    if xid == 0 {
-        return;
-    }
-    let left = cut.clamp(0, w);
-    let r = radius.min((w - left) / 2).min(h / 2).max(0);
-    let mut rects: Vec<XRectangle> = Vec::new();
-    // corner rows: inset per row from the circle; the left corners stay square where
-    // the sidebar sits against them
-    for y in 0..r {
-        let d = (r - y) as f64 - 0.5;
-        let inset = (r as f64 - ((r * r) as f64 - d * d).max(0.0).sqrt()).round() as i32;
-        let li = if left > 0 { 0 } else { inset };
-        let x0 = left + li;
-        let x1 = w - inset;
-        if x1 > x0 {
-            rects.push(XRectangle { x: x0 as i16, y: y as i16, width: (x1 - x0) as u16, height: 1 });
-            rects.push(XRectangle { x: x0 as i16, y: (h - 1 - y) as i16, width: (x1 - x0) as u16, height: 1 });
-        }
-    }
-    if w > left && h > 2 * r {
-        rects.push(XRectangle { x: left as i16, y: r as i16, width: (w - left) as u16, height: (h - 2 * r) as u16 });
-    }
-    X11.with(|x| {
-        let Some(x) = x else { return };
-        unsafe {
-            let region = (x.fixes.XFixesCreateRegion)(x.dpy, rects.as_mut_ptr(), rects.len() as i32);
-            // ShapeBounding = 0, ShapeInput = 2
-            (x.fixes.XFixesSetWindowShapeRegion)(x.dpy, xid, 0, 0, 0, region);
-            (x.fixes.XFixesSetWindowShapeRegion)(x.dpy, xid, 2, 0, 0, region);
-            (x.fixes.XFixesDestroyRegion)(x.dpy, region);
-            (x.xlib.XFlush)(x.dpy);
-        }
-    });
 }
 
 impl WebHost {
     pub fn new(wake: crate::page::Waker) -> WebHost {
         let (tx, rx) = channel();
-        WebHost { views: HashMap::new(), pending_url: HashMap::new(), pending_zoom: HashMap::new(), contexts: HashMap::new(), tx, rx, wake }
+        let servo = ServoBuilder::default().event_loop_waker(Box::new(Wake(wake))).build();
+        let content = Rc::new(UserContentManager::new(&servo));
+        content.add_script(Rc::new(UserScript::new(PAGE_JS.to_string(), None)));
+        let delegate = Rc::new(Delegate { tx, ids: RefCell::default(), dirty: RefCell::default(), want_icon: RefCell::default(), popups: RefCell::default() });
+        WebHost { servo, delegate, content, views: HashMap::new(), pending_url: HashMap::new(), pending_zoom: HashMap::new(), rx }
+    }
+
+    /// Prepares the process for Servo: one TLS provider for the whole process.
+    pub fn init_platform() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     pub fn has_views(&self) -> bool {
         !self.views.is_empty()
     }
 
-    /// Prepares the platform: on Linux, GTK runs alongside winit and web views need X11.
-    pub fn init_platform() {
-        #[cfg(target_os = "linux")]
-        {
-            // wry embeds GTK web views into X11 windows; under Wayland, use XWayland.
-            if std::env::var_os("GDK_BACKEND").is_none() {
-                std::env::set_var("GDK_BACKEND", "x11");
+    /// Lets Servo do the work it woke the app for. Returns the windows with new frames.
+    pub fn pump(&mut self) -> Vec<Option<u64>> {
+        self.servo.spin_event_loop();
+        // pages that finished loading: ask for their icon
+        let icons: Vec<u64> = self.delegate.want_icon.borrow_mut().drain().collect();
+        for pid in icons {
+            if let Some(v) = self.views.get(&pid) {
+                let tx = self.delegate.tx.clone();
+                v.wv.evaluate_javascript(ICON_JS, move |r| {
+                    if let Ok(JSValue::String(href)) = r {
+                        let _ = tx.send((pid, WebEvt::Icon(href)));
+                    }
+                });
             }
-            if gtk::init().is_err() {
-                eprintln!("drift: GTK failed to start; web pages need a desktop session");
-            }
-            winit::platform::x11::register_xlib_error_hook(Box::new(|_display, error| {
-                let error = error as *mut x11_dl::xlib::XErrorEvent;
-                // BadWindow races while GTK reparents its window are harmless
-                (unsafe { (*error).error_code }) == 170
-            }));
         }
+        let mut wins: Vec<Option<u64>> = vec![];
+        for pid in self.delegate.dirty.borrow().iter() {
+            if let Some(v) = self.views.get(pid) {
+                if v.visible && !wins.contains(&v.win) {
+                    wins.push(v.win);
+                }
+            }
+        }
+        wins
     }
 
-    /// Runs GTK's pending work (Linux); call from the event loop.
-    pub fn pump(&self) {
-        #[cfg(target_os = "linux")]
-        {
-            let mut n = 0;
-            while gtk::events_pending() && n < 200 {
-                gtk::main_iteration_do(false);
-                n += 1;
+    /// Copies the new frames of window `win`'s pages into `frames`.
+    pub fn frames(&mut self, win: Option<u64>, frames: &mut HashMap<u64, Arc<Pixmap>>) {
+        let ready: Vec<u64> = self.delegate.dirty.borrow().iter().copied().filter(|pid| self.views.get(pid).map(|v| v.win == win && v.visible).unwrap_or(false)).collect();
+        for pid in ready {
+            self.delegate.dirty.borrow_mut().remove(&pid);
+            let Some(v) = self.views.get(&pid) else { continue };
+            let _ = v.ctx.make_current();
+            v.wv.paint();
+            let (w, h) = v.size;
+            let rect = DeviceIntRect::from_origin_and_size(DeviceIntPoint::new(0, 0), DeviceIntSize::new(w as i32, h as i32));
+            let Some(img) = v.ctx.read_to_image(rect) else {
+                if std::env::var_os("DRIFT_WEBDEBUG").is_some() {
+                    eprintln!("web view {pid}: no image");
+                }
+                continue;
+            };
+            if std::env::var_os("DRIFT_WEBDEBUG").is_some() {
+                eprintln!("web view {pid}: frame {:?}", img.dimensions());
+            }
+            let (iw, ih) = img.dimensions();
+            let mut data = img.into_raw();
+            // pages are opaque; Servo leaves alpha undefined in places
+            for px in data.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            if let Some(pm) = tiny_skia::IntSize::from_wh(iw, ih).and_then(|s| Pixmap::from_vec(data, s)) {
+                if let Some(d) = std::env::var_os("DRIFT_WEBDUMP") {
+                    let _ = pm.save_png(std::path::Path::new(&d).join(format!("frame{pid}.png")));
+                }
+                frames.insert(pid, Arc::new(pm));
             }
         }
     }
 
     pub fn apply(&mut self, cmds: Vec<(u64, WebCmd)>) {
-        for (pid, c) in cmds {
+        for (pid, cmd) in cmds {
+            if std::env::var_os("DRIFT_WEBDEBUG").is_some() && !matches!(cmd, WebCmd::Input(WebInput::Move(..))) {
+                eprintln!("web cmd {pid}: {cmd:?}");
+            }
             let v = self.views.get(&pid);
-            match c {
-                WebCmd::Load(u) => match v {
-                    Some(v) => {
-                        let _ = v.wv.load_url(&u);
-                    }
-                    None => {
+            match cmd {
+                WebCmd::Load(u) => match (v, url::Url::parse(&u)) {
+                    (Some(v), Ok(url)) => v.wv.load(url),
+                    _ => {
                         self.pending_url.insert(pid, u);
                     }
                 },
                 WebCmd::Reload => {
                     if let Some(v) = v {
-                        let _ = v.wv.reload();
+                        v.wv.reload();
                     }
                 }
                 WebCmd::Zoom(z) => match v {
-                    Some(v) => {
-                        let _ = v.wv.zoom(z);
-                    }
+                    Some(v) => v.wv.set_page_zoom(z as f32),
                     None => {
-                        self.pending_zoom.insert(pid, z);
+                        self.pending_zoom.insert(pid, z as f32);
                     }
                 },
                 WebCmd::Eval(js) => {
                     if let Some(v) = v {
-                        let _ = v.wv.evaluate_script(&js);
+                        v.wv.evaluate_javascript(js, |_| {});
+                    }
+                }
+                WebCmd::Find(q, idx) => {
+                    if let Some(v) = v {
+                        let tx = self.delegate.tx.clone();
+                        v.wv.evaluate_javascript(crate::webtab::find_js(&q, idx), move |r| {
+                            if let Ok(JSValue::Number(n)) = r {
+                                let _ = tx.send((pid, WebEvt::Found(n.max(0.0) as usize)));
+                            }
+                        });
+                    }
+                }
+                WebCmd::Input(WebInput::Text(t)) => {
+                    if let Some(v) = v {
+                        for c in t.chars() {
+                            v.wv.notify_input_event(InputEvent::Keyboard(char_event(c, true)));
+                            v.wv.notify_input_event(InputEvent::Keyboard(char_event(c, false)));
+                        }
+                    }
+                }
+                WebCmd::Input(inp) => {
+                    if let Some(v) = v {
+                        if let Some(e) = to_servo(&inp, v.origin, v.scale) {
+                            v.wv.notify_input_event(e);
+                        }
                     }
                 }
             }
@@ -297,189 +300,208 @@ impl WebHost {
 
     /// Drops the views of pages that no longer exist.
     pub fn retain(&mut self, live: &[u64]) {
-        let live: HashSet<u64> = live.iter().copied().collect();
-        self.views.retain(|k, _| live.contains(k));
-        self.pending_url.retain(|k, _| live.contains(k));
-        self.pending_zoom.retain(|k, _| live.contains(k));
-    }
-
-    /// Drops every view in window `win` (it closed).
-    pub fn close_window(&mut self, win: Option<u64>) {
-        self.views.retain(|_, v| v.win != win);
-    }
-
-    /// Hands the keyboard back to Drift's own window.
-    pub fn unfocus(&self, win: Option<u64>, window: &Window) {
-        let mut any = false;
-        for v in self.views.values().filter(|v| v.win == win) {
-            let _ = v.wv.focus_parent();
-            any = true;
-        }
-        if any {
-            take_focus(window);
-        }
-    }
-
-    /// Places window `win`'s web views where this frame's slots say; hides the rest.
-    pub fn sync(&mut self, win: Option<u64>, window: &Rc<Window>, slots: &[WebSlot], hide_all: bool) {
-        let mut shown: HashSet<u64> = HashSet::new();
-        for s in slots.iter().filter(|s| s.win == win) {
-            if hide_all {
-                break;
+        let gone: Vec<u64> = self.views.keys().copied().filter(|p| !live.contains(p)).collect();
+        for pid in gone {
+            if let Some(v) = self.views.remove(&pid) {
+                self.delegate.ids.borrow_mut().remove(&v.wv.id());
+                self.delegate.dirty.borrow_mut().remove(&pid);
             }
-            // a page moved to another window (Little Drift → tab): start it again there
-            if self.views.get(&s.page).map(|v| v.win != win).unwrap_or(false) {
-                if let Some(v) = self.views.remove(&s.page) {
-                    let url = v.wv.url().unwrap_or_else(|_| s.url.clone());
-                    self.pending_url.insert(s.page, url);
+        }
+        self.pending_url.retain(|p, _| live.contains(p));
+        self.pending_zoom.retain(|p, _| live.contains(p));
+    }
+
+    pub fn close_window(&mut self, win: Option<u64>) {
+        let gone: Vec<u64> = self.views.iter().filter(|(_, v)| v.win == win).map(|(p, _)| *p).collect();
+        for pid in gone {
+            if let Some(v) = self.views.remove(&pid) {
+                self.delegate.ids.borrow_mut().remove(&v.wv.id());
+            }
+        }
+    }
+
+    /// Sizes window `win`'s views to where this frame's slots put them; makes views for
+    /// new pages and lets the others rest. Returns true when a new frame will follow.
+    pub fn sync(&mut self, win: Option<u64>, scale: f32, slots: &[WebSlot]) -> bool {
+        let mut shown: HashSet<u64> = HashSet::new();
+        let mut changed = false;
+        for s in slots.iter().filter(|s| s.win == win) {
+            // a page moved to another window (Little Drift → tab)
+            if let Some(v) = self.views.get_mut(&s.page) {
+                if v.win != win {
+                    v.win = win;
+                    v.visible = false;
                 }
             }
-            let mut r = s.r;
-            // without window shapes the covered part has to go: the page gets narrower
-            if !cfg!(target_os = "linux") && s.cut > 0.0 {
-                r.x += s.cut;
-                r.w -= s.cut;
-            }
-            let rect = (r.x.round() as i32, r.y.round() as i32, r.w.round().max(1.0) as i32, r.h.round().max(1.0) as i32);
-            // physical pixels: wry would otherwise guess the scale from the screen's DPI
-            let sf = window.scale_factor();
-            let bounds = Rect {
-                position: PhysicalPosition::new((rect.0 as f64 * sf).round() as i32, (rect.1 as f64 * sf).round() as i32).into(),
-                size: PhysicalSize::new((rect.2 as f64 * sf).round() as u32, (rect.3 as f64 * sf).round() as u32).into(),
-            };
+            let size = (((s.r.w * scale).round() as u32).max(1), ((s.r.h * scale).round() as u32).max(1));
             if !self.views.contains_key(&s.page) {
                 let url = self.pending_url.remove(&s.page).unwrap_or_else(|| s.url.clone());
                 if std::env::var_os("DRIFT_WEBDEBUG").is_some() {
-                    eprintln!("web view {} created at {:?} for {url}", s.page, rect);
+                    eprintln!("web view {} created {:?} for {url}", s.page, size);
                 }
-                match self.build(s.page, s.profile, &url, window, bounds) {
-                    Some(wv) => {
-                        if let Some(z) = self.pending_zoom.remove(&s.page) {
-                            let _ = wv.zoom(z);
-                        }
-                        self.views.insert(s.page, View { wv, win, visible: true, rect, shape: (0, 0, -1) });
-                    }
-                    None => continue,
+                let Some(v) = self.build(s.page, &url, win, size, scale) else { continue };
+                if let Some(z) = self.pending_zoom.remove(&s.page) {
+                    v.wv.set_page_zoom(z);
                 }
+                self.views.insert(s.page, v);
+                changed = true;
             }
             let v = self.views.get_mut(&s.page).unwrap();
-            if v.rect != rect {
-                if std::env::var_os("DRIFT_WEBDEBUG").is_some() {
-                    eprintln!("web view {} bounds {:?}", s.page, rect);
-                }
-                let _ = v.wv.set_bounds(bounds);
-                v.rect = rect;
+            v.origin = (s.r.x, s.r.y);
+            if v.size != size {
+                v.size = size;
+                let _ = v.ctx.make_current();
+                v.wv.resize(PhysicalSize::new(size.0, size.1));
+                changed = true;
             }
-            #[cfg(target_os = "linux")]
-            {
-                let shape = (bounds_w(&bounds), bounds_h(&bounds), (s.cut as f64 * sf).round() as i32);
-                if v.shape != shape {
-                    v.shape = shape;
-                    shape_view(&v.wv, shape, (CORNER * sf).round() as i32);
-                }
+            if (v.scale - scale).abs() > 0.001 {
+                v.scale = scale;
+                v.wv.set_hidpi_scale_factor(euclid::Scale::new(scale));
             }
             if !v.visible {
-                let _ = v.wv.set_visible(true);
+                v.wv.show();
                 v.visible = true;
+                self.delegate.dirty.borrow_mut().insert(s.page);
+                changed = true;
             }
             shown.insert(s.page);
         }
-        let mut hid = false;
         for (pid, v) in self.views.iter_mut() {
             if v.win == win && v.visible && !shown.contains(pid) {
-                let _ = v.wv.set_visible(false);
-                let _ = v.wv.focus_parent();
+                v.wv.hide();
                 v.visible = false;
-                hid = true;
             }
         }
-        if hid {
-            // the hidden view may still hold the keyboard (the command bar needs it)
-            take_focus(window);
-        }
+        changed
     }
 
-    fn build(&mut self, pid: u64, profile: u64, url: &str, window: &Rc<Window>, bounds: Rect) -> Option<WebView> {
-        let ctx = self.contexts.entry(profile).or_insert_with(|| WebContext::new(Some(crate::state::data_dir().join("web").join(profile.to_string()))));
-        let send = {
-            let (tx, wake) = (self.tx.clone(), self.wake.clone());
-            move |e: WebEvt| {
-                if std::env::var_os("DRIFT_WEBDEBUG").is_some() {
-                    eprintln!("web view {pid}: {e:?}");
-                }
-                let _ = tx.send((pid, e));
-                wake();
+    fn build(&mut self, pid: u64, url: &str, win: Option<u64>, size: (u32, u32), scale: f32) -> Option<View> {
+        let ctx = match SoftwareRenderingContext::new(PhysicalSize::new(size.0, size.1)) {
+            Ok(c) => Rc::new(c),
+            Err(e) => {
+                eprintln!("drift: couldn't start a page renderer: {e:?}");
+                return None;
             }
         };
-        let (s1, s2, s3, s4, s5) = (send.clone(), send.clone(), send.clone(), send.clone(), send.clone());
-        let downloads = crate::page::downloads_dir();
-        // set when a navigation turned into a download (WebKit then reports the load "interrupted")
-        let downloading = std::rc::Rc::new(std::cell::Cell::new(false));
-        let dl_flag = downloading.clone();
-        let builder = WebViewBuilder::new_with_web_context(ctx)
-            .with_url(url)
-            .with_bounds(bounds)
-            .with_initialization_script(PAGE_JS)
-            .with_clipboard(true)
-            .with_devtools(true)
-            .with_ipc_handler(move |req| {
-                if let Some(e) = parse_ipc(req.body()) {
-                    s1(e);
-                }
-            })
-            .with_on_page_load_handler(move |ev, u| {
-                s2(match ev {
-                    PageLoadEvent::Started => WebEvt::Started(u),
-                    PageLoadEvent::Finished => WebEvt::Finished(u),
-                })
-            })
-            .with_document_title_changed_handler(move |t| s3(WebEvt::Title(t)))
-            .with_new_window_req_handler(move |u, _| {
-                s4(WebEvt::NewWindow(u));
-                NewWindowResponse::Deny
-            })
-            .with_download_started_handler(move |u, path| {
-                dl_flag.set(true);
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .filter(|n| !n.is_empty())
-                    .or_else(|| u.split(['?', '#']).next().and_then(|p| p.rsplit('/').next()).filter(|n| !n.is_empty()).map(|n| n.to_string()))
-                    .unwrap_or_else(|| "download".into());
-                let _ = std::fs::create_dir_all(&downloads);
-                *path = downloads.join(name);
-                true
-            })
-            .with_download_completed_handler(move |url, path, ok| s5(WebEvt::Download { url, path: path.map(|p| p.to_string_lossy().to_string()), ok }));
-        match builder.build_as_child(&**window) {
-            Ok(wv) => {
-                #[cfg(target_os = "linux")]
-                {
-                    // wry has no failure callback; WebKitGTK's own signal shows Drift's offline page
-                    use webkit2gtk::WebViewExt;
-                    use wry::WebViewExtUnix;
-                    let fail = send.clone();
-                    let downloading = downloading.clone();
-                    wv.webview().connect_load_failed(move |_, _, uri, err| {
-                        let msg = err.message().to_string();
-                        if std::env::var_os("DRIFT_WEBDEBUG").is_some() {
-                            eprintln!("load-failed {uri}: {msg}");
-                        }
-                        let lower = msg.to_ascii_lowercase();
-                        // a cancelled load, or a link that became a download
-                        if lower.contains("cancel") || (lower.contains("interrupted") && downloading.replace(false)) {
-                            return false;
-                        }
-                        fail(WebEvt::Failed(uri.to_string(), msg));
-                        true
-                    });
-                }
-                Some(wv)
-            }
-            Err(e) => {
-                eprintln!("drift: couldn't open a web view: {e}");
-                None
-            }
+        let _ = ctx.make_current();
+        let mut b = WebViewBuilder::new(&self.servo, ctx.clone())
+            .hidpi_scale_factor(euclid::Scale::new(scale))
+            .user_content_manager(self.content.clone())
+            .delegate(self.delegate.clone());
+        if let Ok(u) = url::Url::parse(url) {
+            b = b.url(u);
         }
+        let wv = b.build();
+        self.delegate.ids.borrow_mut().insert(wv.id(), pid);
+        wv.show();
+        wv.set_focused(true);
+        Some(View { wv, ctx, win, size, scale, visible: true, origin: (0.0, 0.0) })
+    }
+}
+
+/// Turns Drift's input (logical px in the window) into Servo's (device px in the view).
+fn to_servo(inp: &WebInput, origin: (f32, f32), scale: f32) -> Option<InputEvent> {
+    let pt = |x: f32, y: f32| WebViewPoint::Device(DevicePoint::new((x - origin.0) * scale, (y - origin.1) * scale));
+    let btn = |b: &Btn| match b {
+        Btn::Left => MouseButton::Primary,
+        Btn::Middle => MouseButton::Auxiliary,
+        Btn::Right => MouseButton::Secondary,
+    };
+    Some(match inp {
+        WebInput::Move(x, y) => InputEvent::MouseMove(MouseMoveEvent::new(pt(*x, *y))),
+        WebInput::Down(b, x, y) => InputEvent::MouseButton(MouseButtonEvent::new(MouseButtonAction::Down, btn(b), pt(*x, *y))),
+        WebInput::Up(b, x, y) => InputEvent::MouseButton(MouseButtonEvent::new(MouseButtonAction::Up, btn(b), pt(*x, *y))),
+        WebInput::Leave => InputEvent::MouseLeftViewport(MouseLeftViewportEvent::default()),
+        WebInput::Wheel(dx, dy, x, y, m) => InputEvent::Wheel(WheelEvent::new(
+            WheelDelta { x: (-dx * scale) as f64, y: (-dy * scale) as f64, z: 0.0, mode: WheelMode::DeltaPixel },
+            pt(*x, *y),
+            mods(m),
+        )),
+        WebInput::Key(k, m, down) => InputEvent::Keyboard(key_event(k, m, *down)),
+        WebInput::Text(_) => return None,
+    })
+}
+
+fn mods(m: &Mods) -> Modifiers {
+    let mut r = Modifiers::empty();
+    if m.ctrl {
+        r |= Modifiers::CONTROL;
+    }
+    if m.shift {
+        r |= Modifiers::SHIFT;
+    }
+    if m.alt {
+        r |= Modifiers::ALT;
+    }
+    if m.meta {
+        r |= Modifiers::META;
+    }
+    r
+}
+
+fn key_event(k: &K, m: &Mods, down: bool) -> KeyboardEvent {
+    let (key, code) = match k {
+        K::Enter => (Key::Named(NamedKey::Enter), Code::Enter),
+        K::Esc => (Key::Named(NamedKey::Escape), Code::Escape),
+        K::Back => (Key::Named(NamedKey::Backspace), Code::Backspace),
+        K::Del => (Key::Named(NamedKey::Delete), Code::Delete),
+        K::Tab => (Key::Named(NamedKey::Tab), Code::Tab),
+        K::Left => (Key::Named(NamedKey::ArrowLeft), Code::ArrowLeft),
+        K::Right => (Key::Named(NamedKey::ArrowRight), Code::ArrowRight),
+        K::Up => (Key::Named(NamedKey::ArrowUp), Code::ArrowUp),
+        K::Down => (Key::Named(NamedKey::ArrowDown), Code::ArrowDown),
+        K::Home => (Key::Named(NamedKey::Home), Code::Home),
+        K::End => (Key::Named(NamedKey::End), Code::End),
+        K::PgUp => (Key::Named(NamedKey::PageUp), Code::PageUp),
+        K::PgDn => (Key::Named(NamedKey::PageDown), Code::PageDown),
+        K::Space => (Key::Character(" ".into()), Code::Space),
+        K::F5 => (Key::Named(NamedKey::F5), Code::F5),
+        K::F6 => (Key::Named(NamedKey::F6), Code::F6),
+        K::Char(c) => (Key::Character(c.to_string()), char_code(*c)),
+    };
+    KeyboardEvent::new_without_event(if down { KeyState::Down } else { KeyState::Up }, key, code, Location::Standard, mods(m), false, false)
+}
+
+/// A typed character as a key press (Servo turns key presses into text).
+fn char_event(c: char, down: bool) -> KeyboardEvent {
+    KeyboardEvent::new_without_event(if down { KeyState::Down } else { KeyState::Up }, Key::Character(c.to_string()), char_code(c), Location::Standard, Modifiers::empty(), false, false)
+}
+
+fn char_code(c: char) -> Code {
+    const LETTERS: [Code; 26] = [
+        Code::KeyA,
+        Code::KeyB,
+        Code::KeyC,
+        Code::KeyD,
+        Code::KeyE,
+        Code::KeyF,
+        Code::KeyG,
+        Code::KeyH,
+        Code::KeyI,
+        Code::KeyJ,
+        Code::KeyK,
+        Code::KeyL,
+        Code::KeyM,
+        Code::KeyN,
+        Code::KeyO,
+        Code::KeyP,
+        Code::KeyQ,
+        Code::KeyR,
+        Code::KeyS,
+        Code::KeyT,
+        Code::KeyU,
+        Code::KeyV,
+        Code::KeyW,
+        Code::KeyX,
+        Code::KeyY,
+        Code::KeyZ,
+    ];
+    const DIGITS: [Code; 10] = [Code::Digit0, Code::Digit1, Code::Digit2, Code::Digit3, Code::Digit4, Code::Digit5, Code::Digit6, Code::Digit7, Code::Digit8, Code::Digit9];
+    let l = c.to_ascii_lowercase();
+    match l {
+        'a'..='z' => LETTERS[(l as u8 - b'a') as usize],
+        '0'..='9' => DIGITS[(l as u8 - b'0') as usize],
+        ' ' => Code::Space,
+        _ => Code::Unidentified,
     }
 }

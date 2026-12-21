@@ -353,6 +353,15 @@ pub enum CursorKind {
     Grab,
 }
 
+/// The Library rail, like Arc's: icon, label, page.
+pub const LIB_SECTIONS: [(crate::icons::Icon, &str, &str); 5] = [
+    (crate::icons::Icon::Image, "Media", "drift://library/media"),
+    (crate::icons::Icon::Download, "Downloads", "drift://library/downloads"),
+    (crate::icons::Icon::Space, "Spaces", "drift://library/spaces"),
+    (crate::icons::Icon::Boost, "Boosts", "drift://library/boosts"),
+    (crate::icons::Icon::Archive, "Archived Tabs", "drift://library/archive"),
+];
+
 /// (key, name, query prefix)
 pub const SEARCH_ENGINES: &[(&str, &str, &str)] = &[
     ("duckduckgo", "DuckDuckGo", "https://html.duckduckgo.com/html/?q="),
@@ -667,6 +676,9 @@ pub enum Hit {
     Space(usize),
     AddSpace,
     Library,
+    /// A section of the Library rail (see LIB_SECTIONS), and its back arrow.
+    LibItem(usize),
+    LibBack,
     SpaceTitle,
     SidebarEdge,
     DragArea,
@@ -744,6 +756,10 @@ pub struct Browser {
     pub sidebar_w: f32,
     pub sidebar_visible: bool,
     pub sidebar_reveal: f32,
+    /// The sidebar shows the Library rail: which section is open, and the tab that
+    /// was active before the Library opened.
+    pub library: Option<usize>,
+    pub lib_prev: Option<TabId>,
     pub sidebar_scroll: f32,
     pub next_id: u64,
     pub cmd: Option<CmdBar>,
@@ -814,6 +830,15 @@ pub struct Browser {
     pub web_cmds: Vec<(u64, crate::webtab::WebCmd)>,
     /// Where web views go this frame, filled while painting.
     pub web_slots: Vec<crate::webtab::WebSlot>,
+    /// The latest picture of each web page (device pixels), from Servo.
+    pub web_frames: std::collections::HashMap<u64, std::sync::Arc<Pixmap>>,
+    /// The web page that has the keyboard.
+    pub web_focus: Option<u64>,
+    /// The web page a mouse button went down in (it gets the release too).
+    pub web_press: Option<u64>,
+    /// What the web page under the mouse asks for: the pointer and the link.
+    pub web_cursor: CursorKind,
+    pub web_hover: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -854,6 +879,8 @@ impl Browser {
             sidebar_w: 248.0,
             sidebar_visible: true,
             sidebar_reveal: 0.0,
+            library: None,
+            lib_prev: None,
             sidebar_scroll: 0.0,
             next_id: 100,
             cmd: None,
@@ -913,6 +940,11 @@ impl Browser {
             web_engine: false,
             web_cmds: vec![],
             web_slots: vec![],
+            web_frames: Default::default(),
+            web_focus: None,
+            web_press: None,
+            web_cursor: CursorKind::Default,
+            web_hover: None,
         };
         if !b.load_state() {
             b.first_run();
@@ -1331,13 +1363,14 @@ impl Browser {
     }
 
     pub fn start_load(&mut self, page: &mut Page, url: Url, method: &str, body: Option<Vec<u8>>, jar: Jar) {
+        let prev = page.url.to_string();
         page.load_id += 1;
         page.loading = true;
         page.progress = 0.15;
         page.url = url.clone();
         page.boost = self.boost_for(&url.host);
         page.find.clear();
-        if self.web_load(page, &url) {
+        if self.web_load(page, &url, &prev) {
             return;
         }
         let (vw, _) = self.view_size();

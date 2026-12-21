@@ -1,6 +1,6 @@
 // No console window behind Drift on Windows (debug builds keep it, for logs).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! Drift — an Arc-inspired browser based on the system's WebView.
+//! Drift — an Arc-inspired browser. Web pages are drawn by Servo.
 mod app;
 mod boostedit;
 mod errpages;
@@ -32,7 +32,7 @@ use browser::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const HELP: &str = "Drift — an Arc-inspired browser based on the system's WebView
+const HELP: &str = "Drift — an Arc-inspired browser (web pages by Servo)
 
 USAGE:
   drift [URL]                 Open Drift (optionally with a URL in a new tab)

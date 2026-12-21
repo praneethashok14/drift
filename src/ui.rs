@@ -73,12 +73,6 @@ impl Browser {
                 cv.stops_rect(off + 6.0, 6.0, self.sidebar_w, self.h - 12.0, 12.0, &th.stops[..th.nstops as usize]);
                 cv.grain(&tile, off + 6.0, 6.0, self.sidebar_w, self.h - 12.0, 12.0, grain);
                 self.paint_sidebar(&mut cv, &th, off + 6.0, true);
-                // web views are native windows drawn over everything: cut the floating
-                // sidebar out of them (the page itself keeps its size)
-                let edge = off + 6.0 + self.sidebar_w + 2.0;
-                for s in self.web_slots.iter_mut().filter(|s| s.win.is_none() && s.r.x < edge) {
-                    s.cut = (edge - s.r.x).min(s.r.w);
-                }
             }
         }
         if self.boost_panel {
@@ -182,6 +176,7 @@ impl Browser {
                 self.fish_at = Some((id, r));
                 cv.blit_rounded(pm, r.x, r.y, 10.0);
             } else if let Some(pm) = pm_slot.as_mut() {
+                let frame = self.tab(id).and_then(|t| t.page.as_ref()).filter(|p| p.web).and_then(|p| self.web_frames.get(&p.id).cloned());
                 if let Some(t) = self.tab_mut(id) {
                     if let Some(p) = &mut t.page {
                         p.ensure_layout(r.w, r.h, &fonts);
@@ -192,8 +187,11 @@ impl Browser {
                         p.paint(&mut pcv, r.h, if mouse_in { hover_link.as_deref() } else { None });
                         if p.web {
                             pcv.clear(Color::WHITE);
+                            if let Some(f) = &frame {
+                                pcv.blit(f, 0.0, 0.0, 1.0);
+                            }
                         }
-                        if p.layout.is_none() {
+                        if p.layout.is_none() && !p.web {
                             pcv.clear(Color::WHITE);
                         }
                         // scrollbar
@@ -215,13 +213,7 @@ impl Browser {
             if pi == 0 { self.page_pm = pm_slot } else { self.page_pm2 = pm_slot }
             let info = self.tab(id).and_then(|t| t.page.as_ref()).and_then(Browser::web_info);
             if info.is_some() && self.peek.is_none() {
-                // the find bar sits above the web view rather than under it
-                let mut wr = r;
-                if focused && self.find.is_some() {
-                    wr.y += 60.0;
-                    wr.h = (wr.h - 60.0).max(0.0);
-                }
-                self.web_slot(None, info, wr);
+                self.web_slot(None, info, r);
             }
             if split && focused {
                 cv.stroke_rrect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, 12.0, 2.0, th.accent);
@@ -411,6 +403,14 @@ impl Browser {
         self.icon_button(cv, Icon::Back, x0 + sw - 84.0, top + 20.0, Hit::Back, th, can_back);
         self.icon_button(cv, Icon::Forward, x0 + sw - 58.0, top + 20.0, Hit::Fwd, th, can_fwd);
         self.icon_button(cv, if loading { Icon::Stop } else { Icon::Reload }, x0 + sw - 32.0, top + 20.0, Hit::Reload, th, true);
+
+        if self.library.is_some() {
+            self.paint_library_rail(cv, th, x0, top, h, sw);
+            if !floating {
+                self.hits.push((R::new(sw - 4.0, 40.0, 8.0, self.h - 90.0), Hit::SidebarEdge));
+            }
+            return;
+        }
 
         // URL pill
         let pr = R::new(x0 + 10.0, top + 44.0, sw - 20.0, 36.0);
@@ -641,6 +641,91 @@ impl Browser {
         if !floating {
             self.hits.push((R::new(sw - 4.0, 40.0, 8.0, self.h - 90.0), Hit::SidebarEdge));
         }
+    }
+
+    /// The Library in the sidebar, like Arc's: a column of sections with a back arrow.
+    fn paint_library_rail(&mut self, cv: &mut Canvas, th: &Theme, x0: f32, top: f32, h: f32, sw: f32) {
+        let (mx, my) = self.mouse;
+        let sel = self.library.unwrap_or(0);
+        let item_h = 74.0;
+        let n = LIB_SECTIONS.len();
+        // centred in the space between the toolbar and the bottom bar
+        let avail = h - 50.0 - 56.0;
+        let y0 = top + 50.0 + ((avail - item_h * n as f32) / 2.0).max(0.0).min(40.0);
+        for (i, (icon, label, _)) in LIB_SECTIONS.iter().enumerate() {
+            let r = R::new(x0 + 12.0, y0 + i as f32 * item_h, sw - 24.0, item_h - 6.0);
+            let hov = r.contains(mx, my);
+            if i == sel {
+                cv.shadow(r.x, r.y, r.w, r.h, 12.0, 6.0, black(18));
+                cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, if th.dark { white(40) } else { white(200) });
+            } else if hov {
+                cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, th.hover);
+            }
+            let c = if i == sel { th.text } else { th.text.with_alpha(0.8) };
+            icons::draw(cv, *icon, r.x + r.w / 2.0, r.y + 25.0, 20.0, c);
+            let tw = self.fonts.measure(UI_MEDIUM, 11.5, label);
+            cv.text_mid(r.x + (r.w - tw) / 2.0, r.y + 42.0, 18.0, label, UI_MEDIUM, 11.5, c);
+            self.hits.push((r, Hit::LibItem(i)));
+        }
+        let by = top + h - 46.0;
+        self.icon_button(cv, Icon::Back, x0 + 24.0, by + 22.0, Hit::LibBack, th, true);
+        self.icon_button(cv, Icon::Library, x0 + sw - 24.0, by + 22.0, Hit::LibBack, th, true);
+    }
+
+    /// Opens the Library in the sidebar (or closes it).
+    pub fn toggle_library(&mut self) {
+        if self.library.is_some() {
+            self.close_library();
+        } else {
+            self.lib_prev = self.active_id();
+            self.library_section(4);
+        }
+    }
+
+    /// Shows Library section `i` in the page pane.
+    pub fn library_section(&mut self, i: usize) {
+        self.library = Some(i);
+        let url = LIB_SECTIONS[i].2;
+        // one Library tab, reused for every section
+        let existing = self.visible_tabs().into_iter().find(|&id| self.tab(id).map(|t| t.url.starts_with("drift://library")).unwrap_or(false));
+        match existing {
+            Some(id) => {
+                self.activate(id);
+                if let Some(u) = Url::parse(url) {
+                    self.navigate(id, u, "GET", None);
+                }
+                if let Some(t) = self.tab_mut(id) {
+                    t.back.clear();
+                }
+            }
+            None => {
+                self.new_tab(url);
+            }
+        }
+    }
+
+    /// Back to the tabs: the Library tab goes away and the earlier tab returns.
+    pub fn close_library(&mut self) {
+        self.library = None;
+        let lib = self.visible_tabs().into_iter().find(|&id| self.tab(id).map(|t| t.url.starts_with("drift://library")).unwrap_or(false));
+        if let Some(id) = lib {
+            let sp = self.space_mut();
+            sp.today.retain(|t| t.id != id);
+            if sp.active == Some(id) {
+                sp.active = None;
+            }
+        }
+        if let Some(p) = self.lib_prev.take() {
+            if self.tab(p).is_some() {
+                self.activate(p);
+            }
+        }
+        if self.space().active.is_none() {
+            if let Some(t) = self.space().today.first().map(|t| t.id) {
+                self.activate(t);
+            }
+        }
+        self.dirty_state = true;
     }
 
     fn split_icon_needed(&self) -> bool {
@@ -915,6 +1000,9 @@ impl Browser {
             p.paint(&mut pcv, h, hover_link.as_deref());
             if p.web {
                 pcv.clear(Color::WHITE);
+                if let Some(f) = self.web_frames.get(&p.id) {
+                    pcv.blit(f, 0.0, 0.0, 1.0);
+                }
             }
             title = if p.title.is_empty() { p.url.host.clone() } else { p.title.clone() };
             loading = p.loading;
@@ -1148,6 +1236,7 @@ impl Browser {
     }
 
     pub fn handle(&mut self, ev: Ev) -> bool {
+        self.web_route(&ev);
         match ev {
             Ev::Move(x, y) => self.on_move(x, y),
             Ev::Down(b, x, y) => self.on_down(b, x, y),
@@ -1169,6 +1258,50 @@ impl Browser {
             }
         }
         true
+    }
+
+    /// Mouse input over a web page goes to the page too; a press there gives it the
+    /// keyboard, a press anywhere else takes the keyboard back.
+    fn web_route(&mut self, ev: &Ev) {
+        use crate::webtab::WebInput;
+        match *ev {
+            Ev::Move(x, y) => {
+                if let Some(pid) = self.web_press.or_else(|| self.web_at(x, y)) {
+                    self.web_input(pid, WebInput::Move(x, y));
+                }
+            }
+            Ev::Down(b, x, y) => match self.web_at(x, y) {
+                Some(pid) => {
+                    self.web_input(pid, WebInput::Down(b, x, y));
+                    self.web_press = Some(pid);
+                    self.web_focus = Some(pid);
+                }
+                None => self.web_focus = None,
+            },
+            Ev::Up(b, x, y) => {
+                if let Some(pid) = self.web_press.take() {
+                    self.web_input(pid, WebInput::Up(b, x, y));
+                }
+            }
+            Ev::Wheel(dx, dy) => {
+                let (x, y) = self.mouse;
+                if let Some(pid) = self.web_at(x, y) {
+                    let m = self.mods;
+                    self.web_input(pid, WebInput::Wheel(dx, dy, x, y, m));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The web page that typing goes to: the focused one, while it's on screen.
+    fn web_key_target(&self) -> Option<u64> {
+        let pid = self.web_focus?;
+        let shown = match &self.peek {
+            Some(pk) => pk.page.id == pid,
+            None => self.space().split.map(|s| [s.a, s.b]).unwrap_or([self.space().active.unwrap_or(0); 2]).iter().any(|&t| self.tab(t).and_then(|t| t.page.as_ref()).map(|p| p.id) == Some(pid)),
+        };
+        shown.then_some(pid)
     }
 
     fn on_move(&mut self, x: f32, y: f32) {
@@ -1230,6 +1363,11 @@ impl Browser {
         self.hover = self.hit_at(x, y);
         self.cursor = CursorKind::Default;
         self.hover_link = None;
+        if self.web_at(x, y).is_some() {
+            self.hover_link = self.web_hover.clone();
+            self.cursor = self.web_cursor;
+            return;
+        }
         self.zap_hover = None;
         if let Some(dir) = self.resize_dir(x, y) {
             let _ = dir;
@@ -1436,7 +1574,9 @@ impl Browser {
             Hit::Clear => self.run_cmd(Cmd::ClearToday),
             Hit::Space(i) => self.switch_space(i),
             Hit::AddSpace => self.new_space(),
-            Hit::Library => self.open_internal("drift://library"),
+            Hit::Library => self.toggle_library(),
+            Hit::LibItem(i) => self.library_section(i),
+            Hit::LibBack => self.close_library(),
             Hit::SpaceTitle => {
                 if dbl {
                     self.run_cmd(Cmd::RenameSpace);
@@ -1926,6 +2066,10 @@ impl Browser {
             self.update_find();
             return;
         }
+        if let Some(pid) = self.web_key_target() {
+            self.web_input(pid, crate::webtab::WebInput::Text(t.to_string()));
+            return;
+        }
         // page input
         if let Some(p) = self.active_page_mut() {
             if let Some(n) = p.form.focused {
@@ -1956,9 +2100,9 @@ impl Browser {
         let (_, vh) = self.view_size();
         if let Some(p) = self.active_page_mut() {
             if p.web {
-                let js = crate::webtab::find_js(&q);
+                p.find_idx = 0;
                 let id = p.id;
-                self.web_cmds.push((id, crate::webtab::WebCmd::Eval(js)));
+                self.web_cmds.push((id, crate::webtab::WebCmd::Find(q, 0)));
                 return;
             }
             p.refine_find(&fonts, &q);
@@ -1975,22 +2119,26 @@ impl Browser {
             if n > 0 {
                 p.find_idx = ((p.find_idx as i32 + d).rem_euclid(n as i32)) as usize;
                 if p.web {
-                    web = Some(p.id);
+                    web = Some((p.id, p.find_idx));
                 } else {
                     p.scroll_to_find(vh);
                 }
             }
         }
-        if let Some(id) = web {
-            let js = format!("window.find({}, false, {}, true)", serde_json::to_string(&q).unwrap_or_default(), d < 0);
-            self.web_cmds.push((id, crate::webtab::WebCmd::Eval(js)));
+        if let Some((id, i)) = web {
+            self.web_cmds.push((id, crate::webtab::WebCmd::Find(q, i)));
         }
     }
 
     fn close_find(&mut self) {
         self.find = None;
+        let mut web = None;
         if let Some(p) = self.active_page_mut() {
             p.find.clear();
+            web = p.web.then_some(p.id);
+        }
+        if let Some(id) = web {
+            self.web_cmds.push((id, crate::webtab::WebCmd::Eval("document.getElementById('__drift_find')?.remove()".into())));
         }
     }
 
@@ -2119,6 +2267,18 @@ impl Browser {
                         return true;
                     }
                 }
+            }
+        }
+        // a web page with the keyboard gets plain keys and its editing shortcuts
+        if let Some(pid) = self.web_key_target() {
+            let editing = matches!(k, K::Char('c') | K::Char('v') | K::Char('x') | K::Char('a') | K::Char('z') | K::Char('y') | K::Back | K::Del | K::Left | K::Right | K::Home | K::End);
+            if !m.alt && !matches!(k, K::F5 | K::F6) && (!m.primary() || editing) {
+                // a space comes again as typed text
+                if *k != K::Space || m.primary() {
+                    self.web_input(pid, crate::webtab::WebInput::Key(k.clone(), m, true));
+                    self.web_input(pid, crate::webtab::WebInput::Key(k.clone(), m, false));
+                }
+                return true;
             }
         }
         // focused page input
@@ -2617,7 +2777,7 @@ impl Browser {
                 self.find = Some(LineEdit::new(self.find.as_ref().map(|f| f.text.as_str()).unwrap_or("")));
                 self.update_find();
             }
-            Cmd::Library => self.open_internal("drift://library"),
+            Cmd::Library => self.toggle_library(),
             Cmd::NewFolder => {
                 let fid = self.id();
                 self.space_mut().pinned.insert(0, Entry::Folder(Folder { id: fid, name: "New Folder".into(), open: true, tabs: vec![] }));
@@ -2688,6 +2848,8 @@ impl Browser {
         }
         let tile = self.grain_tile.clone().unwrap();
         let t_now = self.started.elapsed().as_secs_f32();
+        let frame = self.little.iter().find(|l| l.wid == wid).and_then(|l| self.web_frames.get(&l.page.id).cloned());
+        let web_hover = self.web_hover.clone();
         let Some(l) = self.little.iter_mut().find(|l| l.wid == wid) else { return };
         l.hits.clear();
         let (w, h) = (l.w, l.h);
@@ -2786,6 +2948,10 @@ impl Browser {
             l.page.paint(&mut pcv, pr.h, l.hover_link.as_deref());
             if l.page.web {
                 pcv.clear(Color::WHITE);
+                if let Some(f) = &frame {
+                    pcv.blit(f, 0.0, 0.0, 1.0);
+                }
+                l.hover_link = web_hover;
             }
         }
         cv.shadow(pr.x, pr.y, pr.w, pr.h, 10.0, 10.0, black(35));
@@ -2859,6 +3025,58 @@ impl Browser {
                 _ => return None,
             })
         };
+        // a web page in Little Drift gets the mouse over it, and the keyboard unless the
+        // address is being edited
+        if self.little[idx].page.web {
+            use crate::webtab::WebInput;
+            let pid = self.little[idx].page.id;
+            let editing = self.little[idx].edit.is_some();
+            match &ev {
+                Ev::Move(x, y) if pr.contains(*x, *y) || self.web_press == Some(pid) => {
+                    self.little[idx].mouse = (*x, *y);
+                    self.web_input(pid, WebInput::Move(*x, *y));
+                    self.little[idx].hover_link = self.web_hover.clone();
+                    self.cursor = self.web_cursor;
+                    return;
+                }
+                Ev::Down(b, x, y) if pr.contains(*x, *y) => {
+                    self.web_input(pid, WebInput::Down(*b, *x, *y));
+                    self.web_press = Some(pid);
+                    if !self.little[idx].page.url.to_string().starts_with("drift://little") {
+                        self.little[idx].edit = None;
+                    }
+                    return;
+                }
+                Ev::Up(b, x, y) if self.web_press == Some(pid) => {
+                    self.web_press = None;
+                    self.web_input(pid, WebInput::Up(*b, *x, *y));
+                    return;
+                }
+                Ev::Wheel(dx, dy) => {
+                    let (x, y) = self.little[idx].mouse;
+                    if pr.contains(x, y) {
+                        let m = self.mods;
+                        self.web_input(pid, WebInput::Wheel(*dx, *dy, x, y, m));
+                        return;
+                    }
+                }
+                Ev::Key(k, m) if !editing => {
+                    let edit_key = matches!(k, K::Char('c') | K::Char('v') | K::Char('x') | K::Char('a') | K::Char('z') | K::Char('y') | K::Back | K::Del | K::Left | K::Right | K::Home | K::End);
+                    if !m.alt && (!m.primary() || edit_key) {
+                        if *k != K::Space || m.primary() {
+                            self.web_input(pid, WebInput::Key(k.clone(), *m, true));
+                            self.web_input(pid, WebInput::Key(k.clone(), *m, false));
+                        }
+                        return;
+                    }
+                }
+                Ev::Text(t) if !editing => {
+                    self.web_input(pid, WebInput::Text(t.clone()));
+                    return;
+                }
+                _ => {}
+            }
+        }
         match ev {
             Ev::Move(x, y) => {
                 let l = &mut self.little[idx];

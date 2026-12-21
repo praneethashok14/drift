@@ -7,7 +7,7 @@ pub enum Icon {
     Back, Forward, Reload, Stop, Sidebar, Plus, Close, Folder, FolderOpen, ChevronRight, ChevronDown, Library, Split,
     Star, Pin, Archive, Zap, Boost, Moon, Search, Globe, Link, Copy, Camera, Little, Expand, Command, Palette, Trash,
     Text, Reader, ZoomIn, ZoomOut, Clock, Download, Keyboard, Info, Route, Edit, Duplicate, Space, ArrowDown,
-    Bell, Cog, Sliders, Clipboard, Network, Popup, Lock, Unlock, Download2,
+    Bell, Cog, Sliders, Clipboard, Network, Popup, Lock, Unlock, Download2, Image,
 }
 
 pub fn draw(cv: &mut Canvas, icon: Icon, cx: f32, cy: f32, s: f32, c: Color) {
@@ -62,9 +62,24 @@ pub fn draw(cv: &mut Canvas, icon: Icon, cx: f32, cy: f32, s: f32, c: Color) {
             cv.polyline(&[p(-0.45, 0.15), p(0.0, 0.6), p(0.45, 0.15)], w, c);
         }
         Icon::Library => {
-            cv.stroke_rrect(cx - h * 0.8, cy - h * 0.7, h * 0.45, h * 1.4, 1.0, w, c);
-            cv.stroke_rrect(cx - h * 0.2, cy - h * 0.7, h * 0.45, h * 1.4, 1.0, w, c);
-            cv.polyline(&[p(0.45, -0.6), p(0.85, -0.7), p(1.0, 0.65), p(0.6, 0.75), p(0.45, -0.6)], w, c);
+            // a tray with a star tipping out of it
+            let (sn, cs) = (-0.3f32).sin_cos();
+            let (scx, scy) = (cx + h * 0.05, cy - h * 0.3);
+            let mut star = vec![];
+            for i in 0..=10 {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                let r = if i % 2 == 0 { h * 0.56 } else { h * 0.24 };
+                let (x, y) = (a.cos() * r, a.sin() * r);
+                star.push((scx + x * cs - y * sn, scy + x * sn + y * cs));
+            }
+            cv.polyline(&star, w, c);
+            cv.polyline(&[p(-0.85, 0.05), p(-0.85, 0.75), p(0.85, 0.75), p(0.85, 0.05)], w, c);
+            cv.polyline(&[p(-0.85, 0.05), p(-0.42, 0.05), p(-0.24, 0.28), p(0.24, 0.28), p(0.42, 0.05), p(0.85, 0.05)], w, c);
+        }
+        Icon::Image => {
+            cv.stroke_rrect(cx - h * 0.85, cy - h * 0.7, h * 1.7, h * 1.4, h * 0.25, w, c);
+            cv.stroke_circle(cx + h * 0.35, cy - h * 0.25, h * 0.16, w, c);
+            cv.polyline(&[p(-0.85, 0.55), p(-0.3, 0.0), p(0.15, 0.4), p(0.4, 0.2), p(0.85, 0.6)], w, c);
         }
         Icon::Split => {
             cv.stroke_rrect(cx - h * 0.9, cy - h * 0.7, h * 1.8, h * 1.4, h * 0.25, w, c);

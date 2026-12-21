@@ -1,7 +1,6 @@
-//! Web pages through the system web engine (WebKit on macOS and Linux, WebView2 on
-//! Windows). Drift keeps its tabs, history, Spaces and UI; for http(s) pages it asks the
-//! app to put a native web view where it would have painted the page, and the web view
-//! reports back what happens in it.
+//! Web pages through Servo. Drift keeps its tabs, history, Spaces and UI; for http(s)
+//! pages it records where each page goes (a slot), the app renders the page there with
+//! Servo (see webhost.rs), and Servo reports back what happens in it.
 
 use crate::browser::*;
 use crate::engine::layout::R;
@@ -16,21 +15,38 @@ pub enum WebCmd {
     Reload,
     Zoom(f64),
     Eval(String),
+    /// Find in page: the text and which match to show.
+    Find(String, usize),
+    Input(WebInput),
+}
+
+/// Mouse and keyboard input for a page; positions in logical px of its window.
+#[derive(Debug, Clone)]
+pub enum WebInput {
+    Move(f32, f32),
+    Down(Btn, f32, f32),
+    Up(Btn, f32, f32),
+    /// dx, dy (Drift's sign: positive = towards the top), at x, y
+    Wheel(f32, f32, f32, f32, Mods),
+    Leave,
+    Key(K, Mods, bool),
+    Text(String),
 }
 
 /// What a web view reports.
 #[derive(Debug, Clone)]
 pub enum WebEvt {
     Started(String),
+    /// The page's address changed (a link, a redirect, history.pushState).
+    Url(String),
+    /// The link under the mouse.
+    Status(Option<String>),
+    Cursor(CursorKind),
     Finished(String),
     Title(String),
     /// target=_blank and window.open
     NewWindow(String),
-    /// A Drift shortcut pressed while the page had the keyboard.
-    Key(K, Mods),
     Icon(String),
-    /// Typing that belongs to Drift (the find bar) while the page has the keyboard.
-    Text(String),
     /// Find in page: how many matches.
     Found(usize),
     /// The page couldn't load (no connection, DNS, refused): url, reason.
@@ -47,19 +63,35 @@ pub struct WebSlot {
     pub r: R,
     pub url: String,
     pub profile: u64,
-    /// How much of the view's left side is covered by Drift (the floating sidebar).
-    pub cut: f32,
 }
 
-/// Find-in-page for a web view: counts matches, selects the first and reports the count.
-pub fn find_js(q: &str) -> String {
+/// Find-in-page for a web view: counts matches, marks match `idx`, scrolls to it and
+/// returns the count.
+pub fn find_js(q: &str, idx: usize) -> String {
     let q = serde_json::to_string(q).unwrap_or_else(|_| "\"\"".into());
     format!(
-        "(() => {{ const q = {q}; const sel = getSelection(); sel.removeAllRanges(); let n = 0; \
-         if (q) {{ const t = (document.body ? document.body.innerText : '').toLowerCase(), ql = q.toLowerCase(); \
-         for (let i = t.indexOf(ql); i !== -1; i = t.indexOf(ql, i + ql.length)) n++; \
-         if (document.body) sel.collapse(document.body, 0); if (n) window.find(q, false, false, true); }} \
-         try {{ window.ipc.postMessage(JSON.stringify({{ t: 'find', n }})); }} catch (_) {{}} }})()"
+        r#"(() => {{
+  const q = {q}.toLowerCase(); const want = {idx};
+  let mark = document.getElementById('__drift_find');
+  if (mark) mark.remove();
+  if (!q || !document.body) return 0;
+  const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let n = 0, hit = null;
+  for (let t = tw.nextNode(); t; t = tw.nextNode()) {{
+    const p = t.parentElement; if (!p || p.closest('script,style,noscript')) continue;
+    const s = t.data.toLowerCase();
+    for (let i = s.indexOf(q); i !== -1; i = s.indexOf(q, i + q.length)) {{ if (n === want) hit = [t, i]; n++; }}
+  }}
+  if (hit) {{
+    const r = document.createRange(); r.setStart(hit[0], hit[1]); r.setEnd(hit[0], hit[1] + q.length);
+    let b = r.getBoundingClientRect();
+    if (b.top < 80 || b.bottom > innerHeight - 40) {{ scrollBy(0, b.top - innerHeight / 3); b = r.getBoundingClientRect(); }}
+    mark = document.createElement('div'); mark.id = '__drift_find';
+    mark.style.cssText = `position:absolute;left:${{b.left + scrollX - 2}}px;top:${{b.top + scrollY - 1}}px;width:${{b.width + 4}}px;height:${{b.height + 2}}px;background:rgba(255,200,0,.45);border-radius:3px;pointer-events:none;z-index:2147483647`;
+    document.documentElement.appendChild(mark);
+  }}
+  return n;
+}})()"#
     )
 }
 
@@ -70,12 +102,13 @@ pub fn is_web_url(url: &Url) -> bool {
 impl Browser {
     /// Hands an http(s) load to the page's web view. Returns false for pages Drift's own
     /// engine draws (drift://, error pages, Fishing, or when the web engine is off).
-    pub fn web_load(&mut self, page: &mut Page, url: &Url) -> bool {
+    /// `prev` is the address the page showed before this load (the same one: a reload).
+    pub fn web_load(&mut self, page: &mut Page, url: &Url, prev: &str) -> bool {
         if !self.web_engine || !is_web_url(url) {
             page.web = false;
             return false;
         }
-        let same = page.web && page.url.to_string() == url.to_string() && page.doc.is_none();
+        let same = page.web && prev == url.to_string() && page.doc.is_none();
         page.web = true;
         page.web_expect = true;
         page.doc = None;
@@ -143,25 +176,25 @@ impl Browser {
         v
     }
 
-    /// True while something Drift draws sits over the page panes of the main window.
-    pub fn web_covered(&self) -> bool {
-        self.setup.is_some()
-            || self.cmd.is_some()
-            || self.menu.is_some()
-            || self.rename.is_some()
-            || self.theme_picker
-            || self.boost_panel
-            || self.boost_editor.is_some()
-            || self.site_panel
-            || self.select_popup.is_some()
-            || !self.perm_prompts.is_empty()
+    /// The web page under (x, y) in the main window, if nothing of Drift's is on top.
+    pub fn web_at(&self, x: f32, y: f32) -> Option<u64> {
+        let top = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone());
+        if !matches!(top, Some(Hit::Page) | Some(Hit::Pane(_))) {
+            return None;
+        }
+        self.web_slots.iter().rev().find(|s| s.win.is_none() && s.r.contains(x, y)).map(|s| s.page)
+    }
+
+    /// Sends input to page `pid`.
+    pub fn web_input(&mut self, pid: u64, inp: WebInput) {
+        self.web_cmds.push((pid, WebCmd::Input(inp)));
     }
 
     /// Records where a web-view page goes this frame.
     pub fn web_slot(&mut self, win: Option<u64>, info: Option<(u64, String)>, r: R) {
         if let Some((page, url)) = info {
             let profile = self.space().id;
-            self.web_slots.push(WebSlot { win, page, r, url, profile, cut: 0.0 });
+            self.web_slots.push(WebSlot { win, page, r, url, profile });
         }
     }
 
@@ -173,18 +206,26 @@ impl Browser {
     /// Applies an event from page `pid`'s web view.
     pub fn web_event(&mut self, pid: u64, ev: WebEvt) {
         match ev {
-            WebEvt::Key(k, m) => {
-                self.handle(Ev::Key(k, m));
+            WebEvt::Status(s) => {
+                if self.web_at(self.mouse.0, self.mouse.1) == Some(pid) {
+                    self.hover_link = s.clone();
+                }
+                self.web_hover = s;
                 return;
             }
-            WebEvt::Text(s) => {
-                self.handle(Ev::Text(s));
+            WebEvt::Cursor(c) => {
+                if self.web_at(self.mouse.0, self.mouse.1) == Some(pid) {
+                    self.cursor = c;
+                }
+                self.web_cursor = c;
                 return;
             }
             WebEvt::Found(n) => {
                 if let Some(p) = self.active_page_mut().filter(|p| p.id == pid) {
                     p.find = vec![R::default(); n];
-                    p.find_idx = 0;
+                    if p.find_idx >= n {
+                        p.find_idx = 0;
+                    }
                 }
                 return;
             }
@@ -318,22 +359,24 @@ impl Browser {
     /// user reached inside the page (a link, a form), so the caller can record history.
     fn web_apply(p: &mut Page, ev: &WebEvt, mut navigated: impl FnMut(&str)) {
         match ev {
-            WebEvt::Started(u) => {
+            WebEvt::Started(_) => {
+                p.loading = true;
+                p.progress = 0.3;
+            }
+            WebEvt::Url(u) => {
                 if std::mem::take(&mut p.web_expect) {
                     // the load Drift itself asked for (or its redirect)
                 } else {
                     navigated(u);
+                    p.title.clear();
                 }
                 if let Some(url) = Url::parse(u) {
                     p.url = url;
                 }
-                p.loading = true;
-                p.progress = 0.3;
-                p.title.clear();
             }
             WebEvt::Finished(u) => {
                 p.web_expect = false;
-                if let Some(url) = Url::parse(u) {
+                if let Some(url) = Url::parse(u).filter(|_| !u.is_empty()) {
                     p.url = url;
                 }
                 p.loading = false;

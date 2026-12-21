@@ -56,7 +56,17 @@ pub fn page(b: &Browser, url: &Url) -> String {
     let name = name(url);
     match name.as_str() {
         "welcome" | "" | "newtab" => crate::platform::keys(&welcome()),
-        "library" | "history" | "archive" | "downloads" => library(b),
+        "library" => match raw.trim_start_matches("drift://library").trim_start_matches('/').split(['?', '#']).next().unwrap_or("") {
+            "media" => lib_media(b),
+            "downloads" => lib_downloads(b),
+            "spaces" => lib_spaces(b),
+            "boosts" => lib_boosts(b),
+            "archive" => lib_archive(b),
+            _ => library(b),
+        },
+        "history" => library(b),
+        "archive" => lib_archive(b),
+        "downloads" => lib_downloads(b),
         "shortcuts" => crate::platform::keys(&shortcuts()),
         "about" => about(),
         "little" => crate::platform::keys(&little()),
@@ -93,7 +103,7 @@ fn welcome() -> String {
         ("Library", "Archived tabs, history, downloads and captures in one place. <kbd>Ctrl</kbd>+<kbd>Y</kbd>."),
         ("Air Traffic Control", "Tell a site to always open in a specific Space from the Command Bar."),
     ];
-    let mut html = String::from("<span class=\"pill\">Drift 1 · based on the system's WebView</span><h1 style=\"margin-top:14px\">Welcome to Drift</h1><p class=\"lead\">A calmer browser, inspired by Arc — based on the system's WebView, with everything around the page built for Drift.</p><div class=\"grid\">");
+    let mut html = String::from("<span class=\"pill\">Drift 1 · web pages by Servo</span><h1 style=\"margin-top:14px\">Welcome to Drift</h1><p class=\"lead\">A calmer browser, inspired by Arc. Web pages are drawn by Servo, an independent engine written in Rust; everything around them is built for Drift.</p><div class=\"grid\">");
     for (t, d) in cards {
         html.push_str(&format!("<div class=\"card\"><h3>{t}</h3><p>{d}</p></div>"));
     }
@@ -112,6 +122,192 @@ fn ago(t: u64) -> String {
     } else {
         format!("{} days ago", d / 86400)
     }
+}
+
+/// Extra styles for the Library sections.
+const LIB_CSS: &str = r#"<style>
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px }
+.tile { background: #fff; border: 1px solid #e8e6e0; border-radius: 14px; overflow: hidden }
+.tile img { display: block; width: 100%; height: 130px; object-fit: cover; background: #f1efea }
+.tile .c { padding: 8px 12px; font-size: 12.5px; color: #55545f }
+.sp { display: flex; align-items: center; gap: 14px; background: #fff; border: 1px solid #e8e6e0; border-radius: 14px; padding: 14px 16px; margin-bottom: 10px }
+.dot { width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0 }
+.sp .t { font-weight: 600 }
+.sp .u { color: #8b8a95; font-size: 12.5px }
+h2.day { font-size: 14px; color: #8b8a95; font-weight: 600; margin: 22px 0 8px }
+</style>"#;
+
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
+}
+
+fn is_media(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"].iter().any(|e| l.ends_with(e))
+}
+
+fn size_text(bytes: usize) -> String {
+    if bytes >= 1 << 20 {
+        format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64)
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// "Today", "Yesterday" or "N days ago", for grouping by day.
+fn day_label(t: u64) -> String {
+    let now = crate::state::now();
+    let days = now / 86400 - t / 86400;
+    match days {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        d if d < 7 => format!("{d} days ago"),
+        d if d < 60 => format!("{} weeks ago", d / 7),
+        d => format!("{} months ago", d / 30),
+    }
+}
+
+fn lib_media(b: &Browser) -> String {
+    let mut h = format!("{LIB_CSS}<h1>Media</h1><p class=\"lead\">Images and captures you've saved with Drift.</p>");
+    let media: Vec<_> = b.downloads.iter().filter(|d| is_media(&d.path)).collect();
+    if media.is_empty() {
+        h.push_str("<div class=\"list\"><div class=\"empty\">No media yet. Captures (Ctrl Shift 2) and downloaded images show up here.</div></div>");
+    } else {
+        h.push_str("<div class=\"tiles\">");
+        for d in media.iter().take(120) {
+            h.push_str(&format!(
+                "<a class=\"tile\" href=\"file://{p}\"><img src=\"file://{p}\" alt=\"\"><div class=\"c\">{n}<br><span class=\"muted\">{a}</span></div></a>",
+                p = esc(&d.path),
+                n = esc(&file_name(&d.path)),
+                a = ago(d.time)
+            ));
+        }
+        h.push_str("</div>");
+    }
+    shell("Media", &h)
+}
+
+fn lib_downloads(b: &Browser) -> String {
+    let mut h = format!("{LIB_CSS}<h1>Downloads</h1><p class=\"lead\">Saved to <code>{}</code>.</p>", esc(&crate::page::downloads_dir().to_string_lossy()));
+    if b.downloads.is_empty() {
+        h.push_str("<div class=\"list\"><div class=\"empty\">No downloads yet.</div></div>");
+    }
+    let mut day = String::new();
+    for d in b.downloads.iter().take(200) {
+        let dl = day_label(d.time);
+        if dl != day {
+            if !day.is_empty() {
+                h.push_str("</div>");
+            }
+            h.push_str(&format!("<h2 class=\"day\">{}</h2><div class=\"list\">", esc(&dl)));
+            day = dl;
+        }
+        h.push_str(&format!(
+            "<div class=\"item\"><div class=\"t\"><a href=\"file://{}\">{}</a></div><div class=\"u\">{} · {} · {}</div></div>",
+            esc(&d.path),
+            esc(&file_name(&d.path)),
+            size_text(d.bytes),
+            ago(d.time),
+            esc(&d.url)
+        ));
+    }
+    if !day.is_empty() {
+        h.push_str("</div>");
+    }
+    shell("Downloads", &h)
+}
+
+fn lib_spaces(b: &Browser) -> String {
+    let mut h = format!("{LIB_CSS}<h1>Spaces</h1><p class=\"lead\">Each Space has its own tabs, colours and profile.</p>");
+    for sp in &b.spaces {
+        let c = sp.colors();
+        let (a, z) = (c.stops[0], c.accent);
+        let pinned: usize = sp.pinned.iter().map(|e| match e {
+            crate::browser::Entry::Tab(_) => 1,
+            crate::browser::Entry::Folder(f) => f.tabs.len(),
+        }).sum();
+        h.push_str(&format!(
+            "<div class=\"sp\"><div class=\"dot\" style=\"background: linear-gradient(135deg, rgb({},{},{}), rgb({},{},{}))\"></div><div><div class=\"t\">{}</div><div class=\"u\">{} pinned · {} today{}</div></div></div>",
+            a.r, a.g, a.b, z.r, z.g, z.b,
+            esc(&sp.name),
+            pinned,
+            sp.today.len(),
+            if sp.dark { " · dark" } else { "" }
+        ));
+    }
+    h.push_str("<p class=\"muted\">Switch Spaces with the dots at the bottom of the sidebar, or Ctrl 1…9.</p>");
+    shell("Spaces", &h)
+}
+
+fn lib_boosts(b: &Browser) -> String {
+    let mut h = format!("{LIB_CSS}<h1>Boosts</h1><p class=\"lead\">Your changes to sites: colours, fonts, Zap, zoom and custom CSS.</p><div class=\"list\">");
+    let boosted: Vec<_> = b.boosts.iter().filter(|(_, v)| v.night || v.reader || v.font != 0 || !v.zaps.is_empty() || v.tint.is_some() || (v.zoom > 0.0 && v.zoom != 1.0)).collect();
+    if boosted.is_empty() {
+        h.push_str("<div class=\"empty\">No Boosts yet. Open the Boost panel from the address bar to make one.</div>");
+    }
+    for (host, v) in boosted {
+        let mut parts = vec![];
+        if v.night {
+            parts.push("Night".to_string())
+        }
+        if v.reader {
+            parts.push("Reader".to_string())
+        }
+        if v.tint.is_some() {
+            parts.push("Colour".to_string())
+        }
+        if v.font != 0 {
+            parts.push(["", "Sans", "Serif", "Mono"][v.font as usize % 4].to_string())
+        }
+        if !v.zaps.is_empty() {
+            parts.push(format!("{} zapped", v.zaps.len()))
+        }
+        if v.zoom > 0.0 && v.zoom != 1.0 {
+            parts.push(format!("{:.0}% zoom", v.zoom * 100.0))
+        }
+        h.push_str(&format!("<div class=\"item\"><div class=\"t\"><a href=\"https://{h}\">{h}</a></div><div class=\"u\">{}</div></div>", parts.join(" · "), h = esc(host)));
+    }
+    h.push_str("</div>");
+    shell("Boosts", &h)
+}
+
+fn lib_archive(b: &Browser) -> String {
+    let mut h = format!(
+        "{LIB_CSS}<h1>Archived Tabs</h1><p class=\"lead\">Tabs you closed, and Today tabs archived after {}.</p>",
+        match b.archive_hours {
+            12 => "12 hours".to_string(),
+            24 => "24 hours".into(),
+            168 => "7 days".into(),
+            x => format!("{} days", x / 24),
+        }
+    );
+    if b.archive.is_empty() {
+        h.push_str("<div class=\"list\"><div class=\"empty\">Nothing archived yet.</div></div>");
+    }
+    let mut day = String::new();
+    for a in b.archive.iter().take(300) {
+        let dl = day_label(a.time);
+        if dl != day {
+            if !day.is_empty() {
+                h.push_str("</div>");
+            }
+            h.push_str(&format!("<h2 class=\"day\">{}</h2><div class=\"list\">", esc(&dl)));
+            day = dl;
+        }
+        h.push_str(&format!(
+            "<div class=\"item\"><div class=\"t\"><a href=\"{}\">{}</a></div><div class=\"u\">{} · {}</div></div>",
+            esc(&a.url),
+            esc(if a.title.is_empty() { &a.url } else { &a.title }),
+            esc(&a.space),
+            esc(&a.url)
+        ));
+    }
+    if !day.is_empty() {
+        h.push_str("</div>");
+    }
+    shell("Archived Tabs", &h)
 }
 
 fn library(b: &Browser) -> String {
@@ -202,15 +398,15 @@ fn shortcuts() -> String {
 
 fn about() -> String {
     let h = format!(
-        r#"<span class="pill">Based on the system's WebView</span><h1 style="margin-top:14px">About Drift</h1>
-<p class="lead">Drift is an Arc-inspired browser based on the system's WebView. On this computer, web pages are shown by <b>{engine}</b>; everything around them is Drift.</p>
+        r#"<span class="pill">Web pages by Servo</span><h1 style="margin-top:14px">About Drift</h1>
+<p class="lead">Drift is an Arc-inspired browser. Web pages are drawn by <b>{engine}</b>, an independent web engine written in Rust; everything around them is Drift.</p>
 <div class="grid">
-<div class="card"><h3>Web pages</h3><p>Sites, sign-ins and captchas run in {engine}, the web view built into your system, kept up to date with it.</p></div>
+<div class="card"><h3>Web pages</h3><p>{engine} loads and draws each site, runs its JavaScript (with SpiderMonkey) and hands the picture to Drift, which shows it in the page pane.</p></div>
 <div class="card"><h3>Drift</h3><p>The sidebar, Spaces, Command Bar, Little Drift, Peek, Split View, Boosts, the setup walkthrough and these drift:// pages are Drift's own, written in Rust.</p></div>
 <div class="card"><h3>Boosts</h3><p>Night mode, Zap, fonts, colour tint, zoom and custom CSS are applied to each site's page as it loads.</p></div>
-<div class="card"><h3>Profiles</h3><p>Each Space keeps its own cookies and site data, in Drift's profile folder.</p></div>
+<div class="card"><h3>Profiles</h3><p>Web pages share one cookie store for now; Drift's own engine keeps cookies per Space.</p></div>
 <div class="card"><h3>Drift's own pages</h3><p>drift:// pages, the error and offline pages and Drift Fishing are drawn by Drift's own small HTML/CSS engine.</p></div>
-<div class="card"><h3>Platforms</h3><p>WebKit on macOS, WebKitGTK on Linux and WebView2 on Windows.</p></div>
+<div class="card"><h3>Platforms</h3><p>The same engine on Linux, macOS and Windows: no Chromium and no system web view.</p></div>
 </div>"#,
         engine = crate::platform::web_engine_name()
     );

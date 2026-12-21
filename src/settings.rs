@@ -273,10 +273,10 @@ pub fn page(b: &Browser, url: &Url) -> String {
         }
         _ => {
             h.push_str(&format!(
-                "<h1>About Drift</h1><p class=\"lead\">Drift {} — an Arc successor, based on the system's WebView.</p><div class=\"list\">",
+                "<h1>About Drift</h1><p class=\"lead\">Drift {} — an Arc successor, with web pages by Servo.</p><div class=\"list\">",
                 env!("CARGO_PKG_VERSION")
             ));
-            h.push_str(&row("Web pages", &format!("{}, the system's web view.", crate::platform::web_engine_name()), "<a class=\"btn\" href=\"drift://about\">Details</a>"));
+            h.push_str(&row("Web pages", &format!("{}, an independent engine written in Rust.", crate::platform::web_engine_name()), "<a class=\"btn\" href=\"drift://about\">Details</a>"));
             h.push_str(&row("Drift's own pages", "drift:// pages, error pages and Drift Fishing use Drift's own small HTML/CSS engine.", ""));
             h.push_str(&row("Platform", &format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH), ""));
             h.push_str("</div>");
