@@ -647,13 +647,13 @@ impl Browser {
     fn paint_library_rail(&mut self, cv: &mut Canvas, th: &Theme, x0: f32, top: f32, h: f32, sw: f32) {
         let (mx, my) = self.mouse;
         let sel = self.library.unwrap_or(0);
-        let item_h = 74.0;
         let n = LIB_SECTIONS.len();
-        // centred in the space between the toolbar and the bottom bar
-        let avail = h - 50.0 - 56.0;
-        let y0 = top + 50.0 + ((avail - item_h * n as f32) / 2.0).max(0.0).min(40.0);
+        // stretched over the whole space between the toolbar and the bottom bar
+        let y0 = top + 50.0;
+        let avail = (h - 50.0 - 56.0).max(60.0 * n as f32);
+        let item_h = avail / n as f32;
         for (i, (icon, label, _)) in LIB_SECTIONS.iter().enumerate() {
-            let r = R::new(x0 + 12.0, y0 + i as f32 * item_h, sw - 24.0, item_h - 6.0);
+            let r = R::new(x0 + 12.0, y0 + i as f32 * item_h, sw - 24.0, item_h - 8.0);
             let hov = r.contains(mx, my);
             if i == sel {
                 cv.shadow(r.x, r.y, r.w, r.h, 12.0, 6.0, black(18));
@@ -662,9 +662,11 @@ impl Browser {
                 cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, th.hover);
             }
             let c = if i == sel { th.text } else { th.text.with_alpha(0.8) };
-            icons::draw(cv, *icon, r.x + r.w / 2.0, r.y + 25.0, 20.0, c);
-            let tw = self.fonts.measure(UI_MEDIUM, 11.5, label);
-            cv.text_mid(r.x + (r.w - tw) / 2.0, r.y + 42.0, 18.0, label, UI_MEDIUM, 11.5, c);
+            // icon and label centred together in the item
+            let cy = r.y + r.h / 2.0;
+            icons::draw(cv, *icon, r.x + r.w / 2.0, cy - 9.0, 22.0, c);
+            let tw = self.fonts.measure(UI_MEDIUM, 12.0, label);
+            cv.text_mid(r.x + (r.w - tw) / 2.0, cy + 6.0, 18.0, label, UI_MEDIUM, 12.0, c);
             self.hits.push((r, Hit::LibItem(i)));
         }
         let by = top + h - 46.0;
