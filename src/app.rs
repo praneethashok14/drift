@@ -396,6 +396,7 @@ impl ApplicationHandler<Wake> for App {
                         l.h = sz.height as f32 / scale;
                     }
                 } else {
+                    b.maximized = window.is_maximized();
                     b.scale = scale;
                     b.w = sz.width as f32 / scale;
                     b.h = sz.height as f32 / scale;

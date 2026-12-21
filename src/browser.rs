@@ -762,6 +762,15 @@ pub struct Browser {
     pub win_btns: crate::platform::ButtonLayout,
     /// How far the top-right window buttons are revealed (0..1)
     pub btn_reveal: f32,
+    /// KDE Breeze-style window buttons
+    pub kde_btns: bool,
+    /// Whether the main window is maximised (KDE shows restore as a diamond)
+    pub maximized: bool,
+    /// Seconds since the previous frame, for animations that follow the clock
+    pub dt: f32,
+    pub last_paint: Option<std::time::Instant>,
+    /// The floating sidebar's shadow, gradient and grain, drawn once per size and theme
+    pub side_cache: Option<((u32, u32, [Color; 3], u8, u32, u32), Pixmap)>,
     /// The sidebar shows the Library rail: which section is open, and the tab that
     /// was active before the Library opened.
     pub library: Option<usize>,
@@ -887,6 +896,11 @@ impl Browser {
             sidebar_reveal: 0.0,
             win_btns: crate::platform::button_layout(),
             btn_reveal: 0.0,
+            kde_btns: crate::platform::kde(),
+            maximized: false,
+            dt: 1.0 / 60.0,
+            last_paint: None,
+            side_cache: None,
             library: None,
             lib_prev: None,
             sidebar_scroll: 0.0,
@@ -1348,7 +1362,20 @@ impl Browser {
 
     pub fn content_rect(&self) -> (f32, f32, f32, f32) {
         let x0 = if self.sidebar_visible { self.sidebar_w } else { 8.0 };
-        (x0, 8.0, (self.w - x0 - 8.0).max(50.0), (self.h - 16.0).max(50.0))
+        // the window-button strip pushes the page down while it shows
+        let top = 8.0 + self.btn_strip() * self.btn_reveal;
+        (x0, top, (self.w - x0 - 8.0).max(50.0), (self.h - top - 8.0).max(50.0))
+    }
+
+    /// Extra height the top-right window-button strip takes when shown.
+    pub fn btn_strip(&self) -> f32 {
+        if self.drawn_buttons() && !self.win_btns.right.is_empty() { 28.0 } else { 0.0 }
+    }
+
+    /// How far to move toward a target this frame, for an animation that would move
+    /// `k` of the way each 1/60 s: the same speed however fast frames come.
+    pub fn ease(&self, k: f32) -> f32 {
+        1.0 - (1.0 - k).powf(self.dt * 60.0)
     }
 
     pub fn pane_rects(&self) -> Vec<(R, Option<TabId>, bool)> {
@@ -2176,8 +2203,12 @@ impl Browser {
 
     /// Width of the top-right window button strip.
     pub fn right_btns_w(&self) -> f32 {
-        let n = self.win_btns.right.len() as f32;
-        if crate::platform::WINDOWS { n * 46.0 } else { n * 32.0 + 8.0 }
+        self.win_btns.right.len() as f32 * self.btn_w()
+    }
+
+    /// Width of one drawn window button.
+    pub fn btn_w(&self) -> f32 {
+        if crate::platform::WINDOWS { 46.0 } else if self.kde_btns { 26.0 } else { 28.0 }
     }
 
     /// 1 when the mouse is in the window's top-right corner, where the buttons hide.
@@ -2185,10 +2216,11 @@ impl Browser {
         if !self.drawn_buttons() || self.win_btns.right.is_empty() {
             return 0.0;
         }
+        // the top edge over the page wakes the strip; it stays while the mouse is in it
         let (mx, my) = self.mouse;
-        let zone = self.right_btns_w() + if self.btn_reveal > 0.5 { 24.0 } else { 8.0 };
-        let deep = if self.btn_reveal > 0.5 { 56.0 } else { 14.0 };
-        if mx >= 0.0 && mx > self.w - zone && my >= 0.0 && my < deep { 1.0 } else { 0.0 }
+        let x0 = if self.sidebar_visible { self.sidebar_w } else { 12.0 };
+        let deep = if self.btn_reveal > 0.5 { 8.0 + self.btn_strip() } else { 6.0 };
+        if mx >= x0 && mx >= 0.0 && my >= 0.0 && my < deep && self.drag.is_none() { 1.0 } else { 0.0 }
     }
 }
 

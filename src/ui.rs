@@ -34,6 +34,11 @@ impl Browser {
         self.hits.clear();
         self.rows.clear();
         let th = self.theme();
+        // time since the last frame; after an idle spell, count it as one frame
+        let now = Instant::now();
+        let e = self.last_paint.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(1.0);
+        self.dt = if e > 0.12 { 1.0 / 60.0 } else { e };
+        self.last_paint = Some(now);
         let mut cv = Canvas::new(pm, &fonts, self.scale);
         if self.grain_tile.is_none() {
             self.grain_tile = Some(gfx::noise_tile());
@@ -67,12 +72,28 @@ impl Browser {
             // (-1, -1) means the mouse left the window (or went onto a web page)
             let inside = self.mouse.0 >= 0.0;
             let target = if inside && (self.mouse.0 < 10.0 || (self.sidebar_reveal > 0.5 && self.mouse.0 < self.sidebar_w + 10.0)) || self.drag.is_some() { 1.0 } else { 0.0 };
-            self.sidebar_reveal += (target - self.sidebar_reveal) * 0.35;
+            self.sidebar_reveal += (target - self.sidebar_reveal) * self.ease(0.35);
+            if (self.sidebar_reveal - target).abs() < 0.005 {
+                self.sidebar_reveal = target;
+            }
             if self.sidebar_reveal > 0.02 {
                 let off = -(1.0 - self.sidebar_reveal) * (self.sidebar_w + 20.0);
-                cv.shadow(off + 6.0, 6.0, self.sidebar_w, self.h - 12.0, 12.0, 18.0, black(60));
-                cv.stops_rect(off + 6.0, 6.0, self.sidebar_w, self.h - 12.0, 12.0, &th.stops[..th.nstops as usize]);
-                cv.grain(&tile, off + 6.0, 6.0, self.sidebar_w, self.h - 12.0, 12.0, grain);
+                // shadow, gradient and grain only change with size and theme: draw them once
+                let pad = 30.0;
+                let key = ((self.sidebar_w * self.scale) as u32, (self.h * self.scale) as u32, th.stops, th.nstops, grain.to_bits(), self.scale.to_bits());
+                if self.side_cache.as_ref().map(|(k, _)| *k != key).unwrap_or(true) {
+                    let (pw, ph) = (((self.sidebar_w + pad * 2.0) * self.scale).ceil() as u32, ((self.h - 12.0 + pad * 2.0) * self.scale).ceil() as u32);
+                    self.side_cache = Pixmap::new(pw, ph).map(|mut spm| {
+                        let mut scv = Canvas::new(&mut spm, &fonts, self.scale);
+                        scv.shadow(pad, pad, self.sidebar_w, self.h - 12.0, 12.0, 18.0, black(60));
+                        scv.stops_rect(pad, pad, self.sidebar_w, self.h - 12.0, 12.0, &th.stops[..th.nstops as usize]);
+                        scv.grain(&tile, pad, pad, self.sidebar_w, self.h - 12.0, 12.0, grain);
+                        (key, spm)
+                    });
+                }
+                if let Some((_, spm)) = &self.side_cache {
+                    cv.blit(spm, off + 6.0 - pad, 6.0 - pad, 1.0);
+                }
                 self.paint_sidebar(&mut cv, &th, off + 6.0, true);
             }
         }
@@ -659,7 +680,43 @@ impl Browser {
             self.hits.push((r, hit));
             return 46.0;
         }
-        // Linux (GNOME/Adwaita, KDE): round buttons with a soft grey disc
+        if self.kde_btns {
+            // KDE Breeze: bare glyphs; on hover a filled disc, red for close
+            let cx = x + 13.0;
+            let r = R::new(x + 2.0, cy - 11.0, 22.0, 22.0);
+            let hov = r.contains(mx, my);
+            let mut g = g;
+            if hov {
+                let bg = if b == WinBtn::Close { Color::rgb(218, 68, 83) } else { th.text };
+                cv.circle(cx, cy, 9.0, bg);
+                g = if b == WinBtn::Close { Color::WHITE } else { th.stops[0] };
+            }
+            let w = 1.3;
+            match b {
+                WinBtn::Min => {
+                    cv.line(cx - 4.0, cy - 2.0, cx, cy + 2.0, w, g);
+                    cv.line(cx, cy + 2.0, cx + 4.0, cy - 2.0, w, g);
+                }
+                WinBtn::Max if self.maximized => {
+                    // restore: a diamond
+                    cv.line(cx, cy - 4.0, cx + 4.0, cy, w, g);
+                    cv.line(cx + 4.0, cy, cx, cy + 4.0, w, g);
+                    cv.line(cx, cy + 4.0, cx - 4.0, cy, w, g);
+                    cv.line(cx - 4.0, cy, cx, cy - 4.0, w, g);
+                }
+                WinBtn::Max => {
+                    cv.line(cx - 4.0, cy + 2.0, cx, cy - 2.0, w, g);
+                    cv.line(cx, cy - 2.0, cx + 4.0, cy + 2.0, w, g);
+                }
+                WinBtn::Close => {
+                    cv.line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, w, g);
+                    cv.line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, w, g);
+                }
+            }
+            self.hits.push((r, hit));
+            return 26.0;
+        }
+        // GNOME (Adwaita) and other Linux desktops: round buttons with a soft grey disc
         let cx = x + 14.0;
         let r = R::new(x + 2.0, cy - 12.0, 24.0, 24.0);
         let hov = r.contains(mx, my);
@@ -683,34 +740,30 @@ impl Browser {
         }
     }
 
-    /// Window buttons the system puts on the right: tucked into the window's top-right
-    /// corner, shown only while the mouse is up there.
+    /// Window buttons the system puts on the right: hidden until the mouse reaches the
+    /// top edge, then a strip slides in above the page (pushing it down), with the
+    /// buttons at its right end, as Zen does.
     fn paint_right_btns(&mut self, cv: &mut Canvas, th: &Theme) {
         let target = self.btn_target();
-        self.btn_reveal += (target - self.btn_reveal) * 0.35;
-        if (self.btn_reveal - target).abs() < 0.01 {
+        self.btn_reveal += (target - self.btn_reveal) * self.ease(0.35);
+        if (self.btn_reveal - target).abs() < 0.005 {
             self.btn_reveal = target;
         }
-        // a thin strip in the corner that wakes them, and lets the window be dragged
-        if self.drawn_buttons() && !self.win_btns.right.is_empty() {
-            let zw = self.right_btns_w() + 8.0;
-            self.hits.push((R::new(self.w - zw, 0.0, zw, 8.0), Hit::DragArea));
-        }
-        if self.btn_reveal < 0.02 {
+        if self.btn_strip() == 0.0 {
             return;
         }
-        let a = self.btn_reveal;
-        let w = self.right_btns_w() + 8.0;
-        let h = if crate::platform::WINDOWS { 40.0 } else { 36.0 };
-        let x = self.w - 12.0 - w;
-        let y = 12.0 - (1.0 - a) * (h + 16.0);
-        cv.shadow(x, y, w, h, 12.0, 14.0, black((50.0 * a) as u8));
-        let bg = th.stops[0];
-        cv.fill_rrect(x, y, w, h, 12.0, Color::rgba(bg.r, bg.g, bg.b, (250.0 * a) as u8));
-        cv.fill_rrect(x, y, w, h, 12.0, if th.dark { white((18.0 * a) as u8) } else { white((150.0 * a) as u8) });
-        self.hits.push((R::new(x, y, w, h), Hit::DragArea));
+        let x0 = if self.sidebar_visible { self.sidebar_w } else { 8.0 };
+        // the strip above the page lets the window be dragged
+        let top = 8.0 + self.btn_strip() * self.btn_reveal;
+        self.hits.push((R::new(x0, 0.0, self.w - x0, top), Hit::DragArea));
+        if self.btn_reveal < 0.05 {
+            return;
+        }
+        let w = self.right_btns_w();
+        let cy = top / 2.0 + 1.0;
+        let x = self.w - 6.0 - w;
         let btns = self.win_btns.right.clone();
-        self.paint_win_btns(cv, th, &btns, x + 4.0, y + h / 2.0);
+        self.paint_win_btns(cv, th, &btns, x, cy);
     }
 
     fn paint_library_rail(&mut self, cv: &mut Canvas, th: &Theme, x0: f32, top: f32, h: f32, sw: f32) {

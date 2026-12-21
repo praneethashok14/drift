@@ -199,6 +199,11 @@ pub fn parse_kde_buttons(s: &str) -> Vec<WinBtn> {
         .collect()
 }
 
+/// Whether the desktop is KDE Plasma (its Breeze window buttons look different).
+pub fn kde() -> bool {
+    !WINDOWS && !MAC && std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase().contains("kde")
+}
+
 /// Where this system puts its window buttons.
 ///
 /// - macOS: the real traffic lights, top left.
