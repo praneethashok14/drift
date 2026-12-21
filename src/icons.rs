@@ -7,7 +7,7 @@ pub enum Icon {
     Back, Forward, Reload, Stop, Sidebar, Plus, Close, Folder, FolderOpen, ChevronRight, ChevronDown, Library, Split,
     Star, Pin, Archive, Zap, Boost, Moon, Search, Globe, Link, Copy, Camera, Little, Expand, Command, Palette, Trash,
     Text, Reader, ZoomIn, ZoomOut, Clock, Download, Keyboard, Info, Route, Edit, Duplicate, Space, ArrowDown,
-    Bell, Cog, Sliders, Clipboard, Network, Popup, Lock, Unlock, Download2, Image,
+    Bell, Cog, Sliders, Clipboard, Network, Popup, Lock, Unlock, Download2, Image, Dots,
 }
 
 pub fn draw(cv: &mut Canvas, icon: Icon, cx: f32, cy: f32, s: f32, c: Color) {
@@ -75,6 +75,11 @@ pub fn draw(cv: &mut Canvas, icon: Icon, cx: f32, cy: f32, s: f32, c: Color) {
             cv.polyline(&star, w, c);
             cv.polyline(&[p(-0.85, 0.05), p(-0.85, 0.75), p(0.85, 0.75), p(0.85, 0.05)], w, c);
             cv.polyline(&[p(-0.85, 0.05), p(-0.42, 0.05), p(-0.24, 0.28), p(0.24, 0.28), p(0.42, 0.05), p(0.85, 0.05)], w, c);
+        }
+        Icon::Dots => {
+            for dx in [-0.7, 0.0, 0.7] {
+                cv.circle(cx + h * dx, cy, (w * 0.95).max(h * 0.13), c);
+            }
         }
         Icon::Image => {
             cv.stroke_rrect(cx - h * 0.85, cy - h * 0.7, h * 1.7, h * 1.4, h * 0.25, w, c);

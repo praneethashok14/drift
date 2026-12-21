@@ -454,6 +454,8 @@ pub enum Cmd {
     ResetPinned,
     EditUrl,
     NewBoost,
+    Downloads,
+    Quit,
 }
 
 pub fn cmd_info(c: Cmd) -> (&'static str, &'static str, Icon) {
@@ -502,6 +504,8 @@ pub fn cmd_info(c: Cmd) -> (&'static str, &'static str, Icon) {
         Cmd::Welcome => ("Welcome Tour", "", Icon::Info),
         Cmd::ResetPinned => ("Go Back to Pinned URL", "", Icon::Pin),
         Cmd::EditUrl => ("Edit URL", "Ctrl+L", Icon::Link),
+        Cmd::Downloads => ("Downloads", "Ctrl+Shift+Y", Icon::Download),
+        Cmd::Quit => ("Quit Drift", "Ctrl+Q", Icon::Close),
     }
 }
 
@@ -511,7 +515,7 @@ pub const ALL_CMDS: &[Cmd] = &[
     Cmd::CloseTab, Cmd::ReopenArchived, Cmd::ClearToday, Cmd::NewFolder, Cmd::NewSpace, Cmd::RenameSpace, Cmd::SpaceTheme,
     Cmd::ToggleDark, Cmd::NextSpace, Cmd::PrevSpace, Cmd::DeleteSpace, Cmd::Route, Cmd::ToggleSidebar, Cmd::Library,
     Cmd::ArchiveAfter, Cmd::ZoomIn, Cmd::ZoomOut, Cmd::ZoomReset, Cmd::Reload, Cmd::Back, Cmd::Forward, Cmd::ResetPinned,
-    Cmd::Settings, Cmd::Shortcuts, Cmd::Welcome, Cmd::About,
+    Cmd::Settings, Cmd::Shortcuts, Cmd::Welcome, Cmd::About, Cmd::Downloads, Cmd::Quit,
 ];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -688,6 +692,10 @@ pub enum Hit {
     PeekClose,
     PeekBack,
     MenuItem(usize),
+    /// The ··· button at the top of the sidebar
+    MainMenu,
+    /// The zoom row of the main menu: -1 out, 0 reset, 1 in
+    MenuZoom(i8),
     CmdRow(usize),
     Swatch(usize),
     ThemeDark,

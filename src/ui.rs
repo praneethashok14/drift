@@ -406,10 +406,18 @@ impl Browser {
         let can_back = self.active_tab().map(|t| !t.back.is_empty()).unwrap_or(false) || self.peek.as_ref().map(|p| !p.back.is_empty()).unwrap_or(false);
         let can_fwd = self.active_tab().map(|t| !t.fwd.is_empty()).unwrap_or(false);
         let loading = self.active_tab().map(|t| t.loading()).unwrap_or(false);
-        self.icon_button(cv, Icon::Sidebar, x0 + sw - 112.0, top + 20.0, Hit::ToggleSidebar, th, true);
-        self.icon_button(cv, Icon::Back, x0 + sw - 84.0, top + 20.0, Hit::Back, th, can_back);
-        self.icon_button(cv, Icon::Forward, x0 + sw - 58.0, top + 20.0, Hit::Fwd, th, can_fwd);
-        self.icon_button(cv, if loading { Icon::Stop } else { Icon::Reload }, x0 + sw - 32.0, top + 20.0, Hit::Reload, th, true);
+        // the toolbar sits at the left, after any window buttons there (as in Zen)
+        let mut bx = x0 + 22.0;
+        if self.drawn_buttons() && !self.win_btns.left.is_empty() {
+            bx += self.win_btns.left.len() as f32 * self.btn_w() + 8.0;
+        } else if crate::platform::MAC && !self.decorations {
+            bx += 62.0; // the traffic lights
+        }
+        self.icon_button(cv, Icon::Dots, bx, top + 20.0, Hit::MainMenu, th, true);
+        self.icon_button(cv, Icon::Sidebar, bx + 28.0, top + 20.0, Hit::ToggleSidebar, th, true);
+        self.icon_button(cv, Icon::Back, bx + 56.0, top + 20.0, Hit::Back, th, can_back);
+        self.icon_button(cv, Icon::Forward, bx + 82.0, top + 20.0, Hit::Fwd, th, can_fwd);
+        self.icon_button(cv, if loading { Icon::Stop } else { Icon::Reload }, bx + 108.0, top + 20.0, Hit::Reload, th, true);
 
         if self.library.is_some() {
             self.paint_library_rail(cv, th, x0, top, h, sw);
@@ -799,6 +807,26 @@ impl Browser {
         self.icon_button(cv, Icon::Library, x0 + sw - 24.0, by + 22.0, Hit::LibBack, th, true);
     }
 
+    /// The ··· menu: Drift's main commands, laid out like Zen's.
+    pub fn open_main_menu(&mut self) {
+        let it = |c: Cmd| {
+            let (label, hint, icon) = cmd_info(c);
+            MenuItem { label: label.to_string(), hint: hint.to_string(), icon: Some(icon), action: Action::Cmd(c) }
+        };
+        let sep = || MenuItem { label: "-".into(), hint: String::new(), icon: None, action: Action::None };
+        let mut items = vec![it(Cmd::NewTab), it(Cmd::LittleArc), it(Cmd::NewSpace), sep(), it(Cmd::Library), it(Cmd::Downloads), it(Cmd::ReopenArchived), it(Cmd::NewBoost), sep()];
+        items.extend([it(Cmd::Find), it(Cmd::Capture), it(Cmd::Reader), MenuItem { label: "zoom".into(), hint: String::new(), icon: None, action: Action::None }, sep()]);
+        items.extend([it(Cmd::Settings), it(Cmd::Shortcuts), it(Cmd::About), sep(), it(Cmd::Quit)]);
+        // under the ··· button
+        let mut x = if self.sidebar_visible { 8.0 } else { 14.0 };
+        if self.drawn_buttons() && !self.win_btns.left.is_empty() {
+            x += self.win_btns.left.len() as f32 * self.btn_w() + 8.0;
+        } else if crate::platform::MAC && !self.decorations {
+            x += 62.0;
+        }
+        self.menu = Some(Menu { x, y: 36.0, items, hover: None });
+    }
+
     /// Opens the Library in the sidebar (or closes it).
     pub fn toggle_library(&mut self) {
         if self.library.is_some() {
@@ -1077,6 +1105,30 @@ impl Browser {
                 continue;
             }
             let r = R::new(x + 5.0, iy, w - 10.0, 30.0);
+            if label == "zoom" {
+                // Zoom   −  100%  +
+                let ink = Color::rgb(28, 28, 36);
+                cv.text_mid(r.x + 32.0, r.y, r.h, "Zoom", UI_MEDIUM, 13.0, ink);
+                let z = self.active_tab().and_then(|t| t.page.as_ref()).map(|p| p.zoom()).unwrap_or(1.0);
+                let pct = format!("{}%", (z * 100.0).round());
+                let (mx, my) = self.mouse;
+                let plus = R::new(r.x + r.w - 34.0, r.y + 1.0, 28.0, 28.0);
+                let pr = R::new(plus.x - 58.0, r.y + 1.0, 56.0, 28.0);
+                let minus = R::new(pr.x - 30.0, r.y + 1.0, 28.0, 28.0);
+                for (b, z) in [(minus, -1i8), (pr, 0), (plus, 1)] {
+                    if b.contains(mx, my) {
+                        cv.fill_rrect(b.x, b.y, b.w, b.h, 7.0, black(14));
+                    }
+                    self.hits.push((b, Hit::MenuZoom(z)));
+                }
+                cv.line(minus.x + 9.0, minus.y + 14.0, minus.x + 19.0, minus.y + 14.0, 1.3, ink);
+                cv.line(plus.x + 9.0, plus.y + 14.0, plus.x + 19.0, plus.y + 14.0, 1.3, ink);
+                cv.line(plus.x + 14.0, plus.y + 9.0, plus.x + 14.0, plus.y + 19.0, 1.3, ink);
+                let tw = fonts.measure(gfx::SANS, 12.5, &pct);
+                cv.text_mid(pr.x + (pr.w - tw) / 2.0, pr.y, pr.h, &pct, gfx::SANS, 12.5, ink);
+                iy += 30.0;
+                continue;
+            }
             let hov = r.contains(self.mouse.0, self.mouse.1);
             let (fg, sg) = if hov { (Color::WHITE, white(200)) } else { (Color::rgb(28, 28, 36), Color::rgb(130, 130, 140)) };
             if hov {
@@ -1573,6 +1625,15 @@ impl Browser {
         }
         // menu first
         if self.menu.is_some() {
+            if let Some(Hit::MenuZoom(z)) = hit {
+                // the zoom row keeps the menu open
+                self.run_cmd(match z {
+                    -1 => Cmd::ZoomOut,
+                    0 => Cmd::ZoomReset,
+                    _ => Cmd::ZoomIn,
+                });
+                return;
+            }
             if let Some(Hit::MenuItem(i)) = hit {
                 if b == Btn::Left {
                     let a = self.menu.as_ref().unwrap().items[i].action.clone();
@@ -1649,6 +1710,7 @@ impl Browser {
             return;
         }
         match hit {
+            Hit::MainMenu => self.open_main_menu(),
             Hit::WinClose => self.requests.push(Req::Close),
             Hit::WinMin => self.requests.push(Req::Minimize),
             Hit::WinMax => self.requests.push(Req::Maximize),
@@ -2558,7 +2620,9 @@ impl Browser {
             (K::Char('s'), true, false, _) => Some(Cmd::ToggleSidebar),
             (K::Char('d'), true, false, _) => Some(Cmd::PinTab),
             (K::Char('f'), true, false, _) => Some(Cmd::Find),
-            (K::Char('y'), true, _, _) => Some(Cmd::Library),
+            (K::Char('y'), true, false, _) => Some(Cmd::Library),
+            (K::Char('y'), true, true, _) => Some(Cmd::Downloads),
+            (K::Char('q'), true, false, _) => Some(Cmd::Quit),
             (K::Char('b'), true, true, _) => Some(Cmd::Boost),
             (K::Char('c'), true, true, _) => Some(Cmd::CopyUrl),
             (K::Char('k'), true, true, _) => Some(Cmd::ClearToday),
@@ -2947,6 +3011,13 @@ impl Browser {
                 self.update_find();
             }
             Cmd::Library => self.toggle_library(),
+            Cmd::Downloads => {
+                if self.library.is_none() {
+                    self.lib_prev = self.active_id();
+                }
+                self.library_section(1);
+            }
+            Cmd::Quit => self.requests.push(Req::Close),
             Cmd::NewFolder => {
                 let fid = self.id();
                 self.space_mut().pinned.insert(0, Entry::Folder(Folder { id: fid, name: "New Folder".into(), open: true, tabs: vec![] }));
