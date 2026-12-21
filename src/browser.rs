@@ -1564,10 +1564,11 @@ impl Browser {
             t.fwd.clear();
         }
         t.url = url.to_string();
-        t.title = "No connection".into();
         let mut p = Page::new(u.clone());
         let msg = if err.is_empty() { "Couldn't connect.".to_string() } else { err.to_string() };
         p.accept(LoadKind::Error { url: u, msg }, vw);
+        // "No connection", or "Privacy error" for a certificate problem
+        t.title = p.title.clone();
         t.page = Some(p);
         self.dirty_state = true;
     }

@@ -24,6 +24,7 @@ rodio = { version = "0.19", default-features = false }
 servo = "0.9"
 euclid = "0.22"
 url = "2.5"
+http = "1"
 
 [profile.release]
 opt-level = 3

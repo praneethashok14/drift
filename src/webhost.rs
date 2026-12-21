@@ -32,6 +32,27 @@ const PAGE_JS: &str = r#"(() => {
 })();"#;
 
 /// Asks the page for its icon (Drift fetches and shows it in the sidebar).
+/// Spots Servo's own error pages (resources neterror.html and badcert.html), so Drift can
+/// show its error pages instead. Returns "net\n<reason>", "cert\n<reason>" or "".
+const ERR_JS: &str = r#"(() => {
+  const b = document.body, t = document.title;
+  if (!b) return '';
+  const pre = 'Could not load the requested page: ';
+  if (t === 'Error loading page' && b.children.length === 1 && b.firstElementChild.tagName === 'P') {
+    const s = b.textContent.trim();
+    if (s.startsWith(pre)) return 'net\n' + s.slice(pre.length);
+  }
+  const allow = document.getElementById('allow'), bytes = document.getElementById('bytes');
+  if (t === 'Certificate error' && allow && bytes) {
+    const p = b.querySelector('p');
+    return 'cert\n' + (p ? p.textContent.trim() : '');
+  }
+  return '';
+})()"#;
+
+/// Titles of Servo's error pages, kept out of the tab title.
+const SERVO_ERROR_TITLES: [&str; 2] = ["Error loading page", "Certificate error"];
+
 const ICON_JS: &str = r#"(() => { const l = document.querySelector('link[rel~="icon" i]:not([href$=".svg"]), link[rel="shortcut icon" i]'); return l ? l.href : location.origin + '/favicon.ico'; })()"#;
 
 struct View {
@@ -70,6 +91,12 @@ struct Delegate {
     /// Views opened by pages (window.open, target=_blank) waiting for their address,
     /// with the page that opened them.
     popups: RefCell<Vec<(WebView, Rc<SoftwareRenderingContext>, Option<u64>)>>,
+    /// Loads Drift fetches itself (sites the user chose to continue to despite a
+    /// certificate problem, which Servo's network code won't open), by number.
+    loads: RefCell<HashMap<u64, servo::WebResourceLoad>>,
+    next_load: std::cell::Cell<u64>,
+    fetched: Sender<(u64, Result<crate::net::Response, String>)>,
+    wake: crate::page::Waker,
 }
 
 impl Delegate {
@@ -111,7 +138,11 @@ impl WebViewDelegate for Delegate {
         self.send(&wv, WebEvt::Url(url.to_string()));
     }
     fn notify_page_title_changed(&self, wv: WebView, title: Option<String>) {
-        self.send(&wv, WebEvt::Title(title.unwrap_or_default()));
+        let title = title.unwrap_or_default();
+        if SERVO_ERROR_TITLES.contains(&title.as_str()) {
+            return;
+        }
+        self.send(&wv, WebEvt::Title(title));
     }
     fn notify_status_text_changed(&self, wv: WebView, status: Option<String>) {
         self.send(&wv, WebEvt::Status(status.filter(|s| !s.is_empty())));
@@ -139,6 +170,26 @@ impl WebViewDelegate for Delegate {
         };
         self.send(&wv, WebEvt::Cursor(c));
     }
+    fn load_web_resource(&self, _wv: WebView, load: servo::WebResourceLoad) {
+        // Servo's own TLS check knows nothing of the user's "continue anyway" choice
+        // (and its page's button for it doesn't get through), so for those sites only,
+        // Drift fetches the page itself; its network code honours the exception.
+        let u = &load.request.url;
+        let host = u.host_str().unwrap_or("").to_string();
+        if u.scheme() != "https" || !crate::net::cert_allowed(&host, u.port_or_known_default().unwrap_or(443)) {
+            return; // dropping the load lets Servo fetch it as usual
+        }
+        let Some(url) = crate::net::Url::parse(u.as_str()) else { return };
+        let method = load.request.method.as_str().to_string();
+        let n = self.next_load.get() + 1;
+        self.next_load.set(n);
+        self.loads.borrow_mut().insert(n, load);
+        let (tx, wake) = (self.fetched.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send((n, crate::net::fetch(&url, &method, None, None)));
+            wake();
+        });
+    }
     fn request_create_new(&self, parent: WebView, request: servo::CreateNewWebViewRequest) {
         // Servo builds the new view; once it knows where it's going, Drift opens that
         // address in a tab of its own.
@@ -159,16 +210,22 @@ pub struct WebHost {
     pending_url: HashMap<u64, String>,
     pending_zoom: HashMap<u64, f32>,
     pub rx: Receiver<(u64, WebEvt)>,
+    fetched_rx: Receiver<(u64, Result<crate::net::Response, String>)>,
 }
 
 impl WebHost {
     pub fn new(wake: crate::page::Waker) -> WebHost {
         let (tx, rx) = channel();
-        let servo = ServoBuilder::default().event_loop_waker(Box::new(Wake(wake))).build();
+        let servo = ServoBuilder::default().event_loop_waker(Box::new(Wake(wake.clone()))).build();
+        // Servo's own log, for debugging: RUST_LOG=warn drift
+        if std::env::var_os("RUST_LOG").is_some() {
+            servo.setup_logging();
+        }
         let content = Rc::new(UserContentManager::new(&servo));
         content.add_script(Rc::new(UserScript::new(PAGE_JS.to_string(), None)));
-        let delegate = Rc::new(Delegate { tx, ids: RefCell::default(), dirty: RefCell::default(), want_icon: RefCell::default(), popups: RefCell::default() });
-        WebHost { servo, delegate, content, views: HashMap::new(), pending_url: HashMap::new(), pending_zoom: HashMap::new(), rx }
+        let (fetched, fetched_rx) = channel();
+        let delegate = Rc::new(Delegate { tx, ids: RefCell::default(), dirty: RefCell::default(), want_icon: RefCell::default(), popups: RefCell::default(), loads: RefCell::default(), next_load: Default::default(), fetched, wake: wake.clone() });
+        WebHost { servo, delegate, content, views: HashMap::new(), pending_url: HashMap::new(), pending_zoom: HashMap::new(), rx, fetched_rx }
     }
 
     /// Prepares the process for Servo: one TLS provider for the whole process.
@@ -183,10 +240,54 @@ impl WebHost {
     /// Lets Servo do the work it woke the app for. Returns the windows with new frames.
     pub fn pump(&mut self) -> Vec<Option<u64>> {
         self.servo.spin_event_loop();
+        // answer the loads Drift fetched itself
+        while let Ok((n, res)) = self.fetched_rx.try_recv() {
+            let Some(load) = self.delegate.loads.borrow_mut().remove(&n) else { continue };
+            match res {
+                Ok(r) => {
+                    let mut headers = http::HeaderMap::new();
+                    // the body is already decoded and whole, so only pass headers that still hold
+                    for (k, v) in &r.headers {
+                        let lk = k.to_ascii_lowercase();
+                        if matches!(lk.as_str(), "content-encoding" | "content-length" | "transfer-encoding" | "connection") {
+                            continue;
+                        }
+                        if let (Ok(k), Ok(v)) = (http::HeaderName::from_bytes(k.as_bytes()), http::HeaderValue::from_str(v)) {
+                            headers.append(k, v);
+                        }
+                    }
+                    let fallback = load.request.url.clone().into_url();
+                    let url = url::Url::parse(&r.url.to_string()).unwrap_or(fallback);
+                    let status = http::StatusCode::from_u16(r.status).unwrap_or(http::StatusCode::OK);
+                    let mut il = load.intercept(servo::WebResourceResponse::new(url).headers(headers).status_code(status).status_message(status.canonical_reason().unwrap_or("").as_bytes().to_vec()));
+                    il.send_body_data(r.body);
+                    il.finish();
+                }
+                Err(_) => {
+                    let u = load.request.url.clone().into_url();
+                    let il = load.intercept(servo::WebResourceResponse::new(u));
+                    il.cancel();
+                }
+            }
+        }
         // pages that finished loading: ask for their icon
         let icons: Vec<u64> = self.delegate.want_icon.borrow_mut().drain().collect();
         for pid in icons {
             if let Some(v) = self.views.get(&pid) {
+                // Servo's error pages → Drift's
+                let (tx, u) = (self.delegate.tx.clone(), v.wv.url().map(|u| u.to_string()).unwrap_or_default());
+                v.wv.evaluate_javascript(ERR_JS, move |r| {
+                    if let Ok(JSValue::String(s)) = r {
+                        if let Some((kind, reason)) = s.split_once('\n') {
+                            // a certificate reason must say so, for Drift's certificate page
+                            let reason = if kind == "cert" && !reason.to_lowercase().contains("certificate") { format!("certificate: {reason}") } else { reason.to_string() };
+                            if std::env::var_os("DRIFT_WEBDEBUG").is_some() {
+                                eprintln!("web view {pid}: Servo error page ({kind}): {reason}");
+                            }
+                            let _ = tx.send((pid, WebEvt::Failed(u, reason)));
+                        }
+                    }
+                });
                 let tx = self.delegate.tx.clone();
                 v.wv.evaluate_javascript(ICON_JS, move |r| {
                     if let Ok(JSValue::String(href)) = r {
