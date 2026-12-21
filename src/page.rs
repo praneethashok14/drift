@@ -449,6 +449,8 @@ pub struct Page {
     pub dirty: bool,
     pub scroll: f32,
     pub target_scroll: f32,
+    /// when `animate` last ran, so smooth scrolling keeps time rather than counting frames
+    last_anim: Option<std::time::Instant>,
     pub form: FormState,
     pub loading: bool,
     pub error: Option<String>,
@@ -493,6 +495,7 @@ impl Page {
             dirty: true,
             scroll: 0.0,
             target_scroll: 0.0,
+            last_anim: None,
             form: FormState { values: HashMap::new(), checked: HashMap::new(), focused: None },
             loading: false,
             error: None,
@@ -700,12 +703,16 @@ impl Page {
 
     /// Returns true while animating.
     pub fn animate(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let dt = self.last_anim.map(|t| now.duration_since(t).as_secs_f32()).filter(|&e| e <= 0.12).unwrap_or(1.0 / 60.0);
+        self.last_anim = Some(now);
         let d = self.target_scroll - self.scroll;
         if d.abs() < 0.5 {
             self.scroll = self.target_scroll;
             false
         } else {
-            self.scroll += d * 0.35;
+            // 35% of the way per 60 Hz frame, whatever the real frame rate
+            self.scroll += d * (1.0 - 0.65f32.powf(dt * 60.0));
             true
         }
     }

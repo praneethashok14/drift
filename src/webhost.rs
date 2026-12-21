@@ -324,8 +324,10 @@ impl WebHost {
         for pid in ready {
             self.delegate.dirty.borrow_mut().remove(&pid);
             let Some(v) = self.views.get(&pid) else { continue };
+            let t0 = std::time::Instant::now();
             let _ = v.ctx.make_current();
             v.wv.paint();
+            crate::page::timing("srvpnt", t0, 0);
             let (w, h) = v.size;
             let rect = DeviceIntRect::from_origin_and_size(DeviceIntPoint::new(0, 0), DeviceIntSize::new(w as i32, h as i32));
             let Some(img) = v.ctx.read_to_image(rect) else {
@@ -337,6 +339,7 @@ impl WebHost {
             if std::env::var_os("DRIFT_WEBDEBUG").is_some() {
                 eprintln!("web view {pid}: frame {:?}", img.dimensions());
             }
+            crate::page::timing("srvread", t0, 0);
             let (iw, ih) = img.dimensions();
             let mut data = img.into_raw();
             // pages are opaque; Servo leaves alpha undefined in places
@@ -347,6 +350,7 @@ impl WebHost {
                 if let Some(d) = std::env::var_os("DRIFT_WEBDUMP") {
                     let _ = pm.save_png(std::path::Path::new(&d).join(format!("frame{pid}.png")));
                 }
+                crate::page::timing("srvfrm", t0, 0);
                 frames.insert(pid, Arc::new(pm));
             }
         }

@@ -175,6 +175,12 @@ pub fn rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::P
     pb.finish()
 }
 
+type ShadowKey = (u32, u32, u32, u32, (u8, u8, u8, u8), u32);
+thread_local! {
+    /// rendered shadows by size, radius, blur, colour and scale
+    static SHADOWS: RefCell<HashMap<ShadowKey, std::rc::Rc<Pixmap>>> = RefCell::new(HashMap::new());
+}
+
 pub struct Canvas<'a> {
     pub pm: &'a mut Pixmap,
     pub fonts: &'a Fonts,
@@ -182,11 +188,13 @@ pub struct Canvas<'a> {
     pub clip: Option<(f32, f32, f32, f32)>,
     pub dx: f32,
     pub dy: f32,
+    /// set while blitting a source known to be opaque (web page frames)
+    assume_opaque: bool,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(pm: &'a mut Pixmap, fonts: &'a Fonts, scale: f32) -> Self {
-        Canvas { pm, fonts, scale, clip: None, dx: 0.0, dy: 0.0 }
+        Canvas { pm, fonts, scale, clip: None, dx: 0.0, dy: 0.0, assume_opaque: false }
     }
     pub fn width(&self) -> f32 {
         self.pm.width() as f32 / self.scale
@@ -293,41 +301,74 @@ impl<'a> Canvas<'a> {
     pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, w: f32, c: Color) {
         self.polyline(&[(x1, y1), (x2, y2)], w, c);
     }
-    /// Soft drop shadow built from layered translucent rounded rects.
     /// A shadow for an opaque box drawn on top of it afterwards: only the part outside
-    /// the box is painted, which for a page-sized box is a tiny fraction of `shadow`'s work.
+    /// the box is painted. It is rendered once per size into a cache and then only its
+    /// rim is copied, so a page-sized shadow costs next to nothing per frame.
     pub fn shadow_ring(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, c: Color) {
-        let steps = 10;
-        let tf = self.tf();
-        for i in 0..steps {
-            let t = (i + 1) as f32 / steps as f32;
-            let grow = blur * (1.0 - t);
-            let a = c.a as f32 * 0.2 * t * t;
-            if a < 1.0 {
-                continue;
-            }
-            let mut pb = PathBuilder::new();
-            if let Some(outer) = rrect_path(x - grow, y - grow + blur * 0.3, w + grow * 2.0, h + grow * 2.0, r + grow) {
-                pb.push_path(&outer);
-            }
-            // the hole, a hair inside the box so no seam shows at its edge
-            if let Some(inner) = rrect_path(x + 1.0, y + 1.0, w - 2.0, h - 2.0, r) {
-                pb.push_path(&inner);
-            }
-            if let Some(path) = pb.finish() {
-                self.pm.fill_path(&path, &paint_of(Color { a: a as u8, ..c }), FillRule::EvenOdd, tf, None);
-            }
+        if w <= 0.0 || h <= 0.0 || c.a == 0 {
+            return;
         }
+        let s = self.scale;
+        let m = blur + 2.0; // margin around the box the shadow can reach
+        let (cw, ch) = (((w + m * 2.0) * s).ceil() as u32, ((h + m * 2.0 + blur * 0.3) * s).ceil() as u32);
+        let key = ((w * s).round() as u32, (h * s).round() as u32, r.to_bits(), blur.to_bits(), (c.r, c.g, c.b, c.a), s.to_bits());
+        let cached = SHADOWS.with(|cache| cache.borrow().get(&key).cloned());
+        let spm = match cached {
+            Some(p) => p,
+            None => {
+                let Some(mut spm) = Pixmap::new(cw.max(1), ch.max(1)) else { return };
+                let steps = 10;
+                let tf = Transform::from_scale(s, s);
+                for i in 0..steps {
+                    let t = (i + 1) as f32 / steps as f32;
+                    let grow = blur * (1.0 - t);
+                    let a = c.a as f32 * 0.2 * t * t;
+                    if a < 1.0 {
+                        continue;
+                    }
+                    let mut pb = PathBuilder::new();
+                    if let Some(outer) = rrect_path(m - grow, m - grow + blur * 0.3, w + grow * 2.0, h + grow * 2.0, r + grow) {
+                        pb.push_path(&outer);
+                    }
+                    // the hole, a hair inside the box so no seam shows at its edge
+                    if let Some(inner) = rrect_path(m + 1.0, m + 1.0, w - 2.0, h - 2.0, r) {
+                        pb.push_path(&inner);
+                    }
+                    if let Some(path) = pb.finish() {
+                        spm.fill_path(&path, &paint_of(Color { a: a as u8, ..c }), FillRule::EvenOdd, tf, None);
+                    }
+                }
+                let spm = std::rc::Rc::new(spm);
+                SHADOWS.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    if cache.len() > 48 {
+                        cache.clear();
+                    }
+                    cache.insert(key, spm.clone());
+                });
+                spm
+            }
+        };
+        // copy only the rim: the bands above and below (they hold the corners) and
+        // the strips beside the box; the inside of the ring is empty
+        let ox = ((x - m + self.dx) * s).round() as i32;
+        let oy = ((y - m + self.dy) * s).round() as i32;
+        let (cw, ch) = (spm.width() as i32, spm.height() as i32);
+        let top = (((m + r + 2.0) * s).ceil() as i32).min(ch);
+        let bot = ((((m + h - r - 2.0) * s).floor() as i32).max(top)).min(ch);
+        let side = (((m + 2.0) * s).ceil() as i32).min(cw);
+        let rside = (((m + w - 2.0) * s).floor() as i32).max(side).min(cw);
+        self.blit_sub(&spm, 0, 0, cw, top, ox, oy, 256);
+        self.blit_sub(&spm, 0, bot, cw, ch - bot, ox, oy + bot, 256);
+        self.blit_sub(&spm, 0, top, side, bot - top, ox, oy + top, 256);
+        self.blit_sub(&spm, rside, top, cw - rside, bot - top, ox + rside, oy + top, 256);
     }
 
+    /// A soft shadow around a box that is about to be drawn on top. Only the rim
+    /// outside the box is painted: filling the whole area ten times over made big
+    /// cards (pages, Little Drift, Peek) cost several milliseconds a frame.
     pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, c: Color) {
-        let steps = 10;
-        for i in 0..steps {
-            let t = (i + 1) as f32 / steps as f32;
-            let grow = blur * (1.0 - t);
-            let a = c.a as f32 * 0.2 * t * t;
-            self.fill_rrect(x - grow, y - grow + blur * 0.3, w + grow * 2.0, h + grow * 2.0, r + grow, Color { a: a as u8, ..c });
-        }
+        self.shadow_ring(x, y, w, h, r, blur, c);
     }
     /// Draw text with its baseline at y. Returns advance width.
     pub fn text(&mut self, x: f32, y: f32, s: &str, font: FontId, size: f32, c: Color) -> f32 {
@@ -408,9 +449,62 @@ impl<'a> Canvas<'a> {
         self.pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
     }
     /// Blit a pixmap already at device scale, at logical position.
+    /// Premultiplied source-over at a whole-pixel offset, without tiny-skia's general
+    /// (and much slower) pixmap pipeline: opaque runs are copied, clear pixels skipped.
     pub fn blit(&mut self, src: &Pixmap, x: f32, y: f32, opacity: f32) {
-        let paint = PixmapPaint { opacity, ..PixmapPaint::default() };
-        self.pm.draw_pixmap(((x + self.dx) * self.scale).round() as i32, ((y + self.dy) * self.scale).round() as i32, src.as_ref(), &paint, Transform::identity(), None);
+        if opacity <= 0.0 {
+            return;
+        }
+        let ox = ((x + self.dx) * self.scale).round() as i32;
+        let oy = ((y + self.dy) * self.scale).round() as i32;
+        let op = (opacity.clamp(0.0, 1.0) * 256.0) as u32;
+        self.blit_sub(src, 0, 0, src.width() as i32, src.height() as i32, ox, oy, op);
+    }
+    /// Source-over of the (sx, sy, w, h) part of `src` to device pixel (dx, dy);
+    /// `op` is opacity out of 256.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_sub(&mut self, src: &Pixmap, sx: i32, sy: i32, w: i32, h: i32, dx: i32, dy: i32, op: u32) {
+        let sw = src.width() as i32;
+        let (dw, dh) = (self.pm.width() as i32, self.pm.height() as i32);
+        // clip against the destination
+        let (cx0, cy0) = ((-dx).max(0), (-dy).max(0));
+        let (cx1, cy1) = (w.min(dw - dx), h.min(dh - dy));
+        if cx1 <= cx0 || cy1 <= cy0 || w <= 0 || h <= 0 {
+            return;
+        }
+        let sd = src.data();
+        let dd = self.pm.data_mut();
+        for row in cy0..cy1 {
+            let so = (((sy + row) * sw + sx + cx0) * 4) as usize;
+            let srow = &sd[so..so + ((cx1 - cx0) * 4) as usize];
+            let di = (((dy + row) * dw + dx + cx0) * 4) as usize;
+            let drow = &mut dd[di..di + srow.len()];
+            if op >= 256 && srow.chunks_exact(4).all(|p| p[3] == 255) {
+                drow.copy_from_slice(srow);
+                continue;
+            }
+            for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+                let a = if op >= 256 { s[3] as u32 } else { s[3] as u32 * op >> 8 };
+                if a == 0 {
+                    continue;
+                }
+                if a == 255 {
+                    d.copy_from_slice(s);
+                    continue;
+                }
+                let inv = 255 - a;
+                for k in 0..4 {
+                    let sv = if op >= 256 { s[k] as u32 } else { s[k] as u32 * op >> 8 };
+                    d[k] = (sv + (d[k] as u32 * inv + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+    /// `blit_rounded` for a fully opaque source, skipping the per-row alpha scan.
+    pub fn blit_rounded_opaque(&mut self, src: &Pixmap, x: f32, y: f32, r: f32) {
+        self.assume_opaque = true;
+        self.blit_rounded(src, x, y, r);
+        self.assume_opaque = false;
     }
     /// Blit with rounded-corner mask.
     /// Copies `src` (device pixels) to (x, y) with rounded corners. Rows clear of the
@@ -438,7 +532,7 @@ impl<'a> Canvas<'a> {
             let cy = if fy < rr { rr - fy } else if fy > sh as f32 - rr { fy - (sh as f32 - rr) } else { -1.0 };
             let srow = (row * sw) as usize * 4;
             let drow = (dy * dw + ox) as usize * 4;
-            let opaque = sd[srow + x0 as usize * 4..srow + x1 as usize * 4].chunks_exact(4).all(|p| p[3] == 255);
+            let opaque = cy < 0.0 && (self.assume_opaque || sd[srow + x0 as usize * 4..srow + x1 as usize * 4].chunks_exact(4).all(|p| p[3] == 255));
             for col in x0..x1 {
                 let cover = if cy < 0.0 {
                     1.0

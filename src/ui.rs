@@ -214,7 +214,19 @@ impl Browser {
                 g.frame(pm);
                 self.fish_at = Some((id, r));
                 cv.blit_rounded(pm, r.x, r.y, 10.0);
+            } else if let Some((f, (l, pt))) = self
+                .tab(id)
+                .and_then(|t| t.page.as_ref())
+                .filter(|p| p.web)
+                .and_then(|p| self.web_frames.get(&p.id).map(|f| (f.clone(), (p.loading, p.progress))))
+                .filter(|(f, _)| (f.width(), f.height()) == need)
+            {
+                // a web page whose frame fits the slot: straight onto the window
+                loading = l;
+                progress_t = pt;
+                cv.blit_rounded_opaque(&f, r.x, r.y, 10.0);
             } else if let Some(pm) = pm_slot.as_mut() {
+                let mut opaque = false;
                 let frame = self.tab(id).and_then(|t| t.page.as_ref()).filter(|p| p.web).and_then(|p| self.web_frames.get(&p.id).cloned());
                 if let Some(t) = self.tab_mut(id) {
                     if let Some(p) = &mut t.page {
@@ -242,12 +254,19 @@ impl Browser {
                         }
                         loading = p.loading;
                         progress_t = p.progress;
+                        opaque = p.web || p.layout.is_none() || p.bg().a == 255;
                     } else {
                         let mut pcv = Canvas::new(pm, &fonts, scale);
                         pcv.clear(Color::WHITE);
+                        opaque = true;
                     }
                 }
-                cv.blit_rounded(pm, r.x, r.y, 10.0);
+                // the page was painted over an opaque fill: copy rows straight across
+                if opaque {
+                    cv.blit_rounded_opaque(pm, r.x, r.y, 10.0);
+                } else {
+                    cv.blit_rounded(pm, r.x, r.y, 10.0);
+                }
             }
             if pi == 0 { self.page_pm = pm_slot } else { self.page_pm2 = pm_slot }
             let info = self.tab(id).and_then(|t| t.page.as_ref()).and_then(Browser::web_info);

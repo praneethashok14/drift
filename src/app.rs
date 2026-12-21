@@ -48,6 +48,8 @@ struct App {
     decorations: bool,
     start_url: Option<String>,
     last_tick: Instant,
+    /// when the next animation frame is due (frames keep a steady beat)
+    next_frame: Instant,
     /// Hand-overs from later launches (see instance.rs).
     handoff: Option<std::sync::mpsc::Receiver<crate::instance::Msg>>,
     handoff_tx: Option<std::sync::mpsc::Sender<crate::instance::Msg>>,
@@ -276,6 +278,18 @@ impl App {
             b.web_event(*pid, e.clone());
         }
         !evs.is_empty()
+    }
+
+    /// One frame at the main window's monitor refresh rate (60 Hz if unknown).
+    fn frame_period(&self) -> Duration {
+        let mhz = self
+            .main
+            .and_then(|m| self.wins.get(&m))
+            .and_then(|w| w.window.current_monitor())
+            .and_then(|m| m.refresh_rate_millihertz())
+            .filter(|&r| (30_000..=360_000).contains(&r))
+            .unwrap_or(60_000);
+        Duration::from_secs_f64(1000.0 / mhz as f64)
     }
 
     fn redraw_all(&self) {
@@ -514,6 +528,7 @@ impl ApplicationHandler<Wake> for App {
                     let _ = win.surface.resize(NonZeroU32::new(pw).unwrap(), NonZeroU32::new(ph).unwrap());
                 }
                 let pm = win.pm.as_mut().unwrap();
+                let t0 = Instant::now();
                 b.web_slots.retain(|s| s.win != little);
                 if let Some(h) = self.web.as_mut() {
                     h.frames(little, &mut b.web_frames);
@@ -526,9 +541,11 @@ impl ApplicationHandler<Wake> for App {
                     b.h = ph as f32 / scale;
                     b.paint(pm);
                 }
+                let t2 = Instant::now();
                 if let Some(h) = self.web.as_mut() {
                     h.sync(little, scale, &b.web_slots);
                 }
+                let t3 = Instant::now();
                 if let Ok(mut buf) = win.surface.buffer_mut() {
                     let data = pm.data();
                     for (i, px) in buf.iter_mut().enumerate() {
@@ -539,6 +556,11 @@ impl ApplicationHandler<Wake> for App {
                     }
                     window.pre_present_notify();
                     let _ = buf.present();
+                }
+                if frame_timing() {
+                    let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
+                    let t4 = Instant::now();
+                    eprintln!("[frame] {pw}x{ph} paint {:5.1}  sync {:5.1}  present {:5.1}  total {:5.1} ms", ms(t0, t2), ms(t2, t3), ms(t3, t4), ms(t0, t4));
                 }
                 return;
             }
@@ -581,8 +603,31 @@ impl ApplicationHandler<Wake> for App {
         }
         let anim = b.wants_animation();
         if anim {
-            self.redraw_all();
-            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16)));
+            if on_wayland(el) {
+                // vsync: winit holds a redraw until the compositor's frame callback
+                // (we call pre_present_notify before each present), so frames land
+                // exactly on the display's refresh.
+                self.redraw_all();
+                el.set_control_flow(ControlFlow::Wait);
+                if self.web.is_some() {
+                    self.web_pump();
+                    self.web_tick();
+                }
+                return;
+            }
+            // Elsewhere: frames on a fixed beat at the display's refresh rate, counted
+            // from when the last one was due rather than from when painting finished
+            // (that kept animations well under the refresh rate).
+            let now = Instant::now();
+            let period = self.frame_period();
+            if now >= self.next_frame {
+                self.redraw_all();
+                self.next_frame += period;
+                if self.next_frame <= now {
+                    self.next_frame = now + period;
+                }
+            }
+            el.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
         } else {
             el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(1000)));
         }
@@ -607,7 +652,7 @@ pub fn run(start_url: Option<String>, decorations: bool, little_only: bool) {
     }
     let el = EventLoop::<Wake>::with_user_event().build().expect("event loop");
     let proxy = el.create_proxy();
-    let mut app = App { browser: None, proxy, wins: HashMap::new(), main: None, little_only, start_little: if little_only { start_url.clone() } else { None }, mods: ModifiersState::empty(), decorations, start_url, last_tick: Instant::now(), handoff: None, handoff_tx: None, web: None };
+    let mut app = App { browser: None, proxy, wins: HashMap::new(), main: None, little_only, start_little: if little_only { start_url.clone() } else { None }, mods: ModifiersState::empty(), decorations, start_url, last_tick: Instant::now(), next_frame: Instant::now(), handoff: None, handoff_tx: None, web: None };
     // Hand-overs (a second launch, or on a Mac a link from another app) queue here
     // until the browser is up.
     let (htx, hrx) = std::sync::mpsc::channel();
@@ -634,4 +679,21 @@ fn app_icon() -> Option<winit::window::Icon> {
     let img = image::load_from_memory(PNG).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
+}
+
+/// With DRIFT_TIMING set, prints how long each window frame took.
+fn frame_timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DRIFT_TIMING").is_some())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn on_wayland(el: &ActiveEventLoop) -> bool {
+    use winit::platform::wayland::ActiveEventLoopExtWayland;
+    el.is_wayland()
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn on_wayland(_el: &ActiveEventLoop) -> bool {
+    false
 }
