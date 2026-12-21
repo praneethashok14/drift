@@ -105,7 +105,18 @@ impl App {
                 attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
             }
         } else if !self.decorations {
-            attrs = attrs.with_decorations(false);
+            // No system title bar, only the system's own window buttons. macOS keeps its real
+            // traffic lights over a see-through title bar; elsewhere Drift draws them where the
+            // system puts them (see platform::button_layout).
+            #[cfg(target_os = "macos")]
+            {
+                use winit::platform::macos::WindowAttributesExtMacOS;
+                attrs = attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                attrs = attrs.with_decorations(false);
+            }
         }
         let window = Rc::new(el.create_window(attrs).ok()?);
         let ctx = softbuffer::Context::new(window.clone()).ok()?;

@@ -756,6 +756,10 @@ pub struct Browser {
     pub sidebar_w: f32,
     pub sidebar_visible: bool,
     pub sidebar_reveal: f32,
+    /// Where the system puts its window buttons
+    pub win_btns: crate::platform::ButtonLayout,
+    /// How far the top-right window buttons are revealed (0..1)
+    pub btn_reveal: f32,
     /// The sidebar shows the Library rail: which section is open, and the tab that
     /// was active before the Library opened.
     pub library: Option<usize>,
@@ -879,6 +883,8 @@ impl Browser {
             sidebar_w: 248.0,
             sidebar_visible: true,
             sidebar_reveal: 0.0,
+            win_btns: crate::platform::button_layout(),
+            btn_reveal: 0.0,
             library: None,
             lib_prev: None,
             sidebar_scroll: 0.0,
@@ -2152,7 +2158,32 @@ impl Browser {
         if (self.sidebar_reveal - target).abs() > 0.01 && !self.sidebar_visible {
             return true;
         }
+        if (self.btn_reveal - self.btn_target()).abs() > 0.01 {
+            return true;
+        }
         self.little.iter().any(|l| anim_page(&l.page) || l.page.loading)
+    }
+
+    /// Whether Drift draws window buttons itself (macOS shows its own traffic lights).
+    pub fn drawn_buttons(&self) -> bool {
+        !self.decorations && !crate::platform::MAC
+    }
+
+    /// Width of the top-right window button strip.
+    pub fn right_btns_w(&self) -> f32 {
+        let n = self.win_btns.right.len() as f32;
+        if crate::platform::WINDOWS { n * 46.0 } else { n * 32.0 + 8.0 }
+    }
+
+    /// 1 when the mouse is in the window's top-right corner, where the buttons hide.
+    pub fn btn_target(&self) -> f32 {
+        if !self.drawn_buttons() || self.win_btns.right.is_empty() {
+            return 0.0;
+        }
+        let (mx, my) = self.mouse;
+        let zone = self.right_btns_w() + if self.btn_reveal > 0.5 { 24.0 } else { 8.0 };
+        let deep = if self.btn_reveal > 0.5 { 56.0 } else { 14.0 };
+        if mx >= 0.0 && mx > self.w - zone && my >= 0.0 && my < deep { 1.0 } else { 0.0 }
     }
 }
 

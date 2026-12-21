@@ -7,6 +7,7 @@ use crate::gfx::{self, Canvas, UI_MEDIUM, UI_SEMIBOLD};
 use crate::icons::{self, Icon};
 use crate::net::Url;
 use crate::page::Page;
+use crate::platform::WinBtn;
 use crate::state::{now, ArchS};
 use std::time::Instant;
 use tiny_skia::Pixmap;
@@ -75,6 +76,7 @@ impl Browser {
                 self.paint_sidebar(&mut cv, &th, off + 6.0, true);
             }
         }
+        self.paint_right_btns(&mut cv, &th);
         if self.boost_panel {
             self.paint_boost_panel(&mut cv, &th);
         }
@@ -359,43 +361,11 @@ impl Browser {
         let (mx, my) = self.mouse;
         // drag region
         self.hits.push((R::new(x0, top, sw, 40.0), Hit::DragArea));
-        let mut bx = x0 + 20.0;
-        if !self.decorations && crate::platform::WINDOWS {
-            // Windows-style caption buttons: minimise, maximise, close
-            for (i, hit) in [Hit::WinMin, Hit::WinMax, Hit::WinClose].into_iter().enumerate() {
-                let r = R::new(x0 + 4.0 + i as f32 * 22.0, top + 8.0, 22.0, 24.0);
-                let hov = r.contains(mx, my);
-                if hov {
-                    cv.fill_rrect(r.x, r.y, r.w, r.h, 6.0, if i == 2 { Color::rgb(196, 43, 28) } else if th.dark { white(28) } else { black(18) });
-                }
-                let g = if hov && i == 2 { Color::WHITE } else { th.text };
-                let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-                match i {
-                    0 => cv.line(cx - 4.5, cy, cx + 4.5, cy, 1.2, g),
-                    1 => cv.stroke_rrect(cx - 4.0, cy - 4.0, 8.0, 8.0, 1.5, 1.2, g),
-                    _ => icons::draw(cv, Icon::Close, cx, cy, 9.0, g),
-                }
-                self.hits.push((r, hit));
-            }
-            bx = x0 + 74.0;
-        } else if !self.decorations {
-            for (i, (c, hit)) in [(Color::rgb(255, 95, 87), Hit::WinClose), (Color::rgb(254, 188, 46), Hit::WinMin), (Color::rgb(40, 200, 64), Hit::WinMax)].into_iter().enumerate() {
-                let cx = x0 + 20.0 + i as f32 * 20.0;
-                let r = R::new(cx - 8.0, top + 12.0, 16.0, 16.0);
-                cv.circle(cx, top + 20.0, 6.0, c);
-                if R::new(x0 + 8.0, top + 8.0, 64.0, 24.0).contains(mx, my) {
-                    let g = black(110);
-                    match i {
-                        0 => icons::draw(cv, Icon::Close, cx, top + 20.0, 7.0, g),
-                        1 => cv.line(cx - 3.0, top + 20.0, cx + 3.0, top + 20.0, 1.3, g),
-                        _ => icons::draw(cv, Icon::Plus, cx, top + 20.0, 8.0, g),
-                    }
-                }
-                self.hits.push((r, hit));
-            }
-            bx = x0 + 88.0;
+        if self.drawn_buttons() && !self.win_btns.left.is_empty() {
+            // the system puts its buttons on the left: same spot as macOS traffic lights
+            let btns = self.win_btns.left.clone();
+            self.paint_win_btns(cv, th, &btns, x0 + 10.0, top + 20.0);
         }
-        let _ = bx;
         let can_back = self.active_tab().map(|t| !t.back.is_empty()).unwrap_or(false) || self.peek.as_ref().map(|p| !p.back.is_empty()).unwrap_or(false);
         let can_fwd = self.active_tab().map(|t| !t.fwd.is_empty()).unwrap_or(false);
         let loading = self.active_tab().map(|t| t.loading()).unwrap_or(false);
@@ -644,6 +614,89 @@ impl Browser {
     }
 
     /// The Library in the sidebar, like Arc's: a column of sections with a back arrow.
+    /// One window button in the platform's style; returns its hit box.
+    fn paint_win_btn(&mut self, cv: &mut Canvas, th: &Theme, b: WinBtn, x: f32, cy: f32) -> f32 {
+        let (mx, my) = self.mouse;
+        let hit = match b {
+            WinBtn::Min => Hit::WinMin,
+            WinBtn::Max => Hit::WinMax,
+            WinBtn::Close => Hit::WinClose,
+        };
+        let g = th.text;
+        if crate::platform::WINDOWS {
+            // Windows 11 caption buttons: 46 wide, close turns red
+            let r = R::new(x, cy - 16.0, 46.0, 32.0);
+            let hov = r.contains(mx, my);
+            if hov {
+                cv.fill_rrect(r.x, r.y, r.w, r.h, 6.0, if b == WinBtn::Close { Color::rgb(196, 43, 28) } else if th.dark { white(24) } else { black(14) });
+            }
+            let g = if hov && b == WinBtn::Close { Color::WHITE } else { g };
+            let cx = r.x + r.w / 2.0;
+            match b {
+                WinBtn::Min => cv.line(cx - 5.0, cy, cx + 5.0, cy, 1.0, g),
+                WinBtn::Max => cv.stroke_rrect(cx - 5.0, cy - 5.0, 10.0, 10.0, 1.5, 1.0, g),
+                WinBtn::Close => {
+                    cv.line(cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0, 1.0, g);
+                    cv.line(cx - 5.0, cy + 5.0, cx + 5.0, cy - 5.0, 1.0, g);
+                }
+            }
+            self.hits.push((r, hit));
+            return 46.0;
+        }
+        // Linux (GNOME/Adwaita, KDE): round buttons with a soft grey disc
+        let cx = x + 14.0;
+        let r = R::new(x + 2.0, cy - 12.0, 24.0, 24.0);
+        let hov = r.contains(mx, my);
+        let a = if hov { 46 } else { 22 };
+        cv.circle(cx, cy, 11.0, if th.dark { white(a) } else { black(a / 2 + 4) });
+        match b {
+            WinBtn::Min => cv.line(cx - 4.0, cy + 3.5, cx + 4.0, cy + 3.5, 1.6, g),
+            WinBtn::Max => cv.stroke_rrect(cx - 4.0, cy - 4.0, 8.0, 8.0, 1.0, 1.5, g),
+            WinBtn::Close => {
+                cv.line(cx - 3.8, cy - 3.8, cx + 3.8, cy + 3.8, 1.6, g);
+                cv.line(cx - 3.8, cy + 3.8, cx + 3.8, cy - 3.8, 1.6, g);
+            }
+        }
+        self.hits.push((r, hit));
+        28.0
+    }
+
+    fn paint_win_btns(&mut self, cv: &mut Canvas, th: &Theme, btns: &[WinBtn], mut x: f32, cy: f32) {
+        for b in btns {
+            x += self.paint_win_btn(cv, th, *b, x, cy);
+        }
+    }
+
+    /// Window buttons the system puts on the right: tucked into the window's top-right
+    /// corner, shown only while the mouse is up there.
+    fn paint_right_btns(&mut self, cv: &mut Canvas, th: &Theme) {
+        let target = self.btn_target();
+        self.btn_reveal += (target - self.btn_reveal) * 0.35;
+        if (self.btn_reveal - target).abs() < 0.01 {
+            self.btn_reveal = target;
+        }
+        // a thin strip in the corner that wakes them, and lets the window be dragged
+        if self.drawn_buttons() && !self.win_btns.right.is_empty() {
+            let zw = self.right_btns_w() + 8.0;
+            self.hits.push((R::new(self.w - zw, 0.0, zw, 8.0), Hit::DragArea));
+        }
+        if self.btn_reveal < 0.02 {
+            return;
+        }
+        let a = self.btn_reveal;
+        let w = self.right_btns_w() + 8.0;
+        let h = if crate::platform::WINDOWS { 40.0 } else { 36.0 };
+        let x = self.w - 12.0 - w;
+        let y = 12.0 - (1.0 - a) * (h + 16.0);
+        cv.shadow(x, y, w, h, 12.0, 14.0, black((50.0 * a) as u8));
+        let bg = th.stops[0];
+        cv.fill_rrect(x, y, w, h, 12.0, Color::rgba(bg.r, bg.g, bg.b, (250.0 * a) as u8));
+        cv.fill_rrect(x, y, w, h, 12.0, if th.dark { white((18.0 * a) as u8) } else { white((150.0 * a) as u8) });
+        self.hits.push((R::new(x, y, w, h), Hit::DragArea));
+        let btns = self.win_btns.right.clone();
+        self.paint_win_btns(cv, th, &btns, x + 4.0, y + h / 2.0);
+    }
+
     fn paint_library_rail(&mut self, cv: &mut Canvas, th: &Theme, x0: f32, top: f32, h: f32, sw: f32) {
         let (mx, my) = self.mouse;
         let sel = self.library.unwrap_or(0);
@@ -663,10 +716,13 @@ impl Browser {
             }
             let c = if i == sel { th.text } else { th.text.with_alpha(0.8) };
             // icon and label centred together in the item
+            // icons in a deeper shade of the theme colour (lighter in dark mode, to stay visible)
+            let ic = if th.dark { th.accent.mix(Color::WHITE, 0.3) } else { th.accent.mix(Color::rgb(0, 0, 0), 0.35) };
+            let ic = if i == sel { ic } else { ic.with_alpha(0.85) };
             let cy = r.y + r.h / 2.0;
-            icons::draw(cv, *icon, r.x + r.w / 2.0, cy - 9.0, 22.0, c);
-            let tw = self.fonts.measure(UI_MEDIUM, 12.0, label);
-            cv.text_mid(r.x + (r.w - tw) / 2.0, cy + 6.0, 18.0, label, UI_MEDIUM, 12.0, c);
+            icons::draw(cv, *icon, r.x + r.w / 2.0, cy - 12.0, 30.0, ic);
+            let tw = self.fonts.measure(UI_MEDIUM, 14.5, label);
+            cv.text_mid(r.x + (r.w - tw) / 2.0, cy + 8.0, 22.0, label, UI_MEDIUM, 14.5, c);
             self.hits.push((r, Hit::LibItem(i)));
         }
         let by = top + h - 46.0;
@@ -1195,7 +1251,7 @@ impl Browser {
     }
 
     fn resize_dir(&self, x: f32, y: f32) -> Option<u8> {
-        if self.decorations {
+        if self.decorations || crate::platform::MAC {
             return None;
         }
         let e = 5.0;

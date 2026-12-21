@@ -78,6 +78,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn layouts() {
+        use WinBtn::*;
+        assert_eq!(parse_gnome_layout("'appmenu:minimize,maximize,close'\n"), Some(ButtonLayout { left: vec![], right: vec![Min, Max, Close] }));
+        assert_eq!(parse_gnome_layout("close,minimize,maximize:appmenu"), Some(ButtonLayout { left: vec![Close, Min, Max], right: vec![] }));
+        assert_eq!(parse_gnome_layout("appmenu:close"), Some(ButtonLayout { left: vec![], right: vec![Close] }));
+        assert_eq!(parse_kde_buttons("HIAX"), vec![Min, Max, Close]);
+    }
+
+    #[test]
     fn key_labels() {
         let k = keys("Ctrl+Shift+T");
         if MAC {
@@ -138,4 +147,101 @@ pub fn register_windows(undo: bool) -> Result<(), String> {
     set(&format!(r"{caps}\StartMenu"), Some("StartMenuInternet"), "Drift")?;
     set(r"HKCU\Software\RegisteredApplications", Some("Drift"), r"Software\Clients\StartMenuInternet\Drift\Capabilities")?;
     Ok(())
+}
+
+/// A window button: minimise, maximise (fullscreen on macOS) or close.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum WinBtn {
+    Min,
+    Max,
+    Close,
+}
+
+/// Which window buttons the system puts on which side of the title bar, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ButtonLayout {
+    pub left: Vec<WinBtn>,
+    pub right: Vec<WinBtn>,
+}
+
+impl ButtonLayout {
+    fn right(v: Vec<WinBtn>) -> Self {
+        ButtonLayout { left: vec![], right: v }
+    }
+}
+
+/// Parses a GNOME `button-layout` value such as `appmenu:minimize,maximize,close`.
+pub fn parse_gnome_layout(s: &str) -> Option<ButtonLayout> {
+    let s = s.trim().trim_matches('\'').trim_matches('"');
+    let (l, r) = s.split_once(':')?;
+    let side = |p: &str| {
+        p.split(',')
+            .filter_map(|t| match t.trim() {
+                "minimize" => Some(WinBtn::Min),
+                "maximize" => Some(WinBtn::Max),
+                "close" => Some(WinBtn::Close),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    Some(ButtonLayout { left: side(l), right: side(r) })
+}
+
+/// Parses KDE's `ButtonsOnLeft` / `ButtonsOnRight` letters (I minimise, A maximise, X close).
+pub fn parse_kde_buttons(s: &str) -> Vec<WinBtn> {
+    s.chars()
+        .filter_map(|c| match c {
+            'I' => Some(WinBtn::Min),
+            'A' => Some(WinBtn::Max),
+            'X' => Some(WinBtn::Close),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where this system puts its window buttons.
+///
+/// - macOS: the real traffic lights, top left.
+/// - Windows: minimise, maximise, close, top right.
+/// - Linux: KDE's kwinrc, or GNOME's (and most GTK desktops') `button-layout` setting.
+///
+/// `DRIFT_BUTTONS` (in GNOME's format) overrides it.
+pub fn button_layout() -> ButtonLayout {
+    use WinBtn::*;
+    if let Some(l) = std::env::var("DRIFT_BUTTONS").ok().and_then(|v| parse_gnome_layout(&v)) {
+        return l;
+    }
+    if MAC {
+        return ButtonLayout { left: vec![Close, Min, Max], right: vec![] };
+    }
+    if WINDOWS {
+        return ButtonLayout::right(vec![Min, Max, Close]);
+    }
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
+    if desktop.contains("kde") {
+        let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
+        let text = std::fs::read_to_string(cfg.join("kwinrc")).unwrap_or_default();
+        let (mut left, mut right) = (String::from("MS"), String::from("HIAX"));
+        let mut in_deco = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_deco = line == "[org.kde.kdecoration2]";
+            } else if in_deco {
+                if let Some(v) = line.strip_prefix("ButtonsOnLeft=") {
+                    left = v.to_string();
+                } else if let Some(v) = line.strip_prefix("ButtonsOnRight=") {
+                    right = v.to_string();
+                }
+            }
+        }
+        return ButtonLayout { left: parse_kde_buttons(&left), right: parse_kde_buttons(&right) };
+    }
+    let out = std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.wm.preferences", "button-layout"]).stderr(std::process::Stdio::null()).output();
+    if let Some(l) = out.ok().filter(|o| o.status.success()).and_then(|o| parse_gnome_layout(&String::from_utf8_lossy(&o.stdout))) {
+        if !l.left.is_empty() || !l.right.is_empty() {
+            return l;
+        }
+    }
+    ButtonLayout::right(vec![Min, Max, Close])
 }
