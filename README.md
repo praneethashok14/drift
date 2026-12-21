@@ -23,6 +23,18 @@ Web pages are drawn by **[Servo](https://servo.org)**, an independent web engine
   - Permissions-Policy headers are respected.
   - APIs Drift doesn't implement are reported as unsupported instead of being faked.
 
+## Install
+
+Download from the [Releases page](https://github.com/praneethashok14/drift/releases):
+
+- **Windows:** run `DriftSetup-<version>.exe`. It installs for you without admin rights (or for everyone, if you choose), adds Drift to the Start menu and lets you pick it as your default browser.
+- **macOS:** open `Drift-<version>-macos-aarch64.dmg` and drag Drift into Applications. Or unpack the `macos` tar.gz and run `./install.sh`.
+- **Linux:** unpack the `linux` tar.gz and run `./install.sh` (with `sudo` to install for everyone). It adds Drift to your app menu. Arch: `paru -S drift-browser-git`.
+
+`./install.sh --uninstall` removes it again; your profile stays. Drift isn't signed yet, so Windows may show a SmartScreen warning (More info → Run anyway), and macOS may ask you to right-click Drift → Open the first time.
+
+To make the installers yourself after `cargo build --release`: `bash packaging/package.sh` on Linux and macOS, or `iscc packaging\windows\drift.iss` (Inno Setup 6) on Windows. They land in `dist/`.
+
 ## Build and run
 
 The first build compiles Servo and SpiderMonkey, which takes a while (about 10 minutes on 4 cores) and needs clang, cmake and Python. On Linux also install the usual libraries (Debian/Ubuntu: `sudo apt install clang cmake libasound2-dev libfontconfig-dev libfreetype-dev libxkbcommon-dev libwayland-dev libegl-dev`; Arch: `sudo pacman -S clang cmake alsa-lib fontconfig freetype2 libxkbcommon wayland mesa`).
