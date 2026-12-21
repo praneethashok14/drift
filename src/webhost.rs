@@ -216,7 +216,18 @@ pub struct WebHost {
 impl WebHost {
     pub fn new(wake: crate::page::Waker) -> WebHost {
         let (tx, rx) = channel();
-        let servo = ServoBuilder::default().event_loop_waker(Box::new(Wake(wake.clone()))).build();
+        // IndexedDB is off in Servo by default, but sites use it (Piano Marvel's
+        // "Remember me" opens one to check for private browsing and unticks the box
+        // when it can't). Cookies and site storage live in the profile so logins
+        // survive a restart; Servo writes them when it shuts down.
+        let mut prefs = servo::Preferences::default();
+        prefs.dom_indexeddb_enabled = true;
+        let mut opts = servo::Opts::default();
+        let dir = crate::platform::data_dir().join("servo");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            opts.config_dir = Some(dir);
+        }
+        let servo = ServoBuilder::default().preferences(prefs).opts(opts).event_loop_waker(Box::new(Wake(wake.clone()))).build();
         // Servo's own log, for debugging: RUST_LOG=warn drift
         if std::env::var_os("RUST_LOG").is_some() {
             servo.setup_logging();

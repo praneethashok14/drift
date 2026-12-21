@@ -596,6 +596,8 @@ impl ApplicationHandler<Wake> for App {
         if let Some(b) = self.browser.as_mut() {
             b.save_state();
         }
+        // Shut Servo down cleanly so it writes cookies and site storage to the profile.
+        self.web = None;
     }
 }
 
