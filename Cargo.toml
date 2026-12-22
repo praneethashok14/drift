@@ -23,6 +23,10 @@ boa_engine = { version = "0.20.0", default-features = false }
 rodio = { version = "0.19", default-features = false }
 servo = "0.9"
 euclid = "0.22"
+# GPU rendering for web pages (the versions Servo 0.9 uses)
+surfman = { version = "0.14", features = ["sm-x11"] }
+gleam = "0.15"
+glow = "0.17"
 url = "2.5"
 http = "1"
 

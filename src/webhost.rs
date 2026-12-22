@@ -9,7 +9,7 @@ use crate::webtab::{WebCmd, WebEvt, WebInput, WebSlot};
 use servo::{
     Code, Cursor, DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePoint, EventLoopWaker, InputEvent, JSValue, Key, KeyState, KeyboardEvent, LoadStatus,
     Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey, RenderingContext, Servo,
-    ServoBuilder, SoftwareRenderingContext, UserContentManager, UserScript, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent,
+    ServoBuilder, UserContentManager, UserScript, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent,
     WheelMode,
 };
 use std::cell::RefCell;
@@ -57,7 +57,7 @@ const ICON_JS: &str = r#"(() => { const l = document.querySelector('link[rel~="i
 
 struct View {
     wv: WebView,
-    ctx: Rc<SoftwareRenderingContext>,
+    ctx: Rc<dyn RenderingContext>,
     win: Option<u64>,
     /// Physical size of the rendering context.
     size: (u32, u32),
@@ -90,7 +90,7 @@ struct Delegate {
     want_icon: RefCell<HashSet<u64>>,
     /// Views opened by pages (window.open, target=_blank) waiting for their address,
     /// with the page that opened them.
-    popups: RefCell<Vec<(WebView, Rc<SoftwareRenderingContext>, Option<u64>)>>,
+    popups: RefCell<Vec<(WebView, Rc<dyn RenderingContext>, Option<u64>)>>,
     /// Loads Drift fetches itself (sites the user chose to continue to despite a
     /// certificate problem, which Servo's network code won't open), by number.
     loads: RefCell<HashMap<u64, servo::WebResourceLoad>>,
@@ -193,8 +193,7 @@ impl WebViewDelegate for Delegate {
     fn request_create_new(&self, parent: WebView, request: servo::CreateNewWebViewRequest) {
         // Servo builds the new view; once it knows where it's going, Drift opens that
         // address in a tab of its own.
-        let Ok(ctx) = SoftwareRenderingContext::new(PhysicalSize::new(64, 64)) else { return };
-        let ctx = Rc::new(ctx);
+        let Some(ctx) = crate::gpu::new_context(PhysicalSize::new(64, 64)) else { return };
         let wv = request.builder(ctx.clone()).build();
         let opener = self.pid(&parent);
         self.popups.borrow_mut().push((wv, ctx, opener));
@@ -492,12 +491,9 @@ impl WebHost {
     }
 
     fn build(&mut self, pid: u64, url: &str, win: Option<u64>, size: (u32, u32), scale: f32) -> Option<View> {
-        let ctx = match SoftwareRenderingContext::new(PhysicalSize::new(size.0, size.1)) {
-            Ok(c) => Rc::new(c),
-            Err(e) => {
-                eprintln!("drift: couldn't start a page renderer: {e:?}");
-                return None;
-            }
+        let Some(ctx) = crate::gpu::new_context(PhysicalSize::new(size.0, size.1)) else {
+            eprintln!("drift: couldn't start a page renderer");
+            return None;
         };
         let _ = ctx.make_current();
         let mut b = WebViewBuilder::new(&self.servo, ctx.clone())

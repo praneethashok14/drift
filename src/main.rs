@@ -10,6 +10,7 @@ mod browser;
 mod engine;
 mod fishing;
 mod gfx;
+mod gpu;
 mod icons;
 mod internal;
 mod net;
