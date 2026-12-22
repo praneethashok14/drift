@@ -251,6 +251,8 @@ fn base64_decode(s: &str) -> Vec<u8> {
 #[derive(Debug, Clone)]
 pub struct Response {
     pub status: u16,
+    /// The status line's reason phrase ("OK", "Not Found"); empty if the server sent none.
+    pub reason: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub url: Url,
@@ -488,7 +490,10 @@ fn read_all(s: &mut dyn Stream) -> Result<Vec<u8>, String> {
                             break;
                         }
                     }
-                    if head.contains("transfer-encoding: chunked") && buf.ends_with(b"0\r\n\r\n") {
+                    // the last chunk ("0" CRLF CRLF) ends the body; look in the body only, since
+                    // the headers can end the same way (GitHub's last one is "X-XSS-Protection: 0")
+                    let body = &buf[end + 4..];
+                    if head.contains("transfer-encoding: chunked") && (body == b"0\r\n\r\n" || body.ends_with(b"\r\n0\r\n\r\n")) {
                         break;
                     }
                 }
@@ -545,7 +550,7 @@ pub fn fetch(url: &Url, method: &str, body: Option<&[u8]>, jar: Option<&Jar>) ->
                 let bytes = if meta.ends_with(";base64") { base64_decode(&String::from_utf8_lossy(&percent_decode(data))) } else { percent_decode(data) };
                 let ct = meta.trim_end_matches(";base64");
                 let ct = if ct.is_empty() { "text/plain" } else { ct };
-                return Ok(Response { status: 200, headers: vec![("content-type".into(), ct.into())], body: bytes, url });
+                return Ok(Response { status: 200, reason: "OK".into(), headers: vec![("content-type".into(), ct.into())], body: bytes, url });
             }
             "file" => {
                 let p = String::from_utf8_lossy(&percent_decode(url.path.split('?').next().unwrap_or(""))).to_string();
@@ -563,11 +568,11 @@ pub fn fetch(url: &Url, method: &str, body: Option<&[u8]>, jar: Option<&Jar>) ->
                         html.push_str(&format!("<li><a href=\"file://{base}{e}\">{e}</a></li>"));
                     }
                     html.push_str("</ul></body></html>");
-                    return Ok(Response { status: 200, headers: vec![("content-type".into(), "text/html".into())], body: html.into_bytes(), url });
+                    return Ok(Response { status: 200, reason: "OK".into(), headers: vec![("content-type".into(), "text/html".into())], body: html.into_bytes(), url });
                 }
                 let data = std::fs::read(&p).map_err(|e| format!("{}: {e}", p))?;
                 let ct = guess_type(&p);
-                return Ok(Response { status: 200, headers: vec![("content-type".into(), ct.into())], body: data, url });
+                return Ok(Response { status: 200, reason: "OK".into(), headers: vec![("content-type".into(), ct.into())], body: data, url });
             }
             "http" | "https" => {}
             s => return Err(format!("Drift doesn't know how to open {s}: links")),
@@ -597,6 +602,7 @@ pub fn fetch(url: &Url, method: &str, body: Option<&[u8]>, jar: Option<&Jar>) ->
         let mut lines = head.split("\r\n");
         let status_line = lines.next().unwrap_or("");
         let status: u16 = status_line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let reason = status_line.splitn(3, ' ').nth(2).unwrap_or("").trim().to_string();
         let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
         if let Some(j) = jar {
             let mut jar = j.lock().unwrap();
@@ -646,7 +652,7 @@ pub fn fetch(url: &Url, method: &str, body: Option<&[u8]>, jar: Option<&Jar>) ->
                 continue;
             }
         }
-        return Ok(Response { status, headers, body: bodyb, url });
+        return Ok(Response { status, reason, headers, body: bodyb, url });
     }
     Err("Too many redirects".into())
 }
@@ -703,5 +709,37 @@ mod tests {
         assert_eq!(b.resolve("//other.org/p").unwrap().to_string(), "https://other.org/p");
         assert_eq!(b.resolve("#top").unwrap().to_string(), "https://example.com/a/b/c.html?x=1#top");
         assert_eq!(Url::parse("http://h:8080").unwrap().to_string(), "http://h:8080/");
+    }
+}
+
+#[cfg(test)]
+mod chunk_end_tests {
+    use super::*;
+    struct Feed(Vec<Vec<u8>>);
+    impl std::io::Read for Feed {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let c = self.0.remove(0);
+            b[..c.len()].copy_from_slice(&c);
+            Ok(c.len())
+        }
+    }
+    impl std::io::Write for Feed {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn headers_ending_in_zero_are_not_the_last_chunk() {
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-XSS-Protection: 0\r\n\r\n".to_vec();
+        let body = b"5\r\nhello\r\n0\r\n\r\n".to_vec();
+        let mut f = Feed(vec![head, body]);
+        let raw = read_all(&mut f).unwrap();
+        assert!(raw.ends_with(b"hello\r\n0\r\n\r\n"));
     }
 }

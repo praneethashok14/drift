@@ -140,7 +140,8 @@ pub fn spawn_load(page: u64, load: u64, src: Source, vw: f32, jar: Option<Jar>, 
                         blank && (200..300).contains(&resp.status) && method == "GET"
                     };
                     if show_ours {
-                        let html = crate::errpages::page(crate::errpages::Problem::Status(resp.status), &final_url.to_string());
+                        let says = crate::errpages::website_says(resp.status, &resp.reason, resp.header("server"));
+                        let html = crate::errpages::page(crate::errpages::Problem::Status(resp.status, Some(&says)), &final_url.to_string());
                         (final_url, html)
                     } else if ct.starts_with("image/") && (!ct.contains("svg") || is_svg(&resp.body)) {
                         let src = final_url.to_string();

@@ -74,7 +74,7 @@ pub fn page(b: &Browser, url: &Url) -> String {
         "status" => {
             // drift://status/404 previews a status page
             let code = raw.rsplit('/').next().and_then(|c| c.parse().ok()).unwrap_or(404);
-            crate::errpages::page(crate::errpages::Problem::Status(code), &raw)
+            crate::errpages::page(crate::errpages::Problem::Status(code, Some(&crate::errpages::website_says(code, "", None))), &raw)
         }
         "cert" => crate::errpages::cert_details(&q_param(url, "u").unwrap_or_default(), &q_param(url, "e").unwrap_or_else(|| "ERR_CERT_INVALID".into())),
         "offline" => {
@@ -84,7 +84,7 @@ pub fn page(b: &Browser, url: &Url) -> String {
         }
         // drawn natively by the browser (see ui.rs); this is the page underneath
         "fishing" => "<!doctype html><html><head><title>Drift Fishing</title></head><body style=\"margin:0;background:#0c1228\"></body></html>".into(),
-        _ => crate::errpages::page(crate::errpages::Problem::Status(404), &raw),
+        _ => crate::errpages::page(crate::errpages::Problem::Status(404, None), &raw),
     }
 }
 
