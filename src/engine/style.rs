@@ -60,6 +60,8 @@ impl Color {
 pub enum Len {
     Px(f32),
     Percent(f32),
+    /// `calc()` mixing both: px + percent% of the base.
+    Calc(f32, f32),
     Auto,
 }
 
@@ -68,6 +70,7 @@ impl Len {
         match self {
             Len::Px(p) => p,
             Len::Percent(p) => base * p / 100.0,
+            Len::Calc(px, p) => px + base * p / 100.0,
             Len::Auto => 0.0,
         }
     }
@@ -276,6 +279,7 @@ fn parse_translate(v: &str, bare: bool, em: f32, vw: f32) -> Option<(Len, Len)> 
         let (px, pc) = match len {
             Len::Px(v) => (v, 0.0),
             Len::Percent(p) => (0.0, p),
+            Len::Calc(v, p) => (v, p),
             Len::Auto => (0.0, 0.0),
         };
         if horiz { x += px; xp += pc } else { y += px; yp += pc }
@@ -804,8 +808,10 @@ pub fn parse_len(s: &str, em: f32, vw: f32) -> Option<Len> {
     if s == "auto" || s == "none" || s == "fit-content" || s == "max-content" || s == "min-content" {
         return Some(Len::Auto);
     }
-    if let Some(inner) = s.strip_prefix("calc(").and_then(|r| r.strip_suffix(')')) {
-        return calc(inner, em, vw).map(Len::Px);
+    if s.starts_with("calc(") || s.starts_with("min(") || s.starts_with("max(") || s.starts_with("clamp(") {
+        if let Some(v) = calc_len(&s, em, vw) {
+            return Some(v);
+        }
     }
     if let Some(inner) = s.strip_prefix("min(").or_else(|| s.strip_prefix("max(")).or_else(|| s.strip_prefix("clamp(")).and_then(|r| r.strip_suffix(')')) {
         // pick a reasonable component: for clamp the middle one, for min/max the first px-like.
@@ -855,6 +861,166 @@ fn split_unit(s: &str) -> Option<(f32, &str)> {
     Some((n, &s[idx..]))
 }
 
+/// A calc() value: `px` + `pct`% of the base, or a plain number when `num`.
+#[derive(Clone, Copy, Debug)]
+struct CalcV {
+    px: f32,
+    pct: f32,
+    num: bool,
+}
+
+/// Evaluates calc()/min()/max()/clamp() (nested, with + - * / and parentheses) to a
+/// length. min/max/clamp over values that mix in percentages can't be decided without
+/// the base, so those give up and the caller picks an argument.
+fn calc_len(s: &str, em: f32, vw: f32) -> Option<Len> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let v = calc_expr(b, &mut i, em, vw)?;
+    if v.num {
+        return if v.px == 0.0 { Some(Len::Px(0.0)) } else { None };
+    }
+    Some(if v.pct == 0.0 {
+        Len::Px(v.px)
+    } else if v.px == 0.0 {
+        Len::Percent(v.pct)
+    } else {
+        Len::Calc(v.px, v.pct)
+    })
+}
+
+fn calc_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && b[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+// sum := product (('+' | '-') product)*
+fn calc_expr(b: &[u8], i: &mut usize, em: f32, vw: f32) -> Option<CalcV> {
+    let mut acc = calc_product(b, i, em, vw)?;
+    loop {
+        calc_ws(b, i);
+        let Some(&op) = b.get(*i) else { break };
+        if op != b'+' && op != b'-' {
+            break;
+        }
+        *i += 1;
+        let r = calc_product(b, i, em, vw)?;
+        let k = if op == b'+' { 1.0 } else { -1.0 };
+        if acc.num != r.num {
+            // 0 mixed with a length is fine; any other number + length is invalid
+            if (acc.num && acc.px != 0.0) || (r.num && r.px != 0.0) {
+                return None;
+            }
+        }
+        acc = CalcV { px: acc.px + k * r.px, pct: acc.pct + k * r.pct, num: acc.num && r.num };
+    }
+    Some(acc)
+}
+
+// product := unit (('*' | '/') unit)*
+fn calc_product(b: &[u8], i: &mut usize, em: f32, vw: f32) -> Option<CalcV> {
+    let mut acc = calc_unit(b, i, em, vw)?;
+    loop {
+        calc_ws(b, i);
+        let Some(&op) = b.get(*i) else { break };
+        if op != b'*' && op != b'/' {
+            break;
+        }
+        *i += 1;
+        let r = calc_unit(b, i, em, vw)?;
+        if op == b'*' {
+            acc = if acc.num {
+                CalcV { px: r.px * acc.px, pct: r.pct * acc.px, num: r.num }
+            } else if r.num {
+                CalcV { px: acc.px * r.px, pct: acc.pct * r.px, num: false }
+            } else {
+                return None;
+            };
+        } else {
+            if !r.num || r.px == 0.0 {
+                return None;
+            }
+            acc = CalcV { px: acc.px / r.px, pct: acc.pct / r.px, num: acc.num };
+        }
+    }
+    Some(acc)
+}
+
+fn calc_unit(b: &[u8], i: &mut usize, em: f32, vw: f32) -> Option<CalcV> {
+    calc_ws(b, i);
+    let rest = std::str::from_utf8(&b[*i..]).ok()?;
+    // a function or a bracket
+    for f in ["calc(", "min(", "max(", "clamp(", "("] {
+        if rest.starts_with(f) {
+            *i += f.len();
+            let mut args = vec![calc_expr(b, i, em, vw)?];
+            loop {
+                calc_ws(b, i);
+                match b.get(*i) {
+                    Some(b',') => {
+                        *i += 1;
+                        args.push(calc_expr(b, i, em, vw)?);
+                    }
+                    Some(b')') => {
+                        *i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            return match f {
+                "calc(" | "(" if args.len() == 1 => Some(args[0]),
+                "min(" | "max(" | "clamp(" => {
+                    if args.iter().any(|a| a.pct != 0.0) {
+                        return None;
+                    }
+                    let vals: Vec<f32> = args.iter().map(|a| a.px).collect();
+                    let num = args.iter().all(|a| a.num);
+                    let v = match f {
+                        "min(" => vals.iter().cloned().fold(f32::INFINITY, f32::min),
+                        "max(" => vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
+                        _ if vals.len() == 3 => vals[1].max(vals[0]).min(vals[2]),
+                        _ => return None,
+                    };
+                    Some(CalcV { px: v, pct: 0.0, num })
+                }
+                _ => None,
+            };
+        }
+    }
+    // a number with an optional unit
+    let start = *i;
+    let mut j = *i;
+    if j < b.len() && (b[j] == b'-' || b[j] == b'+') {
+        j += 1;
+    }
+    while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'.') {
+        j += 1;
+    }
+    if j < b.len() && (b[j] == b'e' || b[j] == b'E') && b.get(j + 1).map(|c| c.is_ascii_digit() || *c == b'-').unwrap_or(false) && !b[j..].starts_with(b"em") && !b[j..].starts_with(b"ex") {
+        j += 2;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+    }
+    let num: f32 = std::str::from_utf8(&b[start..j]).ok()?.parse().ok()?;
+    let us = j;
+    while j < b.len() && (b[j].is_ascii_alphabetic() || b[j] == b'%') {
+        j += 1;
+    }
+    let unit = std::str::from_utf8(&b[us..j]).ok()?;
+    *i = j;
+    if unit.is_empty() {
+        return Some(CalcV { px: num, pct: 0.0, num: true });
+    }
+    match parse_len(&format!("{num}{unit}"), em, vw)? {
+        Len::Px(p) => Some(CalcV { px: p, pct: 0.0, num: false }),
+        Len::Percent(p) => Some(CalcV { px: 0.0, pct: p, num: false }),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
 fn calc(expr: &str, em: f32, vw: f32) -> Option<f32> {
     // very small evaluator: terms separated by + and - (spaces required per spec), * and / with numbers
     let toks: Vec<&str> = expr.split_whitespace().collect();
@@ -869,7 +1035,7 @@ fn calc(expr: &str, em: f32, vw: f32) -> Option<f32> {
             _ => {
                 let mut v = match parse_len(t.trim_matches(|c| c == '(' || c == ')'), em, vw)? {
                     Len::Px(p) => p,
-                    Len::Percent(_) => return None,
+                    Len::Percent(_) | Len::Calc(..) => return None,
                     Len::Auto => return None,
                 };
                 while i + 2 < toks.len() && (toks[i + 1] == "*" || toks[i + 1] == "/") {
@@ -1111,6 +1277,7 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
                 st.font_size = match l {
                     Len::Px(x) => x,
                     Len::Percent(pc) => p.font_size * pc / 100.0,
+                    Len::Calc(x, pc) => x + p.font_size * pc / 100.0,
                     Len::Auto => p.font_size,
                 }
                 .clamp(1.0, 1000.0);
@@ -1669,5 +1836,22 @@ fn presentational(e: &Element, st: &mut Style) {
     }
     if e.attr("hidden").is_some() {
         st.display = Display::None;
+    }
+}
+
+#[cfg(test)]
+mod calc_tests {
+    use super::*;
+    #[test]
+    fn calc_values() {
+        let l = |s: &str| parse_len(s, 16.0, 1000.0);
+        assert_eq!(l("calc(-1 * 20px)"), Some(Len::Px(-20.0)));
+        assert_eq!(l("calc(100% - 20px)"), Some(Len::Calc(-20.0, 100.0)));
+        assert_eq!(l("calc((64px + 4px) - 1px)"), Some(Len::Px(67.0)));
+        assert_eq!(l("calc(50% / 2)"), Some(Len::Percent(25.0)));
+        assert_eq!(l("calc(2 * (1em + 2px))"), Some(Len::Px(36.0)));
+        assert_eq!(l("min(10px, 2em)"), Some(Len::Px(10.0)));
+        assert_eq!(l("clamp(10px, 5vw, 40px)"), Some(Len::Px(40.0)));
+        assert_eq!(l("calc(1.5e1px)"), Some(Len::Px(15.0)));
     }
 }

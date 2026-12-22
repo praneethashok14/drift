@@ -24,6 +24,7 @@ fn track_sz(t: &Track, basis: Option<f32>) -> Sz {
     let len = |l: &Len| match l {
         Len::Px(v) => Some(*v),
         Len::Percent(p) => basis.map(|b| b * p / 100.0),
+        Len::Calc(px, p) => basis.map(|b| px + b * p / 100.0),
         Len::Auto => None,
     };
     match t {

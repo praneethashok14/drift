@@ -110,6 +110,24 @@ impl Output {
             l.0.shift(dx, dy);
         }
     }
+    /// Shift only what was painted between two marks.
+    fn shift_range(&mut self, a: Mark, b: Mark, dx: f32, dy: f32) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        for i in &mut self.items[a.0..b.0] {
+            i.shift(dx, dy);
+        }
+        for l in &mut self.links[a.1..b.1] {
+            l.0.shift(dx, dy);
+        }
+        for l in &mut self.inputs[a.2..b.2] {
+            l.0.shift(dx, dy);
+        }
+        for l in &mut self.boxes[a.3..b.3] {
+            l.0.shift(dx, dy);
+        }
+    }
     fn append(&mut self, mut o: Output, dx: f32, dy: f32) {
         let m = self.mark();
         self.items.append(&mut o.items);
@@ -151,6 +169,9 @@ pub struct Layout<'a> {
     cb_next: bool,
     /// A used height for the next `block` call (absolute boxes with top and bottom set).
     force_h: Option<f32>,
+    /// Definite content heights of the boxes being laid out, innermost last, that
+    /// percentage heights resolve against (None: auto, so `height: N%` is auto too).
+    def_h: Vec<Option<f32>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -247,7 +268,7 @@ fn roman(mut n: usize, upper: bool) -> String {
 
 impl<'a> Layout<'a> {
     pub fn new(doc: &'a Document, styles: &'a [Arc<Style>], fonts: &'a Fonts, images: &'a HashMap<String, (u32, u32)>, form: &'a FormState) -> Self {
-        Layout { doc, styles, fonts, images, form, out: Output::default(), baseline_probe: None, intrinsic_cache: HashMap::new(), depth: 0, abs: vec![], cb_next: false, force_h: None }
+        Layout { doc, styles, fonts, images, form, out: Output::default(), baseline_probe: None, intrinsic_cache: HashMap::new(), depth: 0, abs: vec![], cb_next: false, force_h: None, def_h: vec![Some(view_h())] }
     }
 
     fn st(&self, n: NodeId) -> &Arc<Style> {
@@ -406,6 +427,18 @@ impl<'a> Layout<'a> {
             self.out.items.push(Item::Rect { r: R::default(), color: Color::TRANSPARENT, radius: 0.0 });
         }
         let mark = self.out.mark();
+        // a definite height, known before the contents, for percentages inside to use
+        let vpad = pt + pb + bt + bb;
+        let parent_h = self.def_h.last().copied().flatten();
+        let definite = match st.height {
+            Len::Px(v) => Some(if st.border_box { (v - vpad).max(0.0) } else { v }),
+            Len::Percent(_) | Len::Calc(..) => parent_h.map(|ph| {
+                let v = st.height.resolve(ph);
+                if st.border_box { (v - vpad).max(0.0) } else { v }
+            }),
+            Len::Auto => forced_h.map(|fh| (fh - mt - mb - vpad).max(0.0)),
+        };
+        self.def_h.push(definite);
         let content_h = if replaced {
             let (_, ih) = self.image_size(n, &st, w);
             let h = st.height.resolve_opt(0.0).unwrap_or(ih * if st.width.is_auto() { 1.0 } else { w / self.image_size(n, &st, avail).0.max(1.0) });
@@ -421,10 +454,12 @@ impl<'a> Layout<'a> {
                 _ => self.block_contents(n, cx, cy, w),
             }
         };
+        self.def_h.pop();
         let mut h = match st.height {
             Len::Px(v) => {
                 if st.border_box { (v - pt - pb - bt - bb).max(0.0) } else { v }
             }
+            Len::Percent(_) | Len::Calc(..) if definite.is_some() && !replaced => definite.unwrap_or(content_h),
             _ => match forced_h {
                 Some(fh) => (fh - mt - mb - pt - pb - bt - bb).max(0.0),
                 None => content_h,
@@ -613,9 +648,10 @@ impl<'a> Layout<'a> {
             }
             let mt = len_px(cst.margin[0], w);
             let mb = len_px(cst.margin[2], w);
-            // collapse adjacent vertical margins
-            let collapsed = pending_margin.max(mt) - mt;
-            let top = cy + collapsed;
+            // collapse adjacent vertical margins: the largest positive one plus the most
+            // negative one (so a negative margin pulls the box up)
+            let m = pending_margin.max(mt).max(0.0) + pending_margin.min(mt).min(0.0);
+            let top = cy + m - mt;
             let (_, h) = self.block(c, x, top, w, WMode::Fill);
             cy = top + h - mb;
             pending_margin = mb;
@@ -1685,7 +1721,7 @@ impl<'a> Layout<'a> {
                 let cs = self.st(c).clone();
                 let basis = if cs.flex_basis.is_auto() { cs.width } else { cs.flex_basis };
                 match basis {
-                    Len::Px(_) | Len::Percent(_) => {
+                    Len::Px(_) | Len::Percent(_) | Len::Calc(..) => {
                         let inner = basis.resolve(w);
                         let hp = len_px(cs.padding[1], w) + len_px(cs.padding[3], w) + cs.border_w[1] + cs.border_w[3];
                         (if cs.border_box { inner } else { inner + hp }) + len_px(cs.margin[1], w) + len_px(cs.margin[3], w)
@@ -1819,8 +1855,32 @@ impl<'a> Layout<'a> {
                 }
             }
             let line_h = placed.iter().map(|p| p.1).fold(0.0, f32::max);
-            let line_h = if lines.len() == 1 && li == 0 { match st.height { Len::Px(hh) if st.align_items == Align::Center => line_h.max(hh - len_px(st.padding[0], w) - len_px(st.padding[2], w)), _ => line_h } } else { line_h };
+            // a single line fills the container's definite height (and is centred in it)
+            let line_h = match self.def_h.last().copied().flatten() {
+                Some(dh) if lines.len() == 1 && li == 0 => line_h.max(dh),
+                _ => line_h,
+            };
+            // ... and its min-height, which also decides the container's final height
+            let line_h = if lines.len() == 1 && li == 0 {
+                let parent_h = self.def_h.len().checked_sub(2).and_then(|i| self.def_h[i]);
+                let mh = match st.min_height {
+                    Len::Px(v) => Some(v),
+                    Len::Percent(_) | Len::Calc(..) => parent_h.map(|ph| st.min_height.resolve(ph)),
+                    Len::Auto => None,
+                };
+                match mh {
+                    Some(v) => {
+                        let vpad = len_px(st.padding[0], w) + len_px(st.padding[2], w) + st.border_w[0] + st.border_w[2];
+                        line_h.max(if st.border_box { v - vpad } else { v })
+                    }
+                    None => line_h,
+                }
+            } else {
+                line_h
+            };
             let item_nodes: Vec<NodeId> = line.iter().map(|&i| kids[i]).collect();
+            let end = self.out.mark();
+            let marks: Vec<Mark> = placed.iter().map(|p| p.0).collect();
             for (pi, (m, h)) in placed.into_iter().enumerate() {
                 let dy = match st.align_items {
                     Align::Center => (line_h - h) / 2.0,
@@ -1828,7 +1888,9 @@ impl<'a> Layout<'a> {
                     _ => 0.0,
                 };
                 if dy > 0.0 {
-                    self.out.shift_from(m, 0.0, dy);
+                    // just this item: shifting from its mark on would move the ones after it too
+                    let next = marks.get(pi + 1).copied().unwrap_or(end);
+                    self.out.shift_range(m, next, 0.0, dy);
                 } else if st.align_items == Align::Stretch && h < line_h {
                     self.stretch_item(m, item_nodes[pi], line_h - h);
                 }
