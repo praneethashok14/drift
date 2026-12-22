@@ -19,6 +19,7 @@ enum Token {
     Start(String, Vec<(String, String)>, bool),
     End(String),
     Text(String),
+    Comment(String),
 }
 
 pub fn decode_entities(s: &str) -> String {
@@ -99,6 +100,8 @@ fn tokenize(src: &str) -> Vec<Token> {
         }
         if src[i..].starts_with("<!--") {
             let end = src[i + 4..].find("-->").map(|p| i + 4 + p + 3).unwrap_or(n);
+            let inner_end = if end >= i + 7 && src[..end].ends_with("-->") { end - 3 } else { end };
+            toks.push(Token::Comment(src[i + 4..inner_end.max(i + 4)].to_string()));
             i = end;
             text_start = i;
             continue;
@@ -219,6 +222,11 @@ pub fn parse(src: &str) -> Document {
 
     for tok in tokens {
         match tok {
+            Token::Comment(t) => {
+                if let Some(&parent) = stack.last() {
+                    doc.add(parent, NodeKind::Comment(t));
+                }
+            }
             Token::Text(t) => {
                 let raw_parent = stack.last().map(|&p| RAW_TEXT.contains(&doc.tag(p))).unwrap_or(false);
                 if !raw_parent {

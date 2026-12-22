@@ -559,6 +559,45 @@ fn dechunk(mut b: &[u8]) -> Vec<u8> {
 pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) Drift/0.1 (own engine; like Gecko)";
 
 pub fn fetch(url: &Url, method: &str, body: Option<&[u8]>, jar: Option<&Jar>) -> Result<Response, String> {
+    fetch_with(url, method, body, &[], jar)
+}
+
+/// Request headers a page may not set (the browser owns them).
+fn forbidden_header(k: &str) -> bool {
+    matches!(
+        k,
+        "host" | "connection" | "content-length" | "cookie" | "cookie2" | "user-agent" | "accept-encoding" | "accept-charset" | "transfer-encoding" | "te" | "trailer" | "upgrade" | "keep-alive" | "expect" | "date" | "dnt" | "via" | "referer" | "origin"
+    ) || k.starts_with("proxy-")
+        || k.starts_with("sec-")
+}
+
+/// `fetch` with extra request headers (as a page's `fetch()` or XHR sets them).
+pub fn fetch_with(url: &Url, method: &str, body: Option<&[u8]>, headers: &[(String, String)], jar: Option<&Jar>) -> Result<Response, String> {
+    fetch_as(url, method, body, headers, &[], jar)
+}
+
+/// The `Sec-Fetch-Site` a request from `page` to `url` carries.
+pub fn fetch_site(page: &Url, url: &Url) -> &'static str {
+    if page.host.is_empty() {
+        "none"
+    } else if page.scheme == url.scheme && page.host == url.host && page.port == url.port {
+        "same-origin"
+    } else if crate::perms::site_of(&page.host) == crate::perms::site_of(&url.host) {
+        "same-site"
+    } else {
+        "cross-site"
+    }
+}
+
+/// `fetch_with` plus headers the browser itself sets (`browser`: Sec-Fetch-*, Referer,
+/// Origin), which aren't filtered like the page's own.
+pub fn fetch_as(url: &Url, method: &str, body: Option<&[u8]>, headers: &[(String, String)], browser: &[(String, String)], jar: Option<&Jar>) -> Result<Response, String> {
+    let extra: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.replace(['\r', '\n'], " ")))
+        .filter(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') && !forbidden_header(k))
+        .chain(browser.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.replace(['\r', '\n'], " "))))
+        .collect();
     let mut url = url.clone();
     let mut method = method.to_string();
     let mut body = body.map(|b| b.to_vec());
@@ -599,17 +638,30 @@ pub fn fetch(url: &Url, method: &str, body: Option<&[u8]>, jar: Option<&Jar>) ->
             s => return Err(format!("Drift doesn't know how to open {s}: links")),
         }
         let mut s = connect(&url)?;
+        let has = |k: &str| extra.iter().any(|(n, _)| n == k);
         let mut req = format!(
-            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
             url.path, if url.port == 443 || url.port == 80 { url.host.clone() } else { format!("{}:{}", url.host, url.port) }
         );
+        if !has("accept") {
+            req.push_str("Accept: text/html,application/xhtml+xml,text/css,image/*,*/*;q=0.8\r\n");
+        }
+        if !has("accept-language") {
+            req.push_str("Accept-Language: en-US,en;q=0.9\r\n");
+        }
+        for (k, v) in &extra {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
         if let Some(j) = jar {
             if let Some(c) = j.lock().unwrap().header_for(&url.host) {
                 req.push_str(&format!("Cookie: {c}\r\n"));
             }
         }
         if let Some(b) = &body {
-            req.push_str(&format!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", b.len()));
+            if !has("content-type") {
+                req.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+            }
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
         }
         req.push_str("\r\n");
         s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;

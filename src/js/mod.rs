@@ -6,6 +6,8 @@
 //! changes the thread sends a fresh snapshot back to the page, which restyles and lays
 //! it out again. Clicks, typing and form submits are delivered to the thread as events.
 
+mod modules;
+
 use crate::engine::css;
 use crate::engine::dom::{Document, Element, NodeId, NodeKind};
 use crate::net::{self, Jar, Url};
@@ -21,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PRELUDE: &str = include_str!("prelude.js");
+const INTL: &str = include_str!("intl.js");
 
 /// Layout facts the page shares with its script thread.
 #[derive(Default)]
@@ -55,6 +58,8 @@ pub enum JsIn {
     Eval(String),
     /// Settle a pending promise created by a request to the browser (JSON value).
     Resolve { id: u32, value: String },
+    /// A stylesheet fetched on a worker (None: it failed).
+    Css { url: String, text: Option<String> },
 }
 
 /// Things scripts ask the browser to do.
@@ -91,6 +96,8 @@ impl JsHandle {
 }
 
 struct St {
+    /// This script thread's own inbox (workers post finished fetches to it).
+    self_tx: Option<Sender<JsIn>>,
     doc: Document,
     dirty: bool,
     url: Url,
@@ -110,6 +117,8 @@ struct St {
     focused: Option<NodeId>,
     css_sig: String,
     css_cache: HashMap<String, String>,
+    /// Stylesheets being fetched on a worker (their links fire `load` when they arrive).
+    css_pending: HashSet<String>,
     seen_imgs: HashSet<String>,
     policy: crate::perms::Policy,
     /// Transient user activation (Chrome keeps it for 5 s after a click or key press).
@@ -183,6 +192,7 @@ native!(n_ntype, |a, ctx| {
     Ok(JsValue::from(with(|st| match i.map(|i| &st.doc.nodes[i].kind) {
         Some(NodeKind::Document) => 9,
         Some(NodeKind::Text(_)) => 3,
+        Some(NodeKind::Comment(_)) => 8,
         Some(NodeKind::Element(e)) if e.tag == "#fragment" => 11,
         Some(_) => 1,
         None => 0,
@@ -351,6 +361,10 @@ native!(n_create, |a, ctx| {
 native!(n_create_text, |a, ctx| {
     let t = s(a, 0, ctx)?;
     Ok(JsValue::from(with(|st| st.doc.add_detached(NodeKind::Text(t)) as f64)))
+});
+native!(n_create_comment, |a, ctx| {
+    let t = s(a, 0, ctx)?;
+    Ok(JsValue::from(with(|st| st.doc.add_detached(NodeKind::Comment(t)) as f64)))
 });
 native!(n_rect, |a, ctx| {
     let i = id(a, 0, ctx)?;
@@ -733,23 +747,88 @@ native!(n_store_keys, |a, ctx| {
     v.sort();
     Ok(strs(v, ctx))
 });
+/// One HTTP request for page scripts, as `fetch` and XHR make it: returns
+/// [status, text, final url, content type, headers JSON, reason] (status 0 on failure).
+fn page_fetch(method: &str, url: &str, body: &str, hjson: &str, base: &Url, jar: Option<&Jar>) -> (u16, String, String, String, String, String) {
+    let headers: Vec<(String, String)> = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(hjson)
+        .map(|m| m.into_iter().map(|(k, v)| (k, v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect())
+        .unwrap_or_default();
+    let r = base.resolve(url).map(|u| {
+        let jar = crate::perms::jar_for(base, &u, jar);
+        let site = net::fetch_site(base, &u);
+        let mut browser = vec![
+            ("Sec-Fetch-Site".to_string(), site.to_string()),
+            ("Sec-Fetch-Mode".to_string(), "cors".to_string()),
+            ("Sec-Fetch-Dest".to_string(), "empty".to_string()),
+        ];
+        if !base.host.is_empty() {
+            // strict-origin-when-cross-origin: the full page URL same-origin, else its origin
+            let page = base.to_string();
+            let origin = format!("{}://{}{}", base.scheme, base.host, if base.port == 443 || base.port == 80 { String::new() } else { format!(":{}", base.port) });
+            browser.push(("Referer".into(), if site == "same-origin" { page.split('#').next().unwrap_or("").to_string() } else { format!("{origin}/") }));
+            if site != "same-origin" || !matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
+                browser.push(("Origin".into(), origin));
+            }
+        }
+        net::fetch_as(&u, method, if body.is_empty() { None } else { Some(body.as_bytes()) }, &headers, &browser, jar.as_ref())
+    });
+    if js_debug() {
+        let st = match &r { Some(Ok(x)) => x.status.to_string(), Some(Err(e)) => e.clone(), None => "bad url".into() };
+        eprintln!("[fetch] {method} {} -> {st}  headers {hjson}{}", url.chars().take(140).collect::<String>(), if body.is_empty() { String::new() } else { format!("  body {}", body.chars().take(600).collect::<String>()) });
+    }
+    match r {
+        Some(Ok(resp)) => {
+            let ct = resp.content_type();
+            // response headers for JS (cookies stay with the browser)
+            let mut hm = serde_json::Map::new();
+            for (k, v) in &resp.headers {
+                if k == "set-cookie" || k == "set-cookie2" {
+                    continue;
+                }
+                match hm.get_mut(k) {
+                    Some(serde_json::Value::String(old)) => {
+                        old.push_str(", ");
+                        old.push_str(v);
+                    }
+                    _ => {
+                        hm.insert(k.clone(), serde_json::Value::String(v.clone()));
+                    }
+                }
+            }
+            (resp.status, net::decode_text(&resp.body, &ct), resp.url.to_string(), ct, serde_json::Value::Object(hm).to_string(), resp.reason.clone())
+        }
+        _ => (0, String::new(), url.to_string(), String::new(), "{}".into(), String::new()),
+    }
+}
+
 native!(n_fetch, |a, ctx| {
     let method = s(a, 0, ctx)?;
     let url = s(a, 1, ctx)?;
     let body = s(a, 2, ctx)?;
+    let hjson = if a.len() > 3 { s(a, 3, ctx)? } else { String::new() };
     let (jar, base) = with(|st| (st.jar.clone(), st.url.clone()));
-    let r = base.resolve(&url).map(|u| {
-        let jar = crate::perms::jar_for(&base, &u, jar.as_ref());
-        net::fetch(&u, &method, if body.is_empty() { None } else { Some(body.as_bytes()) }, jar.as_ref())
-    });
-    let out: Vec<JsValue> = match r {
-        Some(Ok(resp)) => {
-            let ct = resp.content_type();
-            vec![JsValue::from(resp.status as f64), jstr(&net::decode_text(&resp.body, &ct)), jstr(&resp.url.to_string()), jstr(&ct)]
-        }
-        _ => vec![JsValue::from(0), jstr(""), jstr(&url), jstr("")],
-    };
+    let (status, text, u, ct, hs, reason) = page_fetch(&method, &url, &body, &hjson, &base, jar.as_ref());
+    let out: Vec<JsValue> = vec![JsValue::from(status as f64), jstr(&text), jstr(&u), jstr(&ct), jstr(&hs), jstr(&reason)];
     Ok(JsArray::from_iter(out, ctx).into())
+});
+
+// `fetch` without blocking the script thread: the request runs on a worker and its
+// result settles browser request `id` ([status, text, url, type, headers, reason]).
+native!(n_fetch_async, |a, ctx| {
+    let method = s(a, 0, ctx)?;
+    let url = s(a, 1, ctx)?;
+    let body = s(a, 2, ctx)?;
+    let hjson = s(a, 3, ctx)?;
+    let id = a.get_or_undefined(4).to_number(ctx)? as u32;
+    let (jar, base, tx) = with(|st| (st.jar.clone(), st.url.clone(), st.self_tx.clone()));
+    std::thread::spawn(move || {
+        let (status, text, u, ct, hs, reason) = page_fetch(&method, &url, &body, &hjson, &base, jar.as_ref());
+        let value = serde_json::json!([status, text, u, ct, hs, reason]).to_string();
+        if let Some(tx) = tx {
+            let _ = tx.send(JsIn::Resolve { id, value });
+        }
+    });
+    Ok(JsValue::undefined())
 });
 native!(n_parse_url, |a, ctx| {
     let u = s(a, 0, ctx)?;
@@ -827,7 +906,7 @@ fn install(ctx: &mut Context) {
         ("text", n_text, 1), ("setText", n_set_text, 2), ("insert", n_insert, 3), ("detach", n_detach, 1), ("clone", n_clone, 2),
         ("contains", n_contains, 2), ("getA", n_get_a, 2), ("setA", n_set_a, 3), ("remA", n_rem_a, 2), ("attrs", n_attrs, 1),
         ("html", n_html, 2), ("setHtml", n_set_html, 2), ("qs", n_qs, 2), ("qsa", n_qsa, 2), ("matches", n_matches, 2),
-        ("byId", n_by_id, 1), ("byTag", n_by_tag, 1), ("docEl", n_doc_el, 0), ("create", n_create, 1), ("createText", n_create_text, 1),
+        ("byId", n_by_id, 1), ("byTag", n_by_tag, 1), ("docEl", n_doc_el, 0), ("create", n_create, 1), ("createText", n_create_text, 1), ("createComment", n_create_comment, 1),
         ("rect", n_rect, 1), ("cstyle", n_cstyle, 2), ("scrollTo", n_scroll_to, 1), ("focus", n_focus, 1), ("focused", n_focused, 0), ("val", n_val, 1),
         ("setVal", n_set_val, 2), ("checked", n_checked, 1), ("setChecked", n_set_checked, 2), ("submit", n_submit, 1),
         ("resolve", n_resolve, 1), ("title", n_title, 0), ("setTitle", n_set_title, 1), ("ready", n_ready, 0), ("cookie", n_cookie, 0),
@@ -837,7 +916,7 @@ fn install(ctx: &mut Context) {
         ("setUrl", n_set_url, 1), ("histGo", n_hist_go, 1), ("ua", n_ua, 0), ("platform", n_platform, 0), ("clip", n_clip, 1),
         ("perm", n_perm, 1), ("permAsk", n_perm_ask, 2), ("policy", n_policy, 1), ("policyList", n_policy_list, 0), ("secure", n_secure, 0),
         ("gesture", n_gesture, 0), ("lna", n_lna, 1), ("notify", n_notify, 2), ("clipRead", n_clip_read, 1), ("fullscreen", n_fullscreen, 1),
-        ("store", n_store, 4), ("storeKeys", n_store_keys, 1), ("fetch", n_fetch, 4), ("parseUrl", n_parse_url, 2), ("b64", n_b64, 2),
+        ("store", n_store, 4), ("storeKeys", n_store_keys, 1), ("fetch", n_fetch, 4), ("fetchAsync", n_fetch_async, 5), ("parseUrl", n_parse_url, 2), ("debug", n_debug, 0), ("bt", n_bt, 0), ("moduleInline", n_module_inline, 2), ("cssState", n_css_state, 1), ("setCurrentScript", n_set_current_script, 1), ("tz", n_tz, 0), ("validSelector", n_valid_selector, 1), ("b64", n_b64, 2),
     ];
     let mut init = ObjectInitializer::new(ctx);
     for (name, f, len) in fns {
@@ -845,6 +924,91 @@ fn install(ctx: &mut Context) {
     }
     let obj = init.build();
     let _ = ctx.register_global_property(JsString::from("__n"), obj, Attribute::all());
+}
+
+fn n_valid_selector(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let sel = a.get_or_undefined(0).to_string(ctx)?.to_std_string_escaped();
+    Ok(JsValue::from(css::selector_ok(&sel)))
+}
+
+/// The machine's IANA time zone name ("UTC" if it can't be told).
+fn n_tz(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    static TZ: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let tz = TZ.get_or_init(|| {
+        if let Ok(t) = std::env::var("TZ") {
+            let t = t.trim_start_matches(':').to_string();
+            if t.contains('/') || t == "UTC" {
+                return t;
+            }
+        }
+        if let Ok(t) = std::fs::read_to_string("/etc/timezone") {
+            if !t.trim().is_empty() {
+                return t.trim().to_string();
+            }
+        }
+        std::fs::read_link("/etc/localtime")
+            .ok()
+            .and_then(|p| p.to_string_lossy().split("zoneinfo/").nth(1).map(str::to_string))
+            .unwrap_or_else(|| "UTC".into())
+    });
+    Ok(jstr(tz))
+}
+
+/// "loaded", "pending" or "none" for a stylesheet URL.
+fn n_css_state(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let u = a.get_or_undefined(0).to_string(ctx)?.to_std_string_escaped();
+    Ok(jstr(with(|st| if st.css_cache.contains_key(&u) { "loaded" } else if st.css_pending.contains(&u) { "pending" } else { "none" })))
+}
+
+fn n_set_current_script(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let v = a.get_or_undefined(0).to_number(ctx)?;
+    with(|st| st.current_script = if v >= 0.0 { Some(v as NodeId) } else { None });
+    Ok(JsValue::undefined())
+}
+
+/// Runs an inline module script that a script added (evaluated as the page's jobs run).
+fn n_module_inline(_: &JsValue, a: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let code = a.get_or_undefined(0).to_string(ctx)?.to_std_string_escaped();
+    let id = a.get_or_undefined(1).to_number(ctx)? as u64;
+    let url = with(|st| st.url.clone());
+    // a path of its own, so relative imports resolve against the page
+    let path = format!("{}#inline-module-{id}", url.to_string().split('#').next().unwrap_or(""));
+    match boa_engine::module::Module::parse(Source::from_bytes(code.as_bytes()).with_path(std::path::Path::new(&path)), None, ctx) {
+        Ok(m) => {
+            let p = m.load_link_evaluate(ctx);
+            // report a failed import or a throw, as for page modules
+            let report = NativeFunction::from_fn_ptr(|_, a, ctx| {
+                let e = a.get_or_undefined(0);
+                let msg = e.to_string(ctx).map(|s| s.to_std_string_escaped()).unwrap_or_default();
+                module_error(&msg);
+                Ok(JsValue::undefined())
+            });
+            let _ = p.then(None, Some(report.to_js_function(ctx.realm())), ctx);
+        }
+        Err(e) => module_error(&e.to_string()),
+    }
+    Ok(JsValue::undefined())
+}
+
+/// A job (microtask) that failed outside any promise: report it like an uncaught error.
+pub(crate) fn job_error(m: &str) {
+    if std::env::var("DRIFT_DEBUG").is_ok() || js_debug() {
+        eprintln!("[js error] (job) {m}");
+    }
+    with(|st| st.actions.push(JsAction::Log("error".into(), m.to_string())));
+}
+
+fn n_bt(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    if js_debug() {
+        let b = std::backtrace::Backtrace::force_capture().to_string();
+        let keep: Vec<&str> = b.lines().filter(|l| l.contains("drift::") || l.contains("boa_engine::")).take(80).collect();
+        eprintln!("[bt]\n{}", keep.join("\n"));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn n_debug(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::from(js_debug()))
 }
 
 fn run(ctx: &mut Context, code: &str) {
@@ -858,24 +1022,73 @@ fn run(ctx: &mut Context, code: &str) {
     let _ = ctx.run_jobs();
 }
 
+/// A classic script Drift runs. (`nomodule` ones are for browsers without modules.)
 fn is_js(e: &Element) -> bool {
+    if e.attr("nomodule").is_some() {
+        return false;
+    }
     match e.attr("type").map(|t| t.trim().to_ascii_lowercase()) {
         None => true,
         Some(t) => t.is_empty() || t.contains("javascript") || t.contains("ecmascript") || t == "text/jscript",
     }
 }
 
+fn script_type(e: &Element) -> String {
+    e.attr("type").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// Any script Drift runs: classic or module.
+fn is_runnable(e: &Element) -> bool {
+    is_js(e) || script_type(e) == "module"
+}
+
+/// Parses and evaluates a module script (inline or fetched) at `url`, running jobs until
+/// its top-level code (and anything it awaits that settles now) is done.
+fn run_module(ctx: &mut Context, loader: &modules::DriftLoader, code: Option<&str>, url: &Url) {
+    let m = match code {
+        Some(c) => boa_engine::module::Module::parse(Source::from_bytes(c.as_bytes()).with_path(std::path::Path::new(&url.to_string())), None, ctx),
+        None => loader.fetch(url, false, ctx),
+    };
+    let m = match m {
+        Ok(m) => m,
+        Err(e) => return module_error(&e.to_string()),
+    };
+    let p = m.load_link_evaluate(ctx);
+    let _ = ctx.run_jobs();
+    if let boa_engine::builtins::promise::PromiseState::Rejected(e) = p.state() {
+        let mut msg = e.to_string(ctx).map(|s| s.to_std_string_escaped()).unwrap_or_else(|_| "module failed".into());
+        if js_debug() {
+            if let Some(o) = e.as_object() {
+                if let Ok(st) = o.get(boa_engine::js_string!("stack"), ctx) {
+                    if !st.is_undefined() {
+                        msg = format!("{msg}\n{}", st.to_string(ctx).map(|s| s.to_std_string_escaped()).unwrap_or_default());
+                    }
+                }
+            }
+        }
+        module_error(&msg);
+    }
+}
+
+fn module_error(m: &str) {
+    if std::env::var("DRIFT_DEBUG").is_ok() || js_debug() {
+        eprintln!("[js error] {m}");
+    }
+    with(|st| st.actions.push(JsAction::Log("error".into(), m.to_string())));
+}
+
 /// Start the script thread for a freshly loaded document. Returns false if there is
 /// nothing to run.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn(page: u64, load: u64, url: Url, doc: Document, css: Vec<String>, vw: f32, jar: Option<Jar>, tx: Sender<LoadMsg>, wake: Waker, policy: crate::perms::Policy) {
-    let has_scripts = doc.find_all("script").iter().any(|&s| doc.element(s).map(is_js).unwrap_or(false))
+pub fn spawn(page: u64, load: u64, url: Url, doc: Document, css: Vec<(String, String)>, vw: f32, jar: Option<Jar>, tx: Sender<LoadMsg>, wake: Waker, policy: crate::perms::Policy) {
+    let has_scripts = doc.find_all("script").iter().any(|&s| doc.element(s).map(is_runnable).unwrap_or(false))
         || (0..doc.nodes.len()).any(|i| doc.element(i).map(|e| e.attrs.iter().any(|(k, _)| k.starts_with("on"))).unwrap_or(false));
     if !has_scripts {
         return;
     }
     let shared = Arc::new(Mutex::new(Shared { vw, vh: 800.0, ..Default::default() }));
     let (in_tx, in_rx) = channel::<JsIn>();
+    let self_tx = in_tx.clone();
     let handle = JsHandle { tx: in_tx, shared: shared.clone() };
     let send = {
         let tx = tx.clone();
@@ -897,6 +1110,7 @@ pub fn spawn(page: u64, load: u64, url: Url, doc: Document, css: Vec<String>, vw
                 dirty: false,
                 url: url.clone(),
                 jar: jar.clone(),
+                self_tx: Some(self_tx.clone()),
                 shared,
                 actions: vec![],
                 current_script: None,
@@ -911,23 +1125,77 @@ pub fn spawn(page: u64, load: u64, url: Url, doc: Document, css: Vec<String>, vw
                 form_dirty: false,
                 focused: None,
                 css_sig: sig,
-                css_cache: HashMap::new(),
+                css_cache: css.into_iter().collect(),
+                css_pending: HashSet::new(),
                 seen_imgs,
                 policy,
                 activation: None,
                 images: crate::perms::allowed(&url, "images"),
             })
         });
-        let mut ctx = Context::default();
+        let loader = std::rc::Rc::new(modules::DriftLoader::default());
+        modules::LOADER.with(|l| *l.borrow_mut() = Some(loader.clone()));
+        let mut ctx = Context::builder().module_loader(loader.clone()).job_executor(std::rc::Rc::new(modules::DriftJobs::default())).build().unwrap_or_default();
         ctx.runtime_limits_mut().set_loop_iteration_limit(20_000_000);
-        ctx.runtime_limits_mut().set_recursion_limit(2_000);
+        // Browsers allow ~10k nested calls. boa's value stack (registers of every active
+        // frame) defaults to 10k values, which deep React trees overflow mid-commit: the
+        // error can't be caught, skips `finally` blocks and leaves the framework stuck.
+        ctx.runtime_limits_mut().set_recursion_limit(10_000);
+        ctx.runtime_limits_mut().set_stack_size_limit(8 << 20);
         install(&mut ctx);
         run(&mut ctx, PRELUDE);
+        run(&mut ctx, INTL);
+        // debugging: a script of your own that runs before the page's (DRIFT_JSPRE=file)
+        if let Some(pre) = std::env::var_os("DRIFT_JSPRE").and_then(|p| std::fs::read_to_string(p).ok()) {
+            run(&mut ctx, &pre);
+        }
         // classic scripts in document order (defer ones after the rest)
-        let scripts: Vec<NodeId> = with(|st| st.doc.find_all("script").into_iter().filter(|&s| st.doc.element(s).map(is_js).unwrap_or(false)).collect());
-        let (deferred, normal): (Vec<NodeId>, Vec<NodeId>) = with(|st| scripts.iter().partition(|&&s| st.doc.element(s).map(|e| e.attr("defer").is_some() && e.attr("src").is_some()).unwrap_or(false)));
+        // import maps first: they must be in place before any module resolves
+        with(|st| {
+            let base = st.url.clone();
+            for s in st.doc.find_all("script") {
+                if st.doc.element(s).map(|e| script_type(e) == "importmap").unwrap_or(false) {
+                    loader.map.borrow_mut().add_json(&st.doc.text_content(s), &base);
+                }
+            }
+        });
+        let scripts: Vec<NodeId> = with(|st| st.doc.find_all("script").into_iter().filter(|&s| st.doc.element(s).map(is_runnable).unwrap_or(false)).collect());
+        // start downloading every module script (and what they import) at once
+        let module_srcs: Vec<Url> = with(|st| {
+            scripts.iter().filter_map(|&s| st.doc.element(s).filter(|e| script_type(e) == "module").and_then(|e| e.attr("src")).and_then(|h| st.url.resolve(h))).collect()
+        });
+        for u in &module_srcs {
+            loader.prefetch(u);
+        }
+        // classic scripts run in order; defer scripts and modules (deferred by default)
+        // after them, in document order
+        let (deferred, normal): (Vec<NodeId>, Vec<NodeId>) = with(|st| {
+            scripts.iter().partition(|&&s| st.doc.element(s).map(|e| script_type(e) == "module" || (e.attr("defer").is_some() && e.attr("src").is_some())).unwrap_or(false))
+        });
         let mut last_flush = Instant::now();
         for s in normal.into_iter().chain(deferred) {
+            let is_module = with(|st| st.doc.element(s).map(|e| script_type(e) == "module").unwrap_or(false));
+            if is_module {
+                let (src, inline, page_url) = with(|st| {
+                    st.current_script = None;
+                    st.write_after = None;
+                    let e = st.doc.element(s).unwrap();
+                    (e.attr("src").and_then(|h| st.url.resolve(h)), st.doc.text_content(s), st.url.clone())
+                });
+                let t = Instant::now();
+                match &src {
+                    Some(u) => run_module(&mut ctx, &loader, None, u),
+                    None => run_module(&mut ctx, &loader, Some(&inline), &page_url),
+                }
+                if js_debug() {
+                    eprintln!("[js] module {:6.0} ms  rss {:5} MB  {}", t.elapsed().as_secs_f64() * 1000.0, rss_mb(), src.as_ref().map(|u| u.to_string()).unwrap_or_else(|| "(inline module)".into()).chars().take(90).collect::<String>());
+                }
+                if last_flush.elapsed() > Duration::from_millis(250) {
+                    flush(&send, page, load, &tx, &wake);
+                    last_flush = Instant::now();
+                }
+                continue;
+            }
             let (src, inline) = with(|st| {
                 st.current_script = Some(s);
                 st.write_after = Some(s);
@@ -1019,6 +1287,20 @@ fn event_loop(ctx: &mut Context, rx: Receiver<JsIn>, send: &impl Fn(LoadKind), p
                 last_flush = Instant::now();
                 continue;
             }
+            Ok(JsIn::Css { url, text }) => {
+                let ok = text.is_some();
+                with(|st| {
+                    st.css_pending.remove(&url);
+                    st.css_cache.insert(url.clone(), text.unwrap_or_default());
+                    // send the stylesheets again on the next flush
+                    st.css_sig.clear();
+                    st.dirty = true;
+                });
+                run(ctx, &format!("__drift_link_loaded({}, {ok})", serde_json::Value::String(url)));
+                flush(send, page, load, tx, wake);
+                last_flush = Instant::now();
+                continue;
+            }
             Ok(JsIn::Resolve { id, value }) => {
                 run(ctx, &format!("__drift_resolve({id}, {value})"));
                 flush(send, page, load, tx, wake);
@@ -1043,7 +1325,14 @@ fn event_loop(ctx: &mut Context, rx: Receiver<JsIn>, send: &impl Fn(LoadKind), p
 }
 
 fn tick(ctx: &mut Context) -> f64 {
-    let r = ctx.eval(Source::from_bytes("__drift_tick()")).ok().and_then(|v| v.as_number()).unwrap_or(-1.0);
+    let r = match ctx.eval(Source::from_bytes("__drift_tick()")) {
+        Ok(v) => v.as_number().unwrap_or(-1.0),
+        // only errors scripts can't catch get here (runtime limits)
+        Err(e) => {
+            job_error(&e.to_string());
+            0.0
+        }
+    };
     let _ = ctx.run_jobs();
     r
 }
@@ -1074,6 +1363,7 @@ fn flush(send: &impl Fn(LoadKind), page: u64, load: u64, tx: &Sender<LoadMsg>, w
             return (None, actions, vec![], None, st.url.clone());
         }
         st.dirty = false;
+        crate::page::script_svgs(&mut st.doc);
         // stylesheets changed?
         let sig = style_sig(&st.doc);
         let css = if sig != st.css_sig {
@@ -1087,11 +1377,22 @@ fn flush(send: &impl Fn(LoadKind), page: u64, load: u64, tx: &Sender<LoadMsg>, w
                         if e.attr("rel").map(|r| r.contains("stylesheet")).unwrap_or(false) {
                             if let Some(u) = e.attr("href").and_then(|h| st.url.resolve(h)) {
                                 let key = u.to_string();
-                                if !st.css_cache.contains_key(&key) {
-                                    let t = crate::page::fetch_css(&u, st.jar.as_ref(), 0).unwrap_or_default();
-                                    st.css_cache.insert(key.clone(), t);
+                                match st.css_cache.get(&key) {
+                                    Some(t) => out.push(t.clone()),
+                                    // fetch on a worker; it's styled in when it arrives
+                                    None => {
+                                        if st.css_pending.insert(key.clone()) {
+                                            let jar = crate::perms::jar_for(&st.url, &u, st.jar.as_ref());
+                                            let tx = st.self_tx.clone();
+                                            std::thread::spawn(move || {
+                                                let t = crate::page::fetch_css(&u, jar.as_ref(), 0);
+                                                if let Some(tx) = tx {
+                                                    let _ = tx.send(JsIn::Css { url: key, text: t });
+                                                }
+                                            });
+                                        }
+                                    }
                                 }
-                                out.push(st.css_cache[&key].clone());
                             }
                         }
                     }

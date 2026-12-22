@@ -200,6 +200,8 @@ pub fn spawn_load(page: u64, load: u64, src: Source, vw: f32, jar: Option<Jar>, 
         }
         // stylesheets in document order
         let mut sheets: Vec<String> = vec![];
+        // linked stylesheets by URL, handed to the script thread so it needn't fetch them again
+        let mut linked: Vec<(String, String)> = vec![];
         let mut order: Vec<NodeId> = vec![];
         let mut stack = vec![0];
         while let Some(n) = stack.pop() {
@@ -236,6 +238,7 @@ pub fn spawn_load(page: u64, load: u64, src: Source, vw: f32, jar: Option<Jar>, 
                 if let Some(u) = e.attr("href").and_then(|h| base.resolve(h)) {
                     fetched += 1;
                     if let Some(sheet) = fetch_css(&u, crate::perms::jar_for(&url, &u, jar.as_ref()).as_ref(), 0) {
+                        linked.push((u.to_string(), sheet.clone()));
                         sheets.push(sheet);
                     }
                 }
@@ -247,7 +250,7 @@ pub fn spawn_load(page: u64, load: u64, src: Source, vw: f32, jar: Option<Jar>, 
         // Site settings: JavaScript and images can be turned off per site.
         if run_js && crate::perms::allowed(&url, "javascript") {
             let policy = crate::perms::Policy::parse(&policy_hdr);
-            crate::js::spawn(page, load, url.clone(), (*doc).clone(), sheets, vw, jar.clone(), tx.clone(), wake.clone(), policy);
+            crate::js::spawn(page, load, url.clone(), (*doc).clone(), linked, vw, jar.clone(), tx.clone(), wake.clone(), policy);
         }
         let images_ok = url.scheme == "drift" || url.scheme == "data" || crate::perms::allowed(&url, "images");
 
@@ -436,6 +439,72 @@ pub fn inline_svgs(doc: &mut crate::engine::dom::Document) {
         doc.set_attr(n, "src", &uri);
         if markup.to_ascii_lowercase().contains("currentcolor") {
             doc.set_attr(n, "data-drift-cc", "1");
+        }
+    }
+}
+
+/// SVG's camelCase names, which DOM calls from scripts arrive lowercased.
+const SVG_CASE: &[&str] = &[
+    "viewBox", "preserveAspectRatio", "gradientUnits", "gradientTransform", "patternUnits", "patternContentUnits",
+    "patternTransform", "clipPathUnits", "maskUnits", "maskContentUnits", "stdDeviation", "textLength", "lengthAdjust",
+    "markerWidth", "markerHeight", "markerUnits", "refX", "refY", "pathLength", "spreadMethod", "startOffset",
+    "baseFrequency", "numOctaves", "filterUnits", "primitiveUnits", "linearGradient", "radialGradient", "clipPath",
+    "foreignObject", "textPath", "feGaussianBlur", "feColorMatrix", "feOffset", "feBlend", "feMerge", "feMergeNode",
+    "feFlood", "feComposite", "feMorphology", "feDropShadow", "attributeName", "repeatCount", "keyTimes", "keySplines",
+    "calcMode", "requiredFeatures", "systemLanguage", "xlink:href", "xml:space",
+];
+
+fn svg_case(markup: &str) -> String {
+    let mut out = markup.to_string();
+    for name in SVG_CASE {
+        let low = name.to_ascii_lowercase();
+        if low == *name {
+            continue;
+        }
+        for (a, b) in [(format!(" {low}="), format!(" {name}=")), (format!("<{low}"), format!("<{name}")), (format!("</{low}>"), format!("</{name}>"))] {
+            if out.contains(&a) {
+                out = out.replace(&a, &b);
+            }
+        }
+    }
+    out
+}
+
+/// `<svg>`s that scripts built out of elements (the parser's own keep their markup as
+/// text, see `inline_svgs`) become images the same way, and again whenever they change.
+pub fn script_svgs(doc: &mut crate::engine::dom::Document) {
+    use crate::engine::dom::NodeKind;
+    for n in doc.find_all("svg") {
+        if !doc.nodes[n].children.iter().any(|&c| matches!(doc.nodes[c].kind, NodeKind::Element(_))) {
+            continue;
+        }
+        let Some(e) = doc.element(n) else { continue };
+        let mut markup = String::from("<svg");
+        let mut has_ns = false;
+        for (k, v) in &e.attrs {
+            if k == "src" || k == "data-drift-cc" {
+                continue;
+            }
+            has_ns |= k == "xmlns";
+            markup.push_str(&format!(" {}=\"{}\"", k, v.replace('&', "&amp;").replace('"', "&quot;")));
+        }
+        if !has_ns {
+            markup.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+        }
+        let inner = doc.serialize(n, false);
+        if inner.contains("xlink:") && !e.attrs.iter().any(|(k, _)| k == "xmlns:xlink") {
+            markup.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+        }
+        markup.push('>');
+        markup.push_str(&inner);
+        markup.push_str("</svg>");
+        let markup = svg_case(&markup);
+        let uri = format!("data:image/svg+xml;base64,{}", crate::errpages::b64(markup.as_bytes()));
+        if e.attr("src") != Some(uri.as_str()) {
+            doc.set_attr(n, "src", &uri);
+            if markup.to_ascii_lowercase().contains("currentcolor") {
+                doc.set_attr(n, "data-drift-cc", "1");
+            }
         }
     }
 }

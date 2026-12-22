@@ -19,7 +19,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 arboard = { version = "3", default-features = false }
-boa_engine = { version = "0.22", default-features = false }
+boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
 rodio = { version = "0.19", default-features = false }
 servo = "0.9"
 euclid = "0.22"
@@ -46,3 +46,4 @@ objc2-foundation = { version = "0.3", features = ["NSAppleEventManager", "NSAppl
 [patch.crates-io]
 boa_engine = { path = "vendor/boa_engine" }
 boa_parser = { path = "vendor/boa_parser" }
+boa_ast = { path = "vendor/boa_ast" }

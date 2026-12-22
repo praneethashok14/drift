@@ -7,6 +7,9 @@ pub enum NodeKind {
     Document,
     Element(Element),
     Text(String),
+    /// `<!-- ... -->`: kept for scripts (React marks hydration boundaries with them);
+    /// never drawn.
+    Comment(String),
 }
 
 #[derive(Debug, Clone)]
@@ -102,7 +105,7 @@ impl Document {
     }
     /// Remove all children and put a single text node in their place.
     pub fn set_text(&mut self, id: NodeId, text: &str) {
-        if let NodeKind::Text(t) = &mut self.nodes[id].kind {
+        if let NodeKind::Text(t) | NodeKind::Comment(t) = &mut self.nodes[id].kind {
             *t = text.to_string();
             return;
         }
@@ -161,6 +164,11 @@ impl Document {
                 } else {
                     out.push_str(&t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
                 }
+            }
+            NodeKind::Comment(t) => {
+                out.push_str("<!--");
+                out.push_str(t);
+                out.push_str("-->");
             }
             NodeKind::Document => {
                 for &c in &self.nodes[id].children {
@@ -231,6 +239,10 @@ impl Document {
         })
     }
     pub fn text_content(&self, id: NodeId) -> String {
+        // a comment's own text (comments inside other nodes don't count)
+        if let NodeKind::Comment(t) = &self.nodes[id].kind {
+            return t.clone();
+        }
         let mut s = String::new();
         self.collect_text(id, &mut s);
         s

@@ -767,3 +767,25 @@ mod nesting_tests {
         assert_eq!(s.rules[0].selectors[0].specificity, 0);
     }
 }
+
+/// Whether `list` is a selector list Drift can parse (commas inside brackets or
+/// parentheses don't split it).
+pub fn selector_ok(list: &str) -> bool {
+    let mut depth = 0i32;
+    let mut start = 0;
+    let b = list.as_bytes();
+    let mut parts = vec![];
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(&list[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&list[start..]);
+    depth == 0 && parts.iter().all(|p| !p.trim().is_empty() && parse_selector(p.trim()).is_some())
+}

@@ -1701,12 +1701,27 @@ pub fn compute(doc: &Document, sheets: &[(Stylesheet, u8)], vw: f32) -> Vec<Arc<
     let root_style = Arc::new(Style { display: Display::Block, ..Style::default() });
     let mut out: Vec<Option<Arc<Style>>> = vec![None; doc.nodes.len()];
     out[0] = Some(root_style);
-    // Nodes are created in document order with parents before children.
-    for n in 1..doc.nodes.len() {
+    // Parents before children: tree order from the root. (Node ids are creation order,
+    // and a script can move an older node under a newer one.) Detached nodes come
+    // after, in id order, styled under whatever ancestor is already done.
+    let mut order = Vec::with_capacity(doc.nodes.len());
+    let mut stack: Vec<NodeId> = doc.nodes[0].children.iter().rev().copied().collect();
+    let mut seen = vec![false; doc.nodes.len()];
+    seen[0] = true;
+    while let Some(n) = stack.pop() {
+        if n >= seen.len() || seen[n] {
+            continue;
+        }
+        seen[n] = true;
+        order.push(n);
+        stack.extend(doc.nodes[n].children.iter().rev().copied());
+    }
+    order.extend((1..doc.nodes.len()).filter(|&n| !seen[n]));
+    for n in order {
         let parent = doc.nodes[n].parent.unwrap_or(0);
-        let pst = out[parent].clone().unwrap();
+        let pst = out[parent].clone().unwrap_or_else(|| out[0].clone().unwrap());
         match &doc.nodes[n].kind {
-            NodeKind::Text(_) | NodeKind::Document => {
+            NodeKind::Text(_) | NodeKind::Comment(_) | NodeKind::Document => {
                 out[n] = Some(pst);
             }
             NodeKind::Element(e) => {
