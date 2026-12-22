@@ -172,6 +172,8 @@ pub struct Layout<'a> {
     /// Definite content heights of the boxes being laid out, innermost last, that
     /// percentage heights resolve against (None: auto, so `height: N%` is auto too).
     def_h: Vec<Option<f32>>,
+    /// Inside intrinsic-size measuring of a form control.
+    measuring: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -268,7 +270,7 @@ fn roman(mut n: usize, upper: bool) -> String {
 
 impl<'a> Layout<'a> {
     pub fn new(doc: &'a Document, styles: &'a [Arc<Style>], fonts: &'a Fonts, images: &'a HashMap<String, (u32, u32)>, form: &'a FormState) -> Self {
-        Layout { doc, styles, fonts, images, form, out: Output::default(), baseline_probe: None, intrinsic_cache: HashMap::new(), depth: 0, abs: vec![], cb_next: false, force_h: None, def_h: vec![Some(view_h())] }
+        Layout { doc, styles, fonts, images, form, out: Output::default(), baseline_probe: None, intrinsic_cache: HashMap::new(), depth: 0, abs: vec![], cb_next: false, force_h: None, def_h: vec![Some(view_h())], measuring: false }
     }
 
     fn st(&self, n: NodeId) -> &Arc<Style> {
@@ -936,7 +938,10 @@ impl<'a> Layout<'a> {
         }
         let tw = self.fonts.measure(font, size, &text);
         let lh = (asc + desc) * 1.15;
-        let content_w = match st.width.resolve_opt(avail) {
+        // while measuring intrinsic sizes a percentage width has nothing to resolve
+        // against: the control's default width counts instead
+        let own_w = if self.measuring && matches!(st.width, Len::Percent(_) | Len::Calc(..)) { None } else { st.width.resolve_opt(avail) };
+        let content_w = match own_w {
             Some(v) => if st.border_box { v - pad[1] - pad[3] - bw[1] - bw[3] } else { v },
             None => match kind {
                 InputKind::Submit | InputKind::Select => tw,
@@ -1406,7 +1411,9 @@ impl<'a> Layout<'a> {
                 if matches!(tag.as_str(), "input" | "select" | "textarea") {
                     let mut items = vec![];
                     let mut decos = vec![];
+                    let was = std::mem::replace(&mut self.measuring, true);
                     self.gather(n, &mut items, &mut decos, None, Rc::from(Vec::new()), 10000.0);
+                    self.measuring = was;
                     return items.iter().map(|i| i.width()).sum();
                 }
                 let mut kids = vec![];
