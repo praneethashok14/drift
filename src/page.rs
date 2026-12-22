@@ -434,6 +434,9 @@ pub fn inline_svgs(doc: &mut crate::engine::dom::Document) {
         markup.push_str("</svg>");
         let uri = format!("data:image/svg+xml;base64,{}", crate::errpages::b64(markup.as_bytes()));
         doc.set_attr(n, "src", &uri);
+        if markup.to_ascii_lowercase().contains("currentcolor") {
+            doc.set_attr(n, "data-drift-cc", "1");
+        }
     }
 }
 
@@ -692,6 +695,25 @@ impl Page {
         self.fetch_backgrounds();
     }
 
+    /// Renders the coloured copies of inline `currentColor` SVGs that layout asked for
+    /// (`data:...#cc=rrggbb`), from the plain copy's markup.
+    fn colour_svgs(&mut self, res: &LayoutResult) {
+        for it in &res.out.items {
+            let Item::Image { src, .. } = it else { continue };
+            let Some((base, hex)) = src.rsplit_once("#cc=") else { continue };
+            if self.images.contains_key(src) || hex.len() != 6 {
+                continue;
+            }
+            let Some(b64) = base.strip_prefix("data:image/svg+xml;base64,") else { continue };
+            let markup = String::from_utf8_lossy(&crate::js::b64_decode(b64)).to_string();
+            let col = format!("#{hex}");
+            let markup = markup.replace("currentColor", &col).replace("currentcolor", &col);
+            if let Some(img) = decode_image(markup.as_bytes()) {
+                self.images.insert(src.clone(), Arc::new(img));
+            }
+        }
+    }
+
     /// A new load starts: background images are asked for again.
     pub fn reset_fetches(&mut self) {
         self.bg_asked.clear();
@@ -767,6 +789,7 @@ impl Page {
                 sh.styles = self.styles.clone();
             }
         }
+        self.colour_svgs(&res);
         self.layout = Some(res);
         self.layout_w = lw;
         self.dirty = false;

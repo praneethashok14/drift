@@ -320,6 +320,50 @@ fn parse_align(v: &str) -> Align {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Position { Static, Relative, Absolute, Fixed, Sticky }
+
+/// CSS custom properties in scope for an element: the ones it declares itself, over its
+/// parent's. Sharing the parent's layer keeps pages that define thousands of variables
+/// (GitHub) from copying all of them for every element that sets one.
+#[derive(Debug, Default)]
+pub struct Vars {
+    local: HashMap<String, String>,
+    parent: Option<Arc<Vars>>,
+    depth: u16,
+}
+
+impl Vars {
+    pub fn get(&self, name: &str) -> Option<&String> {
+        let mut cur = Some(self);
+        while let Some(v) = cur {
+            if let Some(x) = v.local.get(name) {
+                return Some(x);
+            }
+            cur = v.parent.as_deref();
+        }
+        None
+    }
+    /// A layer with `local` over `parent`; past a few dozen layers the chain is
+    /// flattened, so lookups stay short.
+    fn over(parent: &Arc<Vars>, local: HashMap<String, String>) -> Vars {
+        if parent.depth < 32 {
+            return Vars { local, parent: Some(parent.clone()), depth: parent.depth + 1 };
+        }
+        let mut all: HashMap<String, String> = HashMap::new();
+        let mut chain = vec![];
+        let mut cur = Some(&**parent);
+        while let Some(v) = cur {
+            chain.push(v);
+            cur = v.parent.as_deref();
+        }
+        for v in chain.into_iter().rev() {
+            for (k, x) in &v.local {
+                all.insert(k.clone(), x.clone());
+            }
+        }
+        all.extend(local);
+        Vars { local: all, parent: None, depth: 0 }
+    }
+}
 /// `background-size`
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BgSize { Auto, Cover, Contain, Len(Len, Len) }
@@ -355,7 +399,7 @@ pub struct Style {
     pub visible: bool,
     pub text_transform: TextTransform,
     pub letter_spacing: f32,
-    pub vars: Arc<HashMap<String, String>>,
+    pub vars: Arc<Vars>,
     pub cursor_pointer: bool,
     // non-inherited
     pub display: Display,
@@ -428,7 +472,7 @@ impl Default for Style {
             visible: true,
             text_transform: TextTransform::None,
             letter_spacing: 0.0,
-            vars: Arc::new(HashMap::new()),
+            vars: Arc::new(Vars::default()),
             cursor_pointer: false,
             display: Display::Inline,
             position: Position::Static,
@@ -841,7 +885,7 @@ fn calc(expr: &str, em: f32, vw: f32) -> Option<f32> {
     Some(total)
 }
 
-fn resolve_vars(v: &str, vars: &HashMap<String, String>, depth: u32) -> Option<String> {
+fn resolve_vars(v: &str, vars: &Vars, depth: u32) -> Option<String> {
     if !v.contains("var(") {
         return Some(v.to_string());
     }
@@ -1011,7 +1055,11 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
                 }
             }
             if name == "background" {
-                // the shorthand resets size, position and repeat, then sets what it names
+                // the shorthand resets colour, size, position and repeat, then sets what it names
+                st.background = Color::TRANSPARENT;
+                if !lv.contains("url(") {
+                    st.bg_image = None;
+                }
                 st.bg_size = BgSize::Auto;
                 st.bg_pos = (Len::Percent(0.0), Len::Percent(0.0));
                 st.bg_repeat = (true, true);
@@ -1544,11 +1592,15 @@ pub fn compute(doc: &Document, sheets: &[(Stylesheet, u8)], vw: f32) -> Vec<Arc<
                 let mut vars: Option<HashMap<String, String>> = None;
                 for m in &matched {
                     if m.4.name.starts_with("--") {
-                        vars.get_or_insert_with(|| (*st.vars).clone()).insert(m.4.name.clone(), m.4.value.clone());
+                        vars.get_or_insert_with(HashMap::new).insert(m.4.name.clone(), m.4.value.clone());
                     }
                 }
-                if let Some(v) = vars {
-                    st.vars = Arc::new(v);
+                if let Some(mut v) = vars {
+                    // a value the element already inherits needs no layer of its own
+                    v.retain(|k, x| pst.vars.get(k) != Some(x));
+                    if !v.is_empty() {
+                        st.vars = Arc::new(Vars::over(&pst.vars, v));
+                    }
                 }
                 let cx = Ctx { parent: &pst, vw };
                 for m in &matched {

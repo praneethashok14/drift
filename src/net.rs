@@ -472,30 +472,51 @@ fn connect(url: &Url) -> Result<Box<dyn Stream + Send>, String> {
 }
 
 fn read_all(s: &mut dyn Stream) -> Result<Vec<u8>, String> {
-    let mut buf = vec![];
-    let mut chunk = [0u8; 16384];
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut chunk = vec![0u8; 64 * 1024];
+    // what the headers say about where the body ends, worked out once they're in
+    enum End {
+        Unknown,
+        Length(usize),
+        Chunked(usize),
+        Close,
+    }
+    let mut end = End::Unknown;
     loop {
         match s.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                let before = buf.len();
                 buf.extend_from_slice(&chunk[..n]);
                 if buf.len() > 64 * 1024 * 1024 {
                     break;
                 }
-                // stop early if we have a complete content-length body
-                if let Some(end) = find(&buf, b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
-                    if let Some(cl) = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()) {
-                        if buf.len() >= end + 4 + cl {
+                if let End::Unknown = end {
+                    // only the new bytes (and 3 before them) can complete the header end
+                    if let Some(p) = find(&buf[before.saturating_sub(3)..], b"\r\n\r\n") {
+                        let hend = before.saturating_sub(3) + p;
+                        let head = String::from_utf8_lossy(&buf[..hend]).to_ascii_lowercase();
+                        end = if let Some(cl) = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()) {
+                            End::Length(hend + 4 + cl)
+                        } else if head.lines().any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked")) {
+                            End::Chunked(hend + 4)
+                        } else {
+                            End::Close
+                        };
+                    }
+                }
+                match end {
+                    End::Length(total) if buf.len() >= total => break,
+                    // the last chunk ("0" CRLF CRLF) ends the body; look in the body only,
+                    // since the headers can end the same way (GitHub's last one is
+                    // "X-XSS-Protection: 0")
+                    End::Chunked(body) => {
+                        let b = &buf[body..];
+                        if b == b"0\r\n\r\n" || b.ends_with(b"\r\n0\r\n\r\n") {
                             break;
                         }
                     }
-                    // the last chunk ("0" CRLF CRLF) ends the body; look in the body only, since
-                    // the headers can end the same way (GitHub's last one is "X-XSS-Protection: 0")
-                    let body = &buf[end + 4..];
-                    if head.contains("transfer-encoding: chunked") && (body == b"0\r\n\r\n" || body.ends_with(b"\r\n0\r\n\r\n")) {
-                        break;
-                    }
+                    _ => {}
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,

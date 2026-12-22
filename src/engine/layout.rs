@@ -409,7 +409,7 @@ impl<'a> Layout<'a> {
         let content_h = if replaced {
             let (_, ih) = self.image_size(n, &st, w);
             let h = st.height.resolve_opt(0.0).unwrap_or(ih * if st.width.is_auto() { 1.0 } else { w / self.image_size(n, &st, avail).0.max(1.0) });
-            let src = self.doc.element(n).and_then(|e| e.attr("src")).unwrap_or("").to_string();
+            let src = self.paint_src(n, &st);
             self.out.items.push(Item::Image { r: R::new(cx, cy, w, h), src, radius: st.radius });
             h
         } else {
@@ -769,7 +769,7 @@ impl<'a> Layout<'a> {
                     }
                     let ml = len_px(st.margin[3], avail);
                     let mr = len_px(st.margin[1], avail);
-                    let src = e.attr("src").unwrap_or("").to_string();
+                    let src = self.paint_src(n, &st);
                     if ml > 0.0 {
                         items.push(II::Edge { w: ml, boxes: boxes.clone() });
                     }
@@ -1307,6 +1307,18 @@ impl<'a> Layout<'a> {
         }
     }
 
+    /// The image an `img`/`svg` paints. An inline SVG drawn in `currentColor` gets its
+    /// text colour appended (`#cc=rrggbb`); the page renders that coloured copy.
+    fn paint_src(&self, n: NodeId, st: &Style) -> String {
+        let Some(e) = self.doc.element(n) else { return String::new() };
+        let src = e.attr("src").unwrap_or("");
+        if e.attr("data-drift-cc").is_some() {
+            let c = st.color;
+            return format!("{src}#cc={:02x}{:02x}{:02x}", c.r, c.g, c.b);
+        }
+        src.to_string()
+    }
+
     pub fn intrinsic(&mut self, n: NodeId, max: bool) -> f32 {
         if let Some(v) = self.intrinsic_cache.get(&(n, max)) {
             return *v;
@@ -1363,6 +1375,8 @@ impl<'a> Layout<'a> {
                 }
                 let mut kids = vec![];
                 self.element_children(n, &mut kids);
+                // absolutely positioned children are out of flow: they don't widen their parent
+                kids.retain(|&c| self.doc.element(c).is_none() || !matches!(self.st(c).position, Position::Absolute | Position::Fixed));
                 let mut result;
                 match st.display {
                     Display::Table | Display::TableRowGroup => {
