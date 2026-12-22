@@ -893,14 +893,18 @@ pub fn spawn(page: u64, load: u64, url: Url, doc: Document, css: Vec<String>, vw
                 let e = st.doc.element(s).unwrap();
                 (e.attr("src").and_then(|h| st.url.resolve(h)), st.doc.text_content(s))
             });
-            let code = match src {
-                Some(u) => match net::fetch(&u, "GET", None, crate::perms::jar_for(&url, &u, jar.as_ref()).as_ref()) {
+            let code = match &src {
+                Some(u) => match net::fetch(u, "GET", None, crate::perms::jar_for(&url, u, jar.as_ref()).as_ref()) {
                     Ok(r) if r.status < 400 => net::decode_text(&r.body, "text/javascript"),
                     _ => continue,
                 },
                 None => inline,
             };
+            let t = Instant::now();
             run(&mut ctx, &code);
+            if js_debug() {
+                eprintln!("[js] {:7} KB  {:6.0} ms  rss {:5} MB  {}", code.len() / 1024, t.elapsed().as_secs_f64() * 1000.0, rss_mb(), src.as_ref().map(|u| u.to_string()).unwrap_or_else(|| "(inline)".into()).chars().take(90).collect::<String>());
+            }
             if last_flush.elapsed() > Duration::from_millis(250) {
                 flush(&send, page, load, &tx, &wake);
                 last_flush = Instant::now();
@@ -917,6 +921,17 @@ pub fn spawn(page: u64, load: u64, url: Url, doc: Document, css: Vec<String>, vw
         flush(&send, page, load, &tx, &wake);
         event_loop(&mut ctx, in_rx, &send, page, load, &tx, &wake);
     });
+}
+
+/// DRIFT_JSDEBUG=1 logs each page script with its size, time and the process's memory.
+fn js_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DRIFT_JSDEBUG").is_some())
+}
+
+/// Resident memory of this process in MB (Linux; 0 elsewhere).
+pub fn rss_mb() -> u64 {
+    std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok())).map(|pages| pages * 4096 / (1 << 20)).unwrap_or(0)
 }
 
 fn event_loop(ctx: &mut Context, rx: Receiver<JsIn>, send: &impl Fn(LoadKind), page: u64, load: u64, tx: &Sender<LoadMsg>, wake: &Waker) {

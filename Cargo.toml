@@ -40,3 +40,7 @@ opt-level = 2
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSAppleEventManager", "NSAppleEventDescriptor", "NSString"] }
+
+# boa_gc 0.20 with a fix for runaway memory in its weak-reference marking (see vendor/boa_gc/DRIFT-PATCH.md)
+[patch.crates-io]
+boa_gc = { path = "vendor/boa_gc" }
