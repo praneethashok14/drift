@@ -763,6 +763,8 @@ pub struct Browser {
     pub search: String,
     /// Links from other apps (sign-ins, "open in browser") open in Little Drift.
     pub external_little: bool,
+    /// Saved engine for web pages ("servo" or "drift"); used from the next launch.
+    pub engine_pref: String,
     pub sidebar_w: f32,
     pub sidebar_visible: bool,
     pub sidebar_reveal: f32,
@@ -899,6 +901,7 @@ impl Browser {
             archive_hours: 12,
             search: "duckduckgo".into(),
             external_little: true,
+            engine_pref: String::new(),
             sidebar_w: 248.0,
             sidebar_visible: true,
             sidebar_reveal: 0.0,
@@ -1068,6 +1071,7 @@ impl Browser {
         self.routes = s.routes;
         self.archive_hours = s.archive_hours;
         self.external_little = s.external_little;
+        self.engine_pref = s.engine.clone();
         self.setup_done = s.setup_done;
         if SEARCH_ENGINES.iter().any(|e| e.0 == s.search) {
             self.search = s.search;
@@ -1120,6 +1124,7 @@ impl Browser {
             search: self.search.clone(),
             setup_done: self.setup_done,
             external_little: self.external_little,
+            engine: self.engine_pref.clone(),
         };
         let _ = std::fs::create_dir_all(data_dir());
         if let Ok(j) = serde_json::to_string_pretty(&s) {

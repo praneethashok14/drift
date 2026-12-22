@@ -102,7 +102,7 @@ pub fn page(b: &Browser, url: &Url) -> String {
     let base = format!("drift://settings/{sec}");
     match sec.as_str() {
         "general" => {
-            h.push_str("<h1>General</h1><p class=\"lead\">How Drift searches and starts up.</p><h2>Search engine</h2><div class=\"list\">");
+            h.push_str("<h1>General</h1><p class=\"lead\">How Drift searches, draws web pages and starts up.</p><h2>Search engine</h2><div class=\"list\">");
             for (i, (k, name, prefix)) in SEARCH_ENGINES.iter().enumerate() {
                 let on = b.search == *k;
                 let logo = format!("<img src=\"data:image/png;base64,{}\" style=\"width:16px;height:16px;margin-right:8px;vertical-align:middle\" alt=\"\">", crate::errpages::b64(crate::browser::ENGINE_ICONS[i]));
@@ -116,6 +116,22 @@ pub fn page(b: &Browser, url: &Url) -> String {
                 "Sign-in pages, \u{201c}open in browser\u{201d} links and anything else another app hands to Drift. Little Drift is a small window that closes when you're done; promote it to a tab if you want to keep it.",
                 &seg(&[(format!("{base}?do=external&v=little"), "Little Drift".into(), b.external_little), (format!("{base}?do=external&v=tab"), "A new tab".into(), !b.external_little)]),
             ));
+            h.push_str("</div>");
+            h.push_str("<h2>Web pages</h2><div class=\"list\">");
+            let want_drift = b.engine_pref == "drift";
+            let running = if b.web_engine { "Servo" } else { "Drift" };
+            let pending = want_drift == b.web_engine;
+            h.push_str(&row(
+                &format!("Rendering engine <span class=\"tag\">{running} running</span>"),
+                &format!(
+                    "Servo draws websites today. Drift's own engine is lighter and still growing: GitHub, Wikipedia and most simple sites work; video sites like YouTube don't yet.{}",
+                    if pending { " <b>Restart Drift to switch.</b>" } else { "" }
+                ),
+                &seg(&[(format!("{base}?do=engine&v=servo"), "Servo".into(), !want_drift), (format!("{base}?do=engine&v=drift"), "Drift".into(), want_drift)]),
+            ));
+            if std::env::var_os("DRIFT_ENGINE").is_some() {
+                h.push_str("<p class=\"muted\">The DRIFT_ENGINE environment variable is set, so it decides the engine and overrides this setting.</p>");
+            }
             h.push_str("</div>");
             h.push_str("<h2>Startup</h2><div class=\"list\">");
             h.push_str(&row("Restore your Spaces and tabs", "Drift always reopens where you left off; tabs load when you open them.", "<span class=\"tag\">always on</span>"));
@@ -303,6 +319,15 @@ impl Browser {
                 }
                 None => String::new(),
             },
+            "engine" => {
+                self.engine_pref = if v == "drift" { "drift".into() } else { "servo".into() };
+                let name = if v == "drift" { "Drift's own engine" } else { "Servo" };
+                if (v == "drift") == self.web_engine {
+                    format!("Web pages will use {name} after you restart Drift.")
+                } else {
+                    format!("Web pages use {name}.")
+                }
+            }
             "external" => {
                 self.external_little = v != "tab";
                 format!("Links from other apps now open in {}.", if self.external_little { "Little Drift" } else { "a new tab" })

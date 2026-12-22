@@ -118,12 +118,24 @@ pub struct StateS {
     /// Links from other apps open in Little Drift (else a new tab in the main window).
     #[serde(default = "yes")]
     pub external_little: bool,
+    /// Engine for http(s) pages: "servo" or "drift" (empty: the default, Servo).
+    #[serde(default)]
+    pub engine: String,
     /// The first-run walkthrough has been finished (older profiles count as done).
     #[serde(default = "yes")]
     pub setup_done: bool,
 }
 
 /// Read one setting before the browser starts (for deciding how to launch).
+/// The saved choice of engine for web pages ("drift" for Drift's own; else Servo).
+pub fn saved_engine() -> String {
+    std::fs::read_to_string(data_dir().join("state.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("engine").and_then(|b| b.as_str()).map(str::to_string))
+        .unwrap_or_default()
+}
+
 pub fn saved_external_little() -> bool {
     std::fs::read_to_string(data_dir().join("state.json"))
         .ok()

@@ -57,9 +57,13 @@ struct App {
     web: Option<crate::webhost::WebHost>,
 }
 
-/// http(s) pages use Servo unless DRIFT_ENGINE=drift asks for Drift's own engine.
+/// http(s) pages use Servo unless Settings (or DRIFT_ENGINE=drift, which wins) pick
+/// Drift's own engine.
 fn system_engine() -> bool {
-    std::env::var("DRIFT_ENGINE").map(|v| v != "drift").unwrap_or(true)
+    match std::env::var("DRIFT_ENGINE") {
+        Ok(v) => v != "drift",
+        Err(_) => crate::state::saved_engine() != "drift",
+    }
 }
 
 fn map_key(k: &Key) -> Option<K> {
