@@ -664,6 +664,7 @@ impl Page {
                     sh.rects.entry(*n).or_insert((r.x, r.y, r.w, r.h));
                 }
                 sh.vw = lw;
+                sh.styles = self.styles.clone();
             }
         }
         self.layout = Some(res);

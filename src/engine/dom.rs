@@ -211,8 +211,13 @@ impl Document {
         let mut out = vec![];
         let mut stack = vec![0];
         while let Some(n) = stack.pop() {
-            if self.tag(n) == tag {
+            let t = self.tag(n);
+            if t == tag {
                 out.push(n);
+            }
+            // a <template>'s contents are inert: no scripts run, no images load
+            if t == "template" {
+                continue;
             }
             for &c in self.nodes[n].children.iter().rev() {
                 stack.push(c);

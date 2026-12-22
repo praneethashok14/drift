@@ -301,6 +301,55 @@
     input: HTMLInputElement, textarea: HTMLInputElement, select: HTMLSelectElement, button: HTMLInputElement,
     form: HTMLFormElement, a: HTMLAnchorElement, img: HTMLImageElement, template: HTMLTemplateElement, canvas: HTMLCanvasElement,
   };
+  // getComputedStyle: inline style first, then what Drift's layout computed
+  const CS_PROPS = ["display", "position", "visibility", "opacity", "color", "background-color", "font-size", "font-weight", "font-style", "overflow", "box-sizing", "border-top-width", "border-right-width", "border-bottom-width", "border-left-width", "line-height", "flex-direction"];
+  const camel = (p) => p.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+  const kebab = (p) => p.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+  function computedStyle(el) {
+    const id = el && el.__id;
+    const inline = (el && el.style) || {};
+    const get = (p) => {
+      const k = kebab(String(p));
+      const own = inline[camel(k)];
+      if (own !== undefined && own !== "" && typeof own !== "function") return String(own);
+      return id === undefined ? "" : N.cstyle(id, k);
+    };
+    const target = { getPropertyValue: get, getPropertyPriority: () => "", item: (i) => CS_PROPS[i] || "", length: CS_PROPS.length, cssText: "" };
+    return new Proxy(target, {
+      get(t, p) { if (typeof p !== "string" || p in t) return t[p]; return get(p); },
+      set() { return true; },
+    });
+  }
+
+  // document.implementation: jQuery needs createHTMLDocument to start up
+  const implementation = {
+    hasFeature: () => true,
+    createHTMLDocument(title) {
+      const d = G.document;
+      const html = d.createElement("html"), head = d.createElement("head"), body = d.createElement("body");
+      html.appendChild(head);
+      html.appendChild(body);
+      if (title !== undefined) { const t = d.createElement("title"); t.textContent = String(title); head.appendChild(t); }
+      return detachedDoc(html, head, body);
+    },
+    createDocument() { const d = G.document; const html = d.createElement("html"); return detachedDoc(html, null, null); },
+    createDocumentType: (name, publicId, systemId) => ({ nodeType: 10, name, publicId, systemId, nodeName: name }),
+  };
+  function detachedDoc(html, head, body) {
+    const doc = Object.create(Document.prototype);
+    const own = { documentElement: html, head, body, nodeType: 9, nodeName: "#document", readyState: "complete", defaultView: null, location: null, cookie: "" };
+    for (const k in own) Object.defineProperty(doc, k, { value: own[k], writable: true, configurable: true });
+    Object.defineProperty(doc, "__id", { value: html.__id });
+    doc.querySelector = (s) => html.querySelector(s);
+    doc.querySelectorAll = (s) => html.querySelectorAll(s);
+    doc.getElementById = (i) => html.querySelector("#" + CSS.escape(String(i)));
+    doc.getElementsByTagName = (t) => html.querySelectorAll(t);
+    doc.getElementsByClassName = (c) => html.getElementsByClassName(c);
+    doc.write = (...h) => { if (body) body.insertAdjacentHTML("beforeend", h.join("")); };
+    doc.open = doc.close = () => {};
+    return doc;
+  }
+
   function elementProto(tag) { return (PROTOS[tag] || HTMLElement).prototype; }
 
   class Document extends Node {
@@ -316,6 +365,7 @@
     get cookie() { return N.cookie(); }
     set cookie(v) { N.setCookie(String(v)); }
     get defaultView() { return G; }
+    get implementation() { return implementation; }
     get visibilityState() { return "visible"; }
     get hidden() { return false; }
     get activeElement() { return wrap(N.focused()) || this.body; }
@@ -483,7 +533,7 @@
     screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1080, colorDepth: 24, pixelDepth: 24, orientation: { type: "landscape-primary", angle: 0, addEventListener() {} } },
     scrollTo() {}, scrollBy() {}, scroll() {}, focus() {}, blur() {}, print() {}, stop() {}, close() {}, postMessage() {}, moveTo() {}, resizeTo() {},
     alert: (m) => N.log("alert", String(m)), confirm: (m) => { N.log("confirm", String(m)); return true; }, prompt: () => null,
-    getComputedStyle: (el) => (el && el.style) || {},
+    getComputedStyle: (el) => computedStyle(el),
     matchMedia: (q) => ({ matches: N.media(String(q)), media: q, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, onchange: null }),
     open: (u) => { N.open(u ? N.resolve(String(u)) : "about:blank"); return null; },
     isSecureContext: N.secure(), origin: N.origin(), crossOriginIsolated: false,

@@ -19,7 +19,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 arboard = { version = "3", default-features = false }
-boa_engine = { version = "0.20.0", default-features = false }
+boa_engine = { version = "0.22", default-features = false }
 rodio = { version = "0.19", default-features = false }
 servo = "0.9"
 euclid = "0.22"
@@ -41,6 +41,8 @@ opt-level = 2
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSAppleEventManager", "NSAppleEventDescriptor", "NSString"] }
 
-# boa_gc 0.20 with a fix for runaway memory in its weak-reference marking (see vendor/boa_gc/DRIFT-PATCH.md)
+# boa 0.22 pins ICU ~2.3, Servo's SpiderMonkey pins ICU ~2.1: these copies accept
+# either (see vendor/BOA-PATCH.md). Drop them when the two agree again.
 [patch.crates-io]
-boa_gc = { path = "vendor/boa_gc" }
+boa_engine = { path = "vendor/boa_engine" }
+boa_parser = { path = "vendor/boa_parser" }

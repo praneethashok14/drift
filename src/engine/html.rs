@@ -5,7 +5,7 @@ use super::dom::*;
 const VOID: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
 ];
-const RAW_TEXT: &[&str] = &["script", "style", "textarea", "title", "xmp", "template", "svg"];
+const RAW_TEXT: &[&str] = &["script", "style", "textarea", "title", "xmp", "svg"];
 const HEAD_TAGS: &[&str] = &["base", "link", "meta", "script", "style", "title", "noscript"];
 /// Tags that implicitly close an open <p>.
 const CLOSES_P: &[&str] = &[

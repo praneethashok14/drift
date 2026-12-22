@@ -26,6 +26,8 @@ const PRELUDE: &str = include_str!("prelude.js");
 #[derive(Default)]
 pub struct Shared {
     pub rects: HashMap<NodeId, (f32, f32, f32, f32)>,
+    /// Computed styles from the last layout, by node id, for getComputedStyle.
+    pub styles: Vec<Arc<crate::engine::style::Style>>,
     pub vw: f32,
     pub vh: f32,
     /// (node id or -2 for window, event type) pairs with listeners.
@@ -355,6 +357,42 @@ native!(n_rect, |a, ctx| {
     let r = with(|st| i.and_then(|i| st.shared.lock().unwrap().rects.get(&i).copied()).unwrap_or((0.0, 0.0, 0.0, 0.0)));
     Ok(JsArray::from_iter([r.0, r.1, r.2, r.3].into_iter().map(|x| JsValue::from(x as f64)), ctx).into())
 });
+// getComputedStyle(el)[prop]: the value from the last layout, as CSS text ("" if unknown)
+native!(n_cstyle, |a, ctx| {
+    use crate::engine::style::{Display, Position};
+    let i = id(a, 0, ctx)?;
+    let prop = s(a, 1, ctx)?;
+    let st = with(|st| i.and_then(|i| st.shared.lock().unwrap().styles.get(i).cloned()));
+    let Some(c) = st else { return Ok(jstr("")) };
+    let col = |c: crate::engine::style::Color| if c.a == 255 { format!("rgb({}, {}, {})", c.r, c.g, c.b) } else { format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, (c.a as f32 / 255.0 * 100.0).round() / 100.0) };
+    let px = |v: f32| format!("{}px", (v * 100.0).round() / 100.0);
+    let v = match prop.as_str() {
+        "display" => match c.display {
+            Display::None => "none", Display::Block => "block", Display::Inline => "inline", Display::InlineBlock => "inline-block",
+            Display::ListItem => "list-item", Display::Table => "table", Display::TableRowGroup => "table-row-group", Display::TableRow => "table-row",
+            Display::TableCell => "table-cell", Display::Flex => "flex", Display::InlineFlex => "inline-flex", Display::Grid => "grid",
+            Display::InlineGrid => "inline-grid", Display::Contents => "contents",
+        }.to_string(),
+        "position" => match c.position { Position::Static => "static", Position::Relative => "relative", Position::Absolute => "absolute", Position::Fixed => "fixed", Position::Sticky => "sticky" }.to_string(),
+        "visibility" => if c.visible { "visible" } else { "hidden" }.to_string(),
+        "opacity" => format!("{}", c.opacity),
+        "color" => col(c.color),
+        "background-color" | "backgroundColor" => col(c.background),
+        "font-size" | "fontSize" => px(c.font_size),
+        "font-weight" | "fontWeight" => c.font_weight.to_string(),
+        "font-style" | "fontStyle" => if c.italic { "italic" } else { "normal" }.to_string(),
+        "overflow" => if c.overflow_hidden { "hidden" } else { "visible" }.to_string(),
+        "box-sizing" | "boxSizing" => if c.border_box { "border-box" } else { "content-box" }.to_string(),
+        "border-top-width" | "borderTopWidth" => px(c.border_w[0]),
+        "border-right-width" | "borderRightWidth" => px(c.border_w[1]),
+        "border-bottom-width" | "borderBottomWidth" => px(c.border_w[2]),
+        "border-left-width" | "borderLeftWidth" => px(c.border_w[3]),
+        "line-height" | "lineHeight" => c.line_height.map(px).unwrap_or_else(|| "normal".into()),
+        "flex-direction" | "flexDirection" => if c.flex_column { "column" } else { "row" }.to_string(),
+        _ => String::new(),
+    };
+    Ok(jstr(&v))
+});
 native!(n_scroll_to, |a, ctx| {
     if let Some(i) = id(a, 0, ctx)? {
         with(|st| st.actions.push(JsAction::Scroll(i)));
@@ -495,6 +533,9 @@ native!(n_log, |a, ctx| {
     let m = s(a, 1, ctx)?;
     if std::env::var("DRIFT_DEBUG").is_ok() {
         eprintln!("[js {lvl}] {m}");
+    }
+    if js_debug() {
+        eprintln!("[console.{lvl}] {}", m.chars().take(400).collect::<String>());
     }
     with(|st| st.actions.push(JsAction::Log(lvl, m)));
     Ok(JsValue::undefined())
@@ -787,7 +828,7 @@ fn install(ctx: &mut Context) {
         ("contains", n_contains, 2), ("getA", n_get_a, 2), ("setA", n_set_a, 3), ("remA", n_rem_a, 2), ("attrs", n_attrs, 1),
         ("html", n_html, 2), ("setHtml", n_set_html, 2), ("qs", n_qs, 2), ("qsa", n_qsa, 2), ("matches", n_matches, 2),
         ("byId", n_by_id, 1), ("byTag", n_by_tag, 1), ("docEl", n_doc_el, 0), ("create", n_create, 1), ("createText", n_create_text, 1),
-        ("rect", n_rect, 1), ("scrollTo", n_scroll_to, 1), ("focus", n_focus, 1), ("focused", n_focused, 0), ("val", n_val, 1),
+        ("rect", n_rect, 1), ("cstyle", n_cstyle, 2), ("scrollTo", n_scroll_to, 1), ("focus", n_focus, 1), ("focused", n_focused, 0), ("val", n_val, 1),
         ("setVal", n_set_val, 2), ("checked", n_checked, 1), ("setChecked", n_set_checked, 2), ("submit", n_submit, 1),
         ("resolve", n_resolve, 1), ("title", n_title, 0), ("setTitle", n_set_title, 1), ("ready", n_ready, 0), ("cookie", n_cookie, 0),
         ("setCookie", n_set_cookie, 1), ("currentScript", n_current_script, 0), ("write", n_write, 1), ("listen", n_listen, 2),
@@ -809,7 +850,7 @@ fn install(ctx: &mut Context) {
 fn run(ctx: &mut Context, code: &str) {
     if let Err(e) = ctx.eval(Source::from_bytes(code)) {
         let m = e.to_string();
-        if std::env::var("DRIFT_DEBUG").is_ok() {
+        if std::env::var("DRIFT_DEBUG").is_ok() || js_debug() {
             eprintln!("[js error] {m}");
         }
         with(|st| st.actions.push(JsAction::Log("error".into(), m)));
