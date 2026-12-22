@@ -535,7 +535,7 @@ native!(n_log, |a, ctx| {
         eprintln!("[js {lvl}] {m}");
     }
     if js_debug() {
-        eprintln!("[console.{lvl}] {}", m.chars().take(400).collect::<String>());
+        eprintln!("[console.{lvl}] {}", m.chars().take(8000).collect::<String>());
     }
     with(|st| st.actions.push(JsAction::Log(lvl, m)));
     Ok(JsValue::undefined())

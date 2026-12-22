@@ -44,7 +44,7 @@ USAGE:
   drift --headless [--size WxH] [--scale S] --script \"STEPS\"
       Drive the UI without a window and save screenshots. Steps separated by ';':
         open:URL  key:ctrl+t  type:text  press:enter  click:X,Y  rclick:X,Y
-        move:X,Y  wheel:DY  wait:MS  idle  shot:FILE.png  cmd:NAME  js:CODE
+        move:X,Y  wheel:DY  wait:MS  idle  shot:FILE.png  cmd:NAME  js:CODE  jsfile:PATH
 ";
 
 fn parse_key(s: &str) -> Option<(K, Mods)> {
@@ -160,6 +160,11 @@ fn headless(w: f32, h: f32, scale: f32, script: &str) {
             }
             "type" => {
                 b.handle(Ev::Text(arg.to_string()));
+            }
+            "jsfile" => {
+                if let (Some(p), Ok(code)) = (b.active_page_mut(), std::fs::read_to_string(arg)) {
+                    p.js_eval(&code);
+                }
             }
             "js" => {
                 // js:CODE — run code in the active page (Drift's engine); console output

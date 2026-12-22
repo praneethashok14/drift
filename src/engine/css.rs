@@ -272,8 +272,13 @@ fn parse_rules(src: &str, vw: f32, sheet: &mut Stylesheet, parents: Option<&[Str
 pub fn extract_url(s: &str) -> Option<String> {
     let s = s.trim();
     if let Some(r) = s.strip_prefix("url(") {
+        let r = r.trim_start();
+        if let Some(q) = r.chars().next().filter(|&c| c == '"' || c == '\'') {
+            let e = r[1..].find(q)?;
+            return Some(r[1..1 + e].to_string());
+        }
         let e = r.find(')')?;
-        return Some(r[..e].trim().trim_matches(|c| c == '"' || c == '\'').to_string());
+        return Some(r[..e].trim().to_string());
     }
     if s.starts_with('"') || s.starts_with('\'') {
         let q = s.chars().next()?;

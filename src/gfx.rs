@@ -448,6 +448,42 @@ impl<'a> Canvas<'a> {
         let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
         self.pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
     }
+    /// Paint `img` scaled to (iw, ih) with its top-left at (ix, iy), tiled in x and/or y
+    /// when `repeat` says so, clipped to the (rounded) box (x, y, w, h). This is how CSS
+    /// background images are drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_fill(&mut self, img: &Pixmap, ix: f32, iy: f32, iw: f32, ih: f32, repeat: (bool, bool), x: f32, y: f32, w: f32, h: f32, radius: f32) {
+        if iw < 0.5 || ih < 0.5 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        // without tiling in an axis the painted area stops at the image's edge
+        let (mut x0, mut x1, mut y0, mut y1) = (x, x + w, y, y + h);
+        if !repeat.0 {
+            x0 = x0.max(ix);
+            x1 = x1.min(ix + iw);
+        }
+        if !repeat.1 {
+            y0 = y0.max(iy);
+            y1 = y1.min(iy + ih);
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let spread = if repeat.0 || repeat.1 { tiny_skia::SpreadMode::Repeat } else { tiny_skia::SpreadMode::Pad };
+        let sx = iw / img.width() as f32;
+        let sy = ih / img.height() as f32;
+        let shader = tiny_skia::Pattern::new(img.as_ref(), spread, tiny_skia::FilterQuality::Bilinear, 1.0, Transform::from_row(sx, 0.0, 0.0, sy, ix, iy));
+        let paint = Paint { shader, anti_alias: true, ..Paint::default() };
+        let path = if radius > 0.0 && (x0, y0, x1, y1) == (x, y, x + w, y + h) {
+            rrect_path(x, y, w, h, radius)
+        } else {
+            Rect::from_xywh(x0, y0, x1 - x0, y1 - y0).map(PathBuilder::from_rect)
+        };
+        if let Some(path) = path {
+            let tf = self.tf();
+            self.pm.fill_path(&path, &paint, FillRule::Winding, tf, None);
+        }
+    }
     /// Blit a pixmap already at device scale, at logical position.
     /// Premultiplied source-over at a whole-pixel offset, without tiny-skia's general
     /// (and much slower) pixmap pipeline: opaque runs are copied, clear pixels skipped.

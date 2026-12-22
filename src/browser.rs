@@ -1431,6 +1431,8 @@ impl Browser {
         page.js = None;
         page.console.clear();
         let run_js = url.scheme != "drift";
+        page.fetcher = Some(page::Fetcher { tx: self.tx.clone(), wake: self.waker.clone(), jar: Some(jar.clone()) });
+        page.reset_fetches();
         page::spawn_load(page.id, page.load_id, src, vw / page.zoom(), Some(jar), self.tx.clone(), self.waker.clone(), true, run_js);
         let _ = reader;
     }

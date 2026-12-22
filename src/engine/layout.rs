@@ -35,6 +35,8 @@ pub enum Item {
     Border { r: R, w: [f32; 4], c: [Color; 4], radius: f32 },
     Text { x: f32, y: f32, text: String, font: FontId, size: f32, color: Color, underline: bool, strike: bool, node: NodeId },
     Image { r: R, src: String, radius: f32 },
+    /// A CSS background image over the box `r` (its border box).
+    BgImage { r: R, src: String, size: BgSize, pos: (Len, Len), repeat: (bool, bool), radius: f32 },
     Bullet { cx: f32, cy: f32, r: f32, color: Color, kind: u8 },
     Check { r: R, checked: bool, radio: bool },
     Caret { x: f32, y: f32, h: f32, node: NodeId },
@@ -43,7 +45,7 @@ pub enum Item {
 impl Item {
     fn shift(&mut self, dx: f32, dy: f32) {
         match self {
-            Item::Rect { r, .. } | Item::Border { r, .. } | Item::Image { r, .. } | Item::Check { r, .. } => r.shift(dx, dy),
+            Item::Rect { r, .. } | Item::Border { r, .. } | Item::Image { r, .. } | Item::BgImage { r, .. } | Item::Check { r, .. } => r.shift(dx, dy),
             Item::Text { x, y, .. } | Item::Caret { x, y, .. } => {
                 *x += dx;
                 *y += dy;
@@ -57,7 +59,7 @@ impl Item {
     pub fn bounds(&self) -> (f32, f32) {
         // vertical extent for culling
         match self {
-            Item::Rect { r, .. } | Item::Border { r, .. } | Item::Image { r, .. } | Item::Check { r, .. } => (r.y, r.y + r.h),
+            Item::Rect { r, .. } | Item::Border { r, .. } | Item::Image { r, .. } | Item::BgImage { r, .. } | Item::Check { r, .. } => (r.y, r.y + r.h),
             Item::Text { y, size, .. } => (y - size * 1.2, y + size * 0.5),
             Item::Caret { y, h, .. } => (*y, y + h),
             Item::Bullet { cy, r, .. } => (cy - r, cy + r),
@@ -156,6 +158,9 @@ enum WMode {
     Fill,
     Shrink,
     Forced(f32),
+    /// A flex item: the flex algorithm already settled its outer width, own
+    /// width/min/max included (resolved against the flex container).
+    Flexed(f32),
 }
 
 // ---------- inline items ----------
@@ -343,9 +348,12 @@ impl<'a> Layout<'a> {
                     let ic = self.intrinsic(n, true) - ml - mr - hpad;
                     ic.min(avail).max(0.0)
                 }
-                WMode::Forced(fw) => (fw - ml - mr - hpad).max(0.0),
+                WMode::Forced(fw) | WMode::Flexed(fw) => (fw - ml - mr - hpad).max(0.0),
             },
         };
+        if let WMode::Flexed(fw) = mode {
+            w = (fw - ml - mr - hpad).max(0.0);
+        }
         if replaced && st.width.is_auto() {
             let (iw, _) = self.image_size(n, &st, avail);
             w = iw;
@@ -355,13 +363,15 @@ impl<'a> Layout<'a> {
                 w = w.min((fw - ml - mr - hpad).max(0.0));
             }
         }
-        if let Some(mx) = st.max_width.resolve_opt(cb_w) {
-            let mx = if st.border_box { mx - hpad } else { mx };
-            w = w.min(mx.max(0.0));
-        }
-        if let Some(mn) = st.min_width.resolve_opt(cb_w) {
-            let mn = if st.border_box { mn - hpad } else { mn };
-            w = w.max(mn);
+        if !matches!(mode, WMode::Flexed(_)) {
+            if let Some(mx) = st.max_width.resolve_opt(cb_w) {
+                let mx = if st.border_box { mx - hpad } else { mx };
+                w = w.min(mx.max(0.0));
+            }
+            if let Some(mn) = st.min_width.resolve_opt(cb_w) {
+                let mn = if st.border_box { mn - hpad } else { mn };
+                w = w.max(mn);
+            }
         }
         // auto margins centering
         let mut ml = ml;
@@ -387,6 +397,9 @@ impl<'a> Layout<'a> {
         let has_border = bt + br + bb + bl > 0.0;
         if has_bg {
             self.out.items.push(Item::Rect { r: R::default(), color: st.background, radius: st.radius });
+            if let Some(src) = &st.bg_image {
+                self.out.items.push(Item::BgImage { r: R::default(), src: src.clone(), size: st.bg_size, pos: st.bg_pos, repeat: st.bg_repeat, radius: st.radius });
+            }
         }
         let border_idx = self.out.items.len();
         if has_border {
@@ -428,6 +441,9 @@ impl<'a> Layout<'a> {
         let bh = h + pt + pb + bt + bb;
         if has_bg {
             self.out.items[bg_idx] = Item::Rect { r: R::new(bx, by, bw, bh), color: st.background, radius: st.radius };
+            if let Some(Item::BgImage { r, .. }) = self.out.items.get_mut(bg_idx + 1) {
+                *r = R::new(bx, by, bw, bh);
+            }
         }
         if has_border {
             self.out.items[border_idx] = Item::Border { r: R::new(bx, by, bw, bh), w: st.border_w, c: st.border_c, radius: st.radius };
@@ -1621,6 +1637,25 @@ impl<'a> Layout<'a> {
     }
 
     // ---------- flex ----------
+    /// Grows a stretched flex item's own background and border (the first things it
+    /// painted, after `m`) by `dh`. An item with neither has nothing to grow: what it
+    /// painted first belongs to its children.
+    fn stretch_item(&mut self, m: Mark, c: NodeId, dh: f32) {
+        if self.doc.element(c).is_none() {
+            return;
+        }
+        let st = self.st(c);
+        let has_bg = !st.background.is_transparent() || st.bg_image.is_some();
+        let has_border = st.border_w.iter().any(|&b| b > 0.0);
+        let n = has_bg as usize + (has_bg && st.bg_image.is_some()) as usize + has_border as usize;
+        for k in m.0..(m.0 + n).min(self.out.items.len()) {
+            match self.out.items.get_mut(k) {
+                Some(Item::Rect { r, .. }) | Some(Item::Border { r, .. }) | Some(Item::BgImage { r, .. }) => r.h += dh,
+                _ => {}
+            }
+        }
+    }
+
     fn flex_row(&mut self, n: NodeId, x: f32, y: f32, w: f32) -> f32 {
         let st = self.st(n).clone();
         let mut kids = vec![];
@@ -1630,6 +1665,7 @@ impl<'a> Layout<'a> {
         // text children become anonymous items: lay them out inline
         let gap = st.gap;
         let mut bases = vec![];
+        let mut limits: Vec<(f32, f32)> = vec![];
         for &c in &kids {
             let b = if self.doc.element(c).is_some() {
                 let cs = self.st(c).clone();
@@ -1650,7 +1686,19 @@ impl<'a> Layout<'a> {
             let (grow, shrink) = if el { (self.st(c).flex_grow, self.st(c).flex_shrink) } else { (0.0, 1.0) };
             // an explicit basis may start below min-content; the item still won't end up narrower
             let floor = if el && !self.st(c).flex_basis.is_auto() && !self.st(c).overflow_hidden && self.st(c).width.is_auto() { mn } else { 0.0 };
-            bases.push((b, if shrink <= 0.0 { b } else { mn.min(b) }, grow, floor));
+            // min-width / max-width, as outer sizes, against the container
+            let (lo, hi) = if el {
+                let cs = self.st(c);
+                let hp = len_px(cs.padding[1], w) + len_px(cs.padding[3], w) + cs.border_w[1] + cs.border_w[3];
+                let mar = len_px(cs.margin[1], w) + len_px(cs.margin[3], w);
+                let outer = |v: f32| (if cs.border_box { v.max(hp) } else { v + hp }) + mar;
+                (cs.min_width.resolve_opt(w).map(outer).unwrap_or(0.0), cs.max_width.resolve_opt(w).map(outer).unwrap_or(f32::INFINITY))
+            } else {
+                (0.0, f32::INFINITY)
+            };
+            let b = b.min(hi).max(lo);
+            bases.push((b, if shrink <= 0.0 { b } else { mn.min(b).max(lo) }, grow, floor.max(lo).min(hi.max(lo))));
+            limits.push((lo, hi.max(lo)));
         }
         // split into lines
         let mut lines: Vec<Vec<usize>> = vec![vec![]];
@@ -1684,11 +1732,34 @@ impl<'a> Layout<'a> {
                     }
                 }
             } else {
-                let grow: f32 = line.iter().map(|&i| bases[i].2).sum();
-                if grow > 0.0 {
-                    let free = w - sum;
+                // grow; an item that reaches its max-width freezes and the rest
+                // share what it couldn't take
+                let mut frozen = vec![false; line.len()];
+                for _ in 0..line.len() {
+                    let grow: f32 = line.iter().enumerate().filter(|(j, _)| !frozen[*j]).map(|(_, &i)| bases[i].2).sum();
+                    let free = w - widths.iter().sum::<f32>() - total_gap;
+                    if grow <= 0.0 || free <= 0.01 {
+                        break;
+                    }
+                    let mut clamped = false;
                     for (j, &i) in line.iter().enumerate() {
-                        widths[j] += free * bases[i].2 / grow;
+                        if frozen[j] {
+                            continue;
+                        }
+                        let want = widths[j] + free * bases[i].2 / grow;
+                        if want > limits[i].1 {
+                            widths[j] = limits[i].1;
+                            frozen[j] = true;
+                            clamped = true;
+                        }
+                    }
+                    if !clamped {
+                        for (j, &i) in line.iter().enumerate() {
+                            if !frozen[j] {
+                                widths[j] += free * bases[i].2 / grow;
+                            }
+                        }
+                        break;
                     }
                 }
             }
@@ -1698,7 +1769,15 @@ impl<'a> Layout<'a> {
             let used: f32 = widths.iter().sum::<f32>() + total_gap;
             let free = (w - used).max(0.0);
             let k = line.len() as f32;
-            let (mut cx, between) = match st.justify {
+            // auto margins take the free space first (margin: 0 auto centres an item)
+            let autos: Vec<(bool, bool)> = line
+                .iter()
+                .map(|&i| self.doc.element(kids[i]).map(|_| (self.st(kids[i]).margin[3].is_auto(), self.st(kids[i]).margin[1].is_auto())).unwrap_or((false, false)))
+                .collect();
+            let n_auto = autos.iter().map(|a| a.0 as u32 + a.1 as u32).sum::<u32>();
+            let auto_m = if n_auto > 0 { free / n_auto as f32 } else { 0.0 };
+            let justify = if n_auto > 0 { Justify::Start } else { st.justify };
+            let (mut cx, between) = match justify {
                 Justify::Start => (x, gap),
                 Justify::End => (x + free, gap),
                 Justify::Center => (x + free / 2.0, gap),
@@ -1709,18 +1788,26 @@ impl<'a> Layout<'a> {
             let mut placed = vec![];
             for (j, &i) in line.iter().enumerate() {
                 let c = kids[i];
+                if autos[j].0 {
+                    cx += auto_m;
+                }
                 let m = self.out.mark();
-                let h = if self.doc.element(c).is_some() && self.st(c).display != Display::Inline {
-                    self.block(c, cx, cy, widths[j], WMode::Forced(widths[j])).1
+                // flex items are blockified: an inline element lays out as a block
+                let h = if self.doc.element(c).is_some() {
+                    self.block(c, cx, cy, widths[j], WMode::Flexed(widths[j])).1
                 } else {
                     self.inline_layout(&[c], cx, cy, widths[j] + 1.0, &st)
                 };
                 placed.push((m, h));
                 cx += widths[j] + between;
+                if autos[j].1 {
+                    cx += auto_m;
+                }
             }
             let line_h = placed.iter().map(|p| p.1).fold(0.0, f32::max);
             let line_h = if lines.len() == 1 && li == 0 { match st.height { Len::Px(hh) if st.align_items == Align::Center => line_h.max(hh - len_px(st.padding[0], w) - len_px(st.padding[2], w)), _ => line_h } } else { line_h };
-            for (m, h) in placed {
+            let item_nodes: Vec<NodeId> = line.iter().map(|&i| kids[i]).collect();
+            for (pi, (m, h)) in placed.into_iter().enumerate() {
                 let dy = match st.align_items {
                     Align::Center => (line_h - h) / 2.0,
                     Align::End => line_h - h,
@@ -1729,15 +1816,7 @@ impl<'a> Layout<'a> {
                 if dy > 0.0 {
                     self.out.shift_from(m, 0.0, dy);
                 } else if st.align_items == Align::Stretch && h < line_h {
-                    // stretch background + border of the item
-                    for k in m.0..(m.0 + 2).min(self.out.items.len()) {
-                        match self.out.items.get_mut(k) {
-                            Some(Item::Rect { r, .. }) | Some(Item::Border { r, .. }) if (r.y - cy).abs() < 50.0 && (r.h - h).abs() < 60.0 => {
-                                r.h += line_h - h;
-                            }
-                            _ => {}
-                        }
-                    }
+                    self.stretch_item(m, item_nodes[pi], line_h - h);
                 }
             }
             cy += line_h + if li + 1 < lines.len() { gap } else { 0.0 };

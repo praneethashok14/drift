@@ -3,11 +3,11 @@
 use crate::engine::css::{self, Stylesheet};
 use crate::engine::dom::{Document, NodeId, NodeKind};
 use crate::engine::layout::{FormState, InputKind, Item, Layout, LayoutResult, R};
-use crate::engine::style::{self, Color, Style};
+use crate::engine::style::{self, BgSize, Color, Len, Style};
 use crate::engine::html;
 use crate::gfx::{Canvas, Fonts};
 use crate::net::{self, Jar, Url};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use tiny_skia::Pixmap;
@@ -335,7 +335,7 @@ pub(crate) fn fetch_css(u: &Url, jar: Option<&Jar>, depth: u32) -> Option<String
     if r.status >= 400 {
         return None;
     }
-    let text = net::decode_text(&r.body, &r.content_type());
+    let text = absolute_css_urls(&net::decode_text(&r.body, &r.content_type()), &r.url);
     if depth >= 2 || !text.contains("@import") {
         return Some(text);
     }
@@ -351,6 +351,54 @@ pub(crate) fn fetch_css(u: &Url, jar: Option<&Jar>, depth: u32) -> Option<String
     }
     out.push_str(&text);
     Some(out)
+}
+
+/// Rewrites relative `url(...)`s in a stylesheet to absolute ones, since they're relative
+/// to the stylesheet, not the page that ends up using them.
+pub(crate) fn absolute_css_urls(css: &str, base: &Url) -> String {
+    if !css.contains("url(") {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len() + 256);
+    let mut rest = css;
+    while let Some(i) = rest.find("url(") {
+        out.push_str(&rest[..i + 4]);
+        rest = &rest[i + 4..];
+        let t = rest.trim_start();
+        let (q, body) = match t.chars().next() {
+            Some(c @ ('"' | '\'')) => (Some(c), &t[1..]),
+            _ => (None, t),
+        };
+        let end = match q {
+            Some(c) => body.find(c),
+            None => body.find(')'),
+        };
+        let Some(end) = end else { break };
+        let u = body[..end].trim();
+        let keep = u.is_empty() || u.starts_with("data:") || u.starts_with('#') || u.contains("://");
+        let abs = if keep { u.to_string() } else { base.resolve(u).map(|x| x.to_string()).unwrap_or_else(|| u.to_string()) };
+        match q {
+            Some(c) => {
+                out.push(c);
+                out.push_str(&abs);
+                out.push(c);
+                rest = &body[end + 1..];
+            }
+            None => {
+                out.push_str(&abs);
+                rest = &body[end..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What a page needs to fetch things after it has loaded (CSS background images).
+pub struct Fetcher {
+    pub tx: Sender<LoadMsg>,
+    pub wake: Waker,
+    pub jar: Option<Jar>,
 }
 
 fn ua_sheet() -> Stylesheet {
@@ -472,6 +520,9 @@ pub struct Page {
     pub web: bool,
     /// The next navigation the web view reports is the one Drift asked for.
     pub web_expect: bool,
+    pub fetcher: Option<Fetcher>,
+    /// Background images already asked for in this load.
+    bg_asked: HashSet<String>,
 }
 
 static NEXT_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -513,6 +564,8 @@ impl Page {
             blocked_popups: vec![],
             web: false,
             web_expect: false,
+            fetcher: None,
+            bg_asked: HashSet::new(),
         }
     }
 
@@ -634,6 +687,52 @@ impl Page {
             }
             self.styles = style::compute(doc, &sheets, vw);
             self.dirty = true;
+        }
+        self.fetch_backgrounds();
+    }
+
+    /// A new load starts: background images are asked for again.
+    pub fn reset_fetches(&mut self) {
+        self.bg_asked.clear();
+    }
+
+    /// Fetches the CSS background images that styled elements use and aren't loaded yet.
+    fn fetch_backgrounds(&mut self) {
+        let Some(f) = &self.fetcher else { return };
+        let ok = self.url.scheme == "drift" || self.url.scheme == "data" || crate::perms::allowed(&self.url, "images");
+        if !ok {
+            return;
+        }
+        let mut want = vec![];
+        for st in &self.styles {
+            if st.display == style::Display::None {
+                continue;
+            }
+            if let Some(u) = &st.bg_image {
+                if self.bg_asked.len() < 80 && !self.images.contains_key(u) && self.bg_asked.insert(u.clone()) {
+                    want.push(u.clone());
+                }
+            }
+        }
+        if want.is_empty() {
+            return;
+        }
+        let jobs = Arc::new(std::sync::Mutex::new(want));
+        for _ in 0..4 {
+            let (jobs, tx, wake, jar, top) = (jobs.clone(), f.tx.clone(), f.wake.clone(), f.jar.clone(), self.url.clone());
+            let (page, load) = (self.id, self.load_id);
+            std::thread::spawn(move || loop {
+                let Some(src) = jobs.lock().unwrap().pop() else { break };
+                let Some(u) = top.resolve(&src) else { continue };
+                if let Ok(r) = net::fetch(&u, "GET", None, crate::perms::jar_for(&top, &u, jar.as_ref()).as_ref()) {
+                    if r.status < 400 {
+                        if let Some(img) = decode_image(&r.body) {
+                            let _ = tx.send(LoadMsg { page, load, kind: LoadKind::Image { src, img: Arc::new(img) } });
+                            wake();
+                        }
+                    }
+                }
+            });
         }
     }
 
@@ -775,6 +874,42 @@ impl Page {
                         }
                     } else {
                         cv.fill_rect(r.x, r.y, r.w, r.h, col(Color::rgba(0, 0, 0, 14)));
+                    }
+                }
+                Item::BgImage { r, src, size, pos, repeat, radius } => {
+                    if let Some(img) = self.images.get(src) {
+                        let (nw, nh) = (img.width() as f32, img.height() as f32);
+                        let (iw, ih) = match *size {
+                            BgSize::Cover => {
+                                let k = (r.w / nw).max(r.h / nh);
+                                (nw * k, nh * k)
+                            }
+                            BgSize::Contain => {
+                                let k = (r.w / nw).min(r.h / nh);
+                                (nw * k, nh * k)
+                            }
+                            BgSize::Auto => (nw, nh),
+                            BgSize::Len(lw, lh) => match (lw, lh) {
+                                (Len::Auto, Len::Auto) => (nw, nh),
+                                (Len::Auto, h) => {
+                                    let h = h.resolve(r.h);
+                                    (nw * h / nh, h)
+                                }
+                                (w, Len::Auto) => {
+                                    let w = w.resolve(r.w);
+                                    (w, nh * w / nw)
+                                }
+                                (w, h) => (w.resolve(r.w), h.resolve(r.h)),
+                            },
+                        };
+                        // a percentage lines up that point of the image with that point of the box
+                        let at = |l: Len, room: f32| match l {
+                            Len::Percent(p) => room * p / 100.0,
+                            other => other.resolve(0.0),
+                        };
+                        let ix = r.x + at(pos.0, r.w - iw);
+                        let iy = r.y + at(pos.1, r.h - ih);
+                        cv.image_fill(img, ix, iy, iw, ih, *repeat, r.x, r.y, r.w, r.h, *radius);
                     }
                 }
                 Item::Bullet { cx, cy, r, color, kind } => match kind {

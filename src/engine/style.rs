@@ -320,6 +320,9 @@ fn parse_align(v: &str) -> Align {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Position { Static, Relative, Absolute, Fixed, Sticky }
+/// `background-size`
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BgSize { Auto, Cover, Contain, Len(Len, Len) }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FontFamily { Sans, Serif, Mono }
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -360,6 +363,11 @@ pub struct Style {
     pub float: Float,
     pub background: Color,
     pub bg_image: Option<String>,
+    pub bg_size: BgSize,
+    /// background-position (x, y); percentages place the image's own point there too
+    pub bg_pos: (Len, Len),
+    /// background-repeat in (x, y)
+    pub bg_repeat: (bool, bool),
     pub underline: bool,
     pub line_through: bool,
     pub margin: [Len; 4],
@@ -427,6 +435,9 @@ impl Default for Style {
             float: Float::None,
             background: Color::TRANSPARENT,
             bg_image: None,
+            bg_size: BgSize::Auto,
+            bg_pos: (Len::Percent(0.0), Len::Percent(0.0)),
+            bg_repeat: (true, true),
             underline: false,
             line_through: false,
             margin: [Len::Px(0.0); 4],
@@ -671,6 +682,79 @@ pub fn parse_color(s: &str, current: Color) -> Option<Color> {
 }
 
 /// Parse a length. `em` = font-size, `rem` = root font size, `vw` uses viewport.
+/// Where `url(` ... `)` ends in `s` (which starts with `url(`), quotes respected.
+fn url_end(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut i = 4;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+        let q = b[i];
+        i += 1;
+        while i < b.len() && b[i] != q {
+            i += 1;
+        }
+    }
+    while i < b.len() && b[i] != b')' {
+        i += 1;
+    }
+    (i + 1).min(s.len())
+}
+
+fn parse_bg_size(v: &str, em: f32, vw: f32) -> Option<BgSize> {
+    let v = v.trim();
+    match v {
+        "cover" => return Some(BgSize::Cover),
+        "contain" => return Some(BgSize::Contain),
+        "" => return None,
+        _ => {}
+    }
+    let mut it = v.split_whitespace();
+    let one = |t: &str| if t == "auto" { Some(Len::Auto) } else { parse_len(t, em, vw) };
+    let w = one(it.next()?)?;
+    let h = it.next().and_then(one).unwrap_or(Len::Auto);
+    if w == Len::Auto && h == Len::Auto {
+        return Some(BgSize::Auto);
+    }
+    Some(BgSize::Len(w, h))
+}
+
+/// background-position: keywords, lengths and percentages, one or two of them
+/// (`right 10px top 5px` style offsets are read as just the keywords).
+fn parse_bg_pos(v: &str, em: f32, vw: f32) -> (Len, Len) {
+    let kw = |t: &str| match t {
+        "left" | "top" => Some(Len::Percent(0.0)),
+        "center" => Some(Len::Percent(50.0)),
+        "right" | "bottom" => Some(Len::Percent(100.0)),
+        _ => None,
+    };
+    let toks: Vec<&str> = v.split_whitespace().collect();
+    let (mut x, mut y) = (None, None);
+    let mut loose = vec![];
+    for t in &toks {
+        match *t {
+            "left" | "right" => x = kw(t),
+            "top" | "bottom" => y = kw(t),
+            "center" => loose.push(Len::Percent(50.0)),
+            _ => {
+                if let Some(l) = parse_len(t, em, vw) {
+                    loose.push(l)
+                }
+            }
+        }
+    }
+    // keyword-free values go x then y; "center" fills whichever is left
+    for l in loose {
+        if x.is_none() {
+            x = Some(l);
+        } else if y.is_none() {
+            y = Some(l);
+        }
+    }
+    (x.unwrap_or(Len::Percent(50.0)), y.unwrap_or(Len::Percent(50.0)))
+}
+
 pub fn parse_len(s: &str, em: f32, vw: f32) -> Option<Len> {
     let s = s.trim().to_ascii_lowercase();
     if s == "auto" || s == "none" || s == "fit-content" || s == "max-content" || s == "min-content" {
@@ -927,6 +1011,44 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
                 }
             }
             if name == "background" {
+                // the shorthand resets size, position and repeat, then sets what it names
+                st.bg_size = BgSize::Auto;
+                st.bg_pos = (Len::Percent(0.0), Len::Percent(0.0));
+                st.bg_repeat = (true, true);
+                let rest = match lv.find("url(") {
+                    Some(u) => {
+                        let tail = &lv[u..];
+                        let close = url_end(tail);
+                        format!("{} {}", &lv[..u], &tail[close..])
+                    }
+                    None => lv.clone(),
+                };
+                let (pos_part, size_part) = match rest.split_once('/') {
+                    Some((a, b)) => (a.to_string(), Some(b.to_string())),
+                    None => (rest.clone(), None),
+                };
+                let mut pos_toks = vec![];
+                for t in pos_part.split_whitespace() {
+                    match t {
+                        "no-repeat" => st.bg_repeat = (false, false),
+                        "repeat-x" => st.bg_repeat = (true, false),
+                        "repeat-y" => st.bg_repeat = (false, true),
+                        "repeat" => st.bg_repeat = (true, true),
+                        "left" | "right" | "top" | "bottom" | "center" => pos_toks.push(t.to_string()),
+                        _ if t.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.') => pos_toks.push(t.to_string()),
+                        _ => {}
+                    }
+                }
+                if !pos_toks.is_empty() {
+                    st.bg_pos = parse_bg_pos(&pos_toks.join(" "), em, cx.vw);
+                }
+                if let Some(sz) = size_part {
+                    // the size is the first one or two tokens after the slash
+                    let toks: Vec<&str> = sz.split_whitespace().take_while(|t| *t == "cover" || *t == "contain" || *t == "auto" || t.starts_with(|c: char| c.is_ascii_digit() || c == '.')).take(2).collect();
+                    if let Some(b) = parse_bg_size(&toks.join(" "), em, cx.vw) {
+                        st.bg_size = b;
+                    }
+                }
                 for part in split_top(v, ' ') {
                     if let Some(c) = parse_color(&part, st.color) {
                         st.background = c;
@@ -1056,6 +1178,20 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
                     "upper-roman" => ListStyle::UpperRoman,
                     _ => continue,
                 };
+            }
+        }
+        "background-size" => {
+            if let Some(b) = parse_bg_size(lv.split(',').next().unwrap_or(""), em, cx.vw) {
+                st.bg_size = b;
+            }
+        }
+        "background-position" => st.bg_pos = parse_bg_pos(lv.split(',').next().unwrap_or(""), em, cx.vw),
+        "background-repeat" => {
+            st.bg_repeat = match lv.split(',').next().unwrap_or("").trim() {
+                "no-repeat" | "no-repeat no-repeat" => (false, false),
+                "repeat-x" | "repeat no-repeat" => (true, false),
+                "repeat-y" | "no-repeat repeat" => (false, true),
+                _ => (true, true),
             }
         }
         "visibility" => st.visible = lv == "visible",
