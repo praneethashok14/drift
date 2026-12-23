@@ -357,10 +357,10 @@ pub enum CursorKind {
 pub const LIB_SECTIONS: [(crate::icons::Icon, &str, &str); 6] = [
     (crate::icons::Icon::Image, "Media", "drift://library/media"),
     (crate::icons::Icon::Download, "Downloads", "drift://library/downloads"),
-    (crate::icons::Icon::Edit, "Notes", "drift://library/notes"),
-    (crate::icons::Icon::Space, "Spaces", "drift://library/spaces"),
     (crate::icons::Icon::Boost, "Boosts", "drift://library/boosts"),
-    (crate::icons::Icon::Archive, "Archived Tabs", "drift://library/archive"),
+    (crate::icons::Icon::Space, "Spaces", "drift://library/spaces"),
+    (crate::icons::Icon::Archive, "History", "drift://library/archive"),
+    (crate::icons::Icon::Edit, "Notes", "drift://library/notes"),
 ];
 
 /// (key, name, query prefix)
@@ -694,6 +694,15 @@ pub enum Hit {
     NoteDone,
     NoteDelete,
     LibBack,
+    LibSearch,
+    LibFilter,
+    LibNewNote,
+    LibNote(u64),
+    LibOpen(String),
+    LibFile(String),
+    LibTheme,
+    LibSpaceTheme(usize),
+    LibSpaceTab(usize, TabId),
     SpaceTitle,
     SidebarEdge,
     DragArea,
@@ -797,7 +806,16 @@ pub struct Browser {
     pub library: Option<usize>,
     pub lib_prev: Option<TabId>,
     /// The slide between the tabs (0) and the Library (1) in the sidebar.
-    pub lib_anim: f32,
+    pub lib_search: LineEdit,
+    pub lib_search_on: bool,
+    pub lib_scroll: f32,
+    pub lib_max_scroll: f32,
+    pub lib_hscroll: f32,
+    pub lib_hmax: f32,
+    pub lib_filter: usize,
+    pub lib_last: usize,
+    pub lib_saved_w: Option<f32>,
+    pub lib_thumbs: std::collections::HashMap<String, Option<Arc<Pixmap>>>,
     pub sidebar_scroll: f32,
     pub next_id: u64,
     pub cmd: Option<CmdBar>,
@@ -929,7 +947,16 @@ impl Browser {
             last_paint: None,
             side_cache: None,
             library: None,
-            lib_anim: 0.0,
+            lib_search: LineEdit::new(""),
+            lib_search_on: false,
+            lib_scroll: 0.0,
+            lib_max_scroll: 0.0,
+            lib_hscroll: 0.0,
+            lib_hmax: 0.0,
+            lib_filter: 0,
+            lib_last: 0,
+            lib_saved_w: None,
+            lib_thumbs: Default::default(),
             lib_prev: None,
             sidebar_scroll: 0.0,
             next_id: 100,
@@ -1141,7 +1168,7 @@ impl Browser {
             boosts: self.boosts.clone(),
             routes: self.routes.clone(),
             archive_hours: self.archive_hours,
-            sidebar_w: self.sidebar_w,
+            sidebar_w: self.lib_saved_w.unwrap_or(self.sidebar_w),
             sidebar_visible: self.sidebar_visible,
             next_id: self.next_id,
             search: self.search.clone(),
@@ -2237,9 +2264,6 @@ impl Browser {
             return true;
         }
         if (self.btn_reveal - self.btn_target()).abs() > 0.01 {
-            return true;
-        }
-        if (self.lib_anim - if self.library.is_some() { 1.0 } else { 0.0 }).abs() > 0.001 {
             return true;
         }
         self.little.iter().any(|l| anim_page(&l.page) || l.page.loading)

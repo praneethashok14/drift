@@ -402,7 +402,7 @@ impl Browser {
         cv.text_mid(cx - lw / 2.0, cy - size / 2.0, size, &s, UI_SEMIBOLD, size * 0.62, Color::WHITE);
     }
 
-    fn icon_button(&mut self, cv: &mut Canvas, icon: Icon, cx: f32, cy: f32, hit: Hit, th: &Theme, enabled: bool) {
+    pub fn icon_button(&mut self, cv: &mut Canvas, icon: Icon, cx: f32, cy: f32, hit: Hit, th: &Theme, enabled: bool) {
         let r = R::new(cx - 13.0, cy - 13.0, 26.0, 26.0);
         if enabled && r.contains(self.mouse.0, self.mouse.1) {
             cv.fill_rrect(r.x, r.y, r.w, r.h, 7.0, th.hover);
@@ -413,7 +413,6 @@ impl Browser {
     }
 
     fn paint_sidebar(&mut self, cv: &mut Canvas, th: &Theme, x0: f32, floating: bool) {
-        let fonts = self.fonts.clone();
         let sw = self.sidebar_w;
         let h = if floating { self.h - 6.0 } else { self.h };
         let top = if floating { 6.0 } else { 0.0 };
@@ -423,6 +422,12 @@ impl Browser {
             // the system puts its buttons on the left: same spot as macOS traffic lights
             let btns = self.win_btns.left.clone();
             self.paint_win_btns(cv, th, &btns, x0 + 10.0, top + 20.0);
+        }
+        if self.library.is_some() {
+            // Zen's Library: the sidebar widens into a rail of sections and their contents
+            let drop = if self.drawn_buttons() && !self.win_btns.left.is_empty() || crate::platform::MAC && !self.decorations { 34.0 } else { 0.0 };
+            self.paint_library(cv, th, x0, top + drop, h - drop, sw);
+            return;
         }
         let can_back = self.active_tab().map(|t| !t.back.is_empty()).unwrap_or(false) || self.peek.as_ref().map(|p| !p.back.is_empty()).unwrap_or(false);
         let can_fwd = self.active_tab().map(|t| !t.fwd.is_empty()).unwrap_or(false);
@@ -440,43 +445,6 @@ impl Browser {
         self.icon_button(cv, Icon::Forward, bx + 82.0, top + 20.0, Hit::Fwd, th, can_fwd);
         self.icon_button(cv, if loading { Icon::Stop } else { Icon::Reload }, bx + 108.0, top + 20.0, Hit::Reload, th, true);
 
-        // the Library slides in from the right over the tabs, as in Arc, and back out
-        let target = if self.library.is_some() { 1.0 } else { 0.0 };
-        self.lib_anim += (target - self.lib_anim) * self.ease(0.28);
-        if (self.lib_anim - target).abs() < 0.002 {
-            self.lib_anim = target;
-        }
-        if self.lib_anim >= 1.0 {
-            self.paint_library_rail(cv, th, x0, top, h, sw);
-            if !floating {
-                self.hits.push((R::new(sw - 4.0, 40.0, 8.0, self.h - 90.0), Hit::SidebarEdge));
-            }
-            return;
-        }
-        if self.lib_anim > 0.0 {
-            let a = self.lib_anim;
-            let (pw, ph) = (cv.pm.width(), cv.pm.height());
-            if let Some(mut off) = Pixmap::new(pw, ph) {
-                let (n_hits, n_rows) = (self.hits.len(), self.rows.len());
-                {
-                    let mut ocv = Canvas::new(&mut off, &fonts, self.scale);
-                    self.paint_sidebar_body(&mut ocv, th, x0 - a * sw, floating);
-                    self.paint_library_rail(&mut ocv, th, x0 + (1.0 - a) * sw, top, h, sw);
-                }
-                // nothing is clickable mid-slide; keep only what's inside the sidebar
-                self.hits.truncate(n_hits);
-                self.rows.truncate(n_rows);
-                let (l, r) = (((x0 * self.scale).max(0.0) as usize).min(pw as usize), (((x0 + sw) * self.scale).ceil().max(0.0) as usize).min(pw as usize));
-                let stride = pw as usize * 4;
-                let data = off.data_mut();
-                for row in data.chunks_mut(stride) {
-                    row[..l * 4].fill(0);
-                    row[r * 4..].fill(0);
-                }
-                cv.blit(&off, 0.0, 0.0, 1.0);
-            }
-            return;
-        }
         self.paint_sidebar_body(cv, th, x0, floating);
     }
 
@@ -835,39 +803,6 @@ impl Browser {
         self.paint_win_btns(cv, th, &btns, x, cy);
     }
 
-    fn paint_library_rail(&mut self, cv: &mut Canvas, th: &Theme, x0: f32, top: f32, h: f32, sw: f32) {
-        let (mx, my) = self.mouse;
-        let sel = self.library.unwrap_or(0);
-        let n = LIB_SECTIONS.len();
-        // stretched over the whole space between the toolbar and the bottom bar
-        let y0 = top + 50.0;
-        let avail = (h - 50.0 - 56.0).max(60.0 * n as f32);
-        let item_h = avail / n as f32;
-        for (i, (icon, label, _)) in LIB_SECTIONS.iter().enumerate() {
-            let r = R::new(x0 + 12.0, y0 + i as f32 * item_h, sw - 24.0, item_h - 8.0);
-            let hov = r.contains(mx, my);
-            if i == sel {
-                cv.shadow(r.x, r.y, r.w, r.h, 12.0, 6.0, black(18));
-                cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, if th.dark { white(40) } else { white(200) });
-            } else if hov {
-                cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, th.hover);
-            }
-            let c = if i == sel { th.text } else { th.text.with_alpha(0.8) };
-            // icon and label centred together in the item
-            // icons in a deeper shade of the theme colour (lighter in dark mode, to stay visible)
-            let ic = if th.dark { th.accent.mix(Color::WHITE, 0.3) } else { th.accent.mix(Color::rgb(0, 0, 0), 0.35) };
-            let ic = if i == sel { ic } else { ic.with_alpha(0.85) };
-            let cy = r.y + r.h / 2.0;
-            icons::draw(cv, *icon, r.x + r.w / 2.0, cy - 12.0, 30.0, ic);
-            let tw = self.fonts.measure(UI_MEDIUM, 14.5, label);
-            cv.text_mid(r.x + (r.w - tw) / 2.0, cy + 8.0, 22.0, label, UI_MEDIUM, 14.5, c);
-            self.hits.push((r, Hit::LibItem(i)));
-        }
-        let by = top + h - 46.0;
-        self.icon_button(cv, Icon::Back, x0 + 24.0, by + 22.0, Hit::LibBack, th, true);
-        self.icon_button(cv, Icon::Library, x0 + sw - 24.0, by + 22.0, Hit::LibBack, th, true);
-    }
-
     /// The ··· menu: Drift's main commands, laid out like Zen's.
     pub fn open_main_menu(&mut self) {
         let it = |c: Cmd| {
@@ -893,54 +828,19 @@ impl Browser {
         if self.library.is_some() {
             self.close_library();
         } else {
-            self.lib_prev = self.active_id();
-            self.library_section(LIB_SECTIONS.len() - 1);
+            self.library_section(self.lib_last.min(LIB_SECTIONS.len() - 1));
         }
     }
 
-    /// Shows Library section `i` in the page pane.
+    /// Shows Library section `i` in the sidebar; the page stays in view.
     pub fn library_section(&mut self, i: usize) {
-        self.library = Some(i);
-        let url = LIB_SECTIONS[i].2;
-        // one Library tab, reused for every section
-        let existing = self.visible_tabs().into_iter().find(|&id| self.tab(id).map(|t| t.url.starts_with("drift://library")).unwrap_or(false));
-        match existing {
-            Some(id) => {
-                self.activate(id);
-                if let Some(u) = Url::parse(url) {
-                    self.navigate(id, u, "GET", None);
-                }
-                if let Some(t) = self.tab_mut(id) {
-                    t.back.clear();
-                }
-            }
-            None => {
-                self.new_tab(url);
-            }
-        }
+        self.lib_last = i;
+        self.open_library(i);
     }
 
-    /// Back to the tabs: the Library tab goes away and the earlier tab returns.
+    /// Back to the tabs.
     pub fn close_library(&mut self) {
-        self.library = None;
-        let lib = self.visible_tabs().into_iter().find(|&id| self.tab(id).map(|t| t.url.starts_with("drift://library")).unwrap_or(false));
-        if let Some(id) = lib {
-            let sp = self.space_mut();
-            sp.today.retain(|t| t.id != id);
-            if sp.active == Some(id) {
-                sp.active = None;
-            }
-        }
-        if let Some(p) = self.lib_prev.take() {
-            if self.tab(p).is_some() {
-                self.activate(p);
-            }
-        }
-        if self.space().active.is_none() {
-            if let Some(t) = self.space().today.first().map(|t| t.id) {
-                self.activate(t);
-            }
-        }
+        self.shut_library();
         self.dirty_state = true;
     }
 
@@ -1836,6 +1736,10 @@ impl Browser {
             Hit::AddSpace => self.new_space(),
             Hit::Library => self.toggle_library(),
             Hit::LibItem(i) => self.library_section(i),
+            ref h @ (Hit::LibSearch | Hit::LibFilter | Hit::LibNewNote | Hit::LibNote(_) | Hit::LibOpen(_) | Hit::LibFile(_) | Hit::LibTheme | Hit::LibSpaceTheme(_) | Hit::LibSpaceTab(..)) => {
+                let h = h.clone();
+                self.lib_click(&h);
+            }
             Hit::LibBack => self.close_library(),
             Hit::LibSpace(k) => {
                 self.close_library();
@@ -2048,11 +1952,18 @@ impl Browser {
         sp.today.iter().position(|t| t.id == id).map(DropTarget::Today)
     }
 
-    fn on_wheel(&mut self, _dx: f32, dy: f32) {
+    fn on_wheel(&mut self, dx: f32, dy: f32) {
         if self.setup.is_some() {
             return;
         }
         if self.cmd.is_some() || self.menu.is_some() {
+            return;
+        }
+        if self.peek.is_none() && self.lib_wheel(dx, dy) {
+            return;
+        }
+        if self.note_editor.is_some() && self.mouse.0 > self.sidebar_w {
+            self.note_wheel(dy);
             return;
         }
         let (x, y) = self.mouse;
@@ -2353,6 +2264,9 @@ impl Browser {
             self.boost_ed_text(t);
             return;
         }
+        if self.cmd.is_none() && self.lib_text(t) {
+            return;
+        }
         if self.note_editor.is_some() && self.cmd.is_none() && self.rename.is_none() && self.find.is_none() {
             self.note_text(t);
             return;
@@ -2491,6 +2405,9 @@ impl Browser {
         }
         if self.boost_editor.is_some() {
             return self.boost_ed_key(k, m, clip);
+        }
+        if self.cmd.is_none() && self.menu.is_none() && self.lib_key(&k, m, clip) {
+            return true;
         }
         // the app's own shortcuts still work while writing a note
         let app_key = m.primary() && matches!(k, K::Char('t' | 'w' | 'l' | 'k' | 'n' | 'q' | 'b' | ',')) || matches!(k, K::F5 | K::F6);
@@ -3093,12 +3010,7 @@ impl Browser {
                 self.update_find();
             }
             Cmd::Library => self.toggle_library(),
-            Cmd::Downloads => {
-                if self.library.is_none() {
-                    self.lib_prev = self.active_id();
-                }
-                self.library_section(1);
-            }
+            Cmd::Downloads => self.library_section(1),
             Cmd::Quit => self.requests.push(Req::Close),
             Cmd::NewFolder => {
                 let fid = self.id();

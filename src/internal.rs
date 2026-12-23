@@ -112,7 +112,7 @@ fn welcome() -> String {
     shell("Welcome to Drift", &html)
 }
 
-fn ago(t: u64) -> String {
+pub(crate) fn ago(t: u64) -> String {
     let d = crate::state::now().saturating_sub(t);
     if d < 60 {
         "just now".into()
@@ -158,7 +158,7 @@ fn size_text(bytes: usize) -> String {
 }
 
 /// "Today", "Yesterday" or "N days ago", for grouping by day.
-fn day_label(t: u64) -> String {
+pub(crate) fn day_label(t: u64) -> String {
     let now = crate::state::now();
     let days = now / 86400 - t / 86400;
     match days {

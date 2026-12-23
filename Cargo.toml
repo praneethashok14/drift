@@ -47,3 +47,6 @@ objc2-foundation = { version = "0.3", features = ["NSAppleEventManager", "NSAppl
 boa_engine = { path = "vendor/boa_engine" }
 boa_parser = { path = "vendor/boa_parser" }
 boa_ast = { path = "vendor/boa_ast" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

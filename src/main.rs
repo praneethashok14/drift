@@ -4,6 +4,7 @@
 mod app;
 mod boostedit;
 mod notes;
+mod library;
 mod errpages;
 mod js;
 mod jsglue;
