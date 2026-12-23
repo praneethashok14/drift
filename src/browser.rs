@@ -765,6 +765,8 @@ pub struct Browser {
     pub external_little: bool,
     /// Saved engine for web pages ("servo" or "drift"); used from the next launch.
     pub engine_pref: String,
+    /// Never write tabs and settings back to the profile (headless test runs).
+    pub read_only: bool,
     pub sidebar_w: f32,
     pub sidebar_visible: bool,
     pub sidebar_reveal: f32,
@@ -902,6 +904,7 @@ impl Browser {
             search: "duckduckgo".into(),
             external_little: true,
             engine_pref: String::new(),
+            read_only: false,
             sidebar_w: 248.0,
             sidebar_visible: true,
             sidebar_reveal: 0.0,
@@ -1083,6 +1086,10 @@ impl Browser {
     }
 
     pub fn save_state(&mut self) {
+        if self.read_only {
+            self.dirty_state = false;
+            return;
+        }
         let ts = |t: &Tab| t.to_s();
         let s = StateS {
             spaces: self

@@ -212,6 +212,9 @@
     splitText(o) { const d = this.data; this.data = d.slice(0, o); const t = G.document.createTextNode(d.slice(o)); if (this.parentNode) this.parentNode.insertBefore(t, this.nextSibling); return t; }
   }
   class Comment extends CharacterData {}
+  class CDATASection extends Text {}
+  class ProcessingInstruction extends CharacterData { get target() { return ""; } }
+  G.CDATASection = CDATASection; G.ProcessingInstruction = ProcessingInstruction;
 
   // ---------------- tree traversal ----------------
   const NodeFilter = { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 0x40, SHOW_COMMENT: 0x80, SHOW_DOCUMENT: 0x100, SHOW_DOCUMENT_TYPE: 0x200, SHOW_DOCUMENT_FRAGMENT: 0x400 };
@@ -488,7 +491,6 @@
     focus() { N.focus(this.__id); }
     blur() {}
     click() { dispatch(this.__id, new MouseEvent("click", { bubbles: true, cancelable: true })); }
-    attachShadow() { return this; }
     animate() { return { finished: Promise.resolve(), cancel() {}, play() {}, pause() {}, onfinish: null }; }
     getAnimations() { return []; }
   }
@@ -773,6 +775,7 @@
     set returnValue(v) { if (!v) this.preventDefault(); }
     initEvent(t, b, c) { this.type = t; this.bubbles = b; this.cancelable = c; }
   }
+  G.ErrorEvent = class ErrorEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.message = i.message || ""; this.filename = i.filename || ""; this.lineno = i.lineno || 0; this.colno = i.colno || 0; this.error = i.error ?? null; } };
   G.MessageEvent = class MessageEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.data = i.data; this.origin = i.origin || ""; this.lastEventId = i.lastEventId || ""; this.source = i.source || null; this.ports = i.ports || []; } };
   // structured clone: plain data, Dates, RegExps, Maps, Sets, typed arrays, cycles
   G.structuredClone = function structuredClone(v) {
@@ -902,7 +905,10 @@
 
   // ---------------- window & friends ----------------
   const doc = wrap(0);
-  Object.setPrototypeOf(G, EventTarget.prototype);
+  function Window() { throw new TypeError("Illegal constructor"); }
+  Window.prototype = Object.create(EventTarget.prototype, { constructor: { value: Window, writable: true, configurable: true }, [Symbol.toStringTag]: { value: "Window", configurable: true } });
+  Object.setPrototypeOf(G, Window.prototype);
+  G.Window = Window;
   Object.assign(G, {
     window: G, self: G, globalThis: G, top: G, parent: G, frames: G, opener: null, document: doc, closed: false, frameElement: null,
     Node, CharacterData, Text, Comment, Element, HTMLElement, HTMLInputElement, HTMLFormElement, HTMLAnchorElement, HTMLLinkElement, HTMLScriptElement, HTMLImageElement, HTMLTemplateElement, HTMLCanvasElement, HTMLSelectElement,
@@ -1294,7 +1300,7 @@
   const noopObserver = class { constructor(cb) { this.cb = cb; } observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } };
   G.MutationObserver = noopObserver; G.ResizeObserver = noopObserver; G.PerformanceObserver = noopObserver;
   G.IntersectionObserver = class { constructor(cb) { this.cb = cb; } observe(el) { G.setTimeout(() => this.cb([{ target: el, isIntersecting: true, intersectionRatio: 1, boundingClientRect: el.getBoundingClientRect() }], this), 0); } unobserve() {} disconnect() {} takeRecords() { return []; } };
-  G.customElements = {
+  const ceProto = {
     define(name, cls, opts) {
       name = String(name).toLowerCase();
       if (CE.has(name)) throw new G.DOMException("the name \"" + name + "\" has already been used with this registry", "NotSupportedError");
@@ -1322,6 +1328,11 @@
     },
     upgrade(root) { if (root && root.__id !== undefined) N.qsa(root.__id, ceSel() || "x-none").forEach(wrap); },
   };
+  function CustomElementRegistry() { throw new TypeError("Illegal constructor"); }
+  CustomElementRegistry.prototype = ceProto;
+  Object.defineProperty(ceProto, "constructor", { value: CustomElementRegistry, configurable: true, writable: true });
+  G.CustomElementRegistry = CustomElementRegistry;
+  G.customElements = Object.create(ceProto);
   G.CSS = { supports: () => false, escape: (s) => String(s).replace(/[^a-zA-Z0-9_-]/g, (c) => "\\" + c) };
   G.crypto = { getRandomValues: (a) => { for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; }, randomUUID: () => "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => { const r = (Math.random() * 16) | 0; return (c === "x" ? r : (r & 3) | 8).toString(16); }) };
   G.FormData = class { constructor(form) { this.p = new URLSearchParams(); if (form) form.elements.forEach((e) => { if (e.name && (!["checkbox", "radio"].includes(e.type) || e.checked)) this.p.append(e.name, e.value); }); } get(k) { return this.p.get(k); } getAll(k) { return this.p.getAll(k); } set(k, v) { this.p.set(k, v); } append(k, v) { this.p.append(k, v); } has(k) { return this.p.has(k); } delete(k) { this.p.delete(k); } entries() { return this.p.entries(); } [Symbol.iterator]() { return this.p.entries(); } toString() { return this.p.toString(); } };

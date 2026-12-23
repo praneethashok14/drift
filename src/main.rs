@@ -81,6 +81,9 @@ fn headless(w: f32, h: f32, scale: f32, script: &str) {
     let mut b = Browser::new(Arc::new(|| {}), false);
     // Headless runs skip the walkthrough unless a script asks for it with `setup`.
     b.setup = None;
+    // Scripted runs open tabs as they go: keep them out of your real profile. They
+    // only save when DRIFT_PROFILE names a profile of their own.
+    b.read_only = std::env::var_os("DRIFT_PROFILE").is_none();
     b.w = w;
     b.h = h;
     b.scale = scale;
