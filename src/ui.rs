@@ -838,50 +838,33 @@ impl Browser {
     fn paint_library_rail(&mut self, cv: &mut Canvas, th: &Theme, x0: f32, top: f32, h: f32, sw: f32) {
         let (mx, my) = self.mouse;
         let sel = self.library.unwrap_or(0);
-        // heading, where the address pill sits in the tabs view
-        cv.text_mid(x0 + 20.0, top + 46.0, 34.0, "Library", UI_SEMIBOLD, 19.0, th.text);
-        // sections as sidebar rows, a little larger than tabs
-        let row_h = 44.0;
-        let mut y = top + 92.0;
-        let ic = if th.dark { th.accent.mix(Color::WHITE, 0.3) } else { th.accent.mix(Color::rgb(0, 0, 0), 0.35) };
+        let n = LIB_SECTIONS.len();
+        // stretched over the whole space between the toolbar and the bottom bar
+        let y0 = top + 50.0;
+        let avail = (h - 50.0 - 56.0).max(60.0 * n as f32);
+        let item_h = avail / n as f32;
         for (i, (icon, label, _)) in LIB_SECTIONS.iter().enumerate() {
-            let r = R::new(x0 + 8.0, y, sw - 16.0, row_h - 4.0);
+            let r = R::new(x0 + 12.0, y0 + i as f32 * item_h, sw - 24.0, item_h - 8.0);
             let hov = r.contains(mx, my);
             if i == sel {
-                cv.shadow(r.x, r.y, r.w, r.h, 10.0, 6.0, black(16));
-                cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, if th.dark { white(36) } else { white(205) });
+                cv.shadow(r.x, r.y, r.w, r.h, 12.0, 6.0, black(18));
+                cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, if th.dark { white(40) } else { white(200) });
             } else if hov {
-                cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, th.hover);
+                cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, th.hover);
             }
-            icons::draw(cv, *icon, r.x + 22.0, r.y + r.h / 2.0, 20.0, if i == sel { ic } else { ic.with_alpha(0.85) });
-            cv.text_mid(r.x + 44.0, r.y, r.h, label, UI_MEDIUM, 15.0, if i == sel { th.text } else { th.text.with_alpha(0.82) });
+            let c = if i == sel { th.text } else { th.text.with_alpha(0.8) };
+            // icon and label centred together in the item
+            // icons in a deeper shade of the theme colour (lighter in dark mode, to stay visible)
+            let ic = if th.dark { th.accent.mix(Color::WHITE, 0.3) } else { th.accent.mix(Color::rgb(0, 0, 0), 0.35) };
+            let ic = if i == sel { ic } else { ic.with_alpha(0.85) };
+            let cy = r.y + r.h / 2.0;
+            icons::draw(cv, *icon, r.x + r.w / 2.0, cy - 12.0, 30.0, ic);
+            let tw = self.fonts.measure(UI_MEDIUM, 14.5, label);
+            cv.text_mid(r.x + (r.w - tw) / 2.0, cy + 8.0, 22.0, label, UI_MEDIUM, 14.5, c);
             self.hits.push((r, Hit::LibItem(i)));
-            y += row_h;
-            // the Spaces row lists them, so a space is one click away
-            if *label == "Spaces" {
-                for k in 0..self.spaces.len() {
-                    let rr = R::new(x0 + 22.0, y, sw - 30.0, 32.0);
-                    if rr.contains(mx, my) {
-                        cv.fill_rrect(rr.x, rr.y, rr.w, rr.h, 8.0, th.hover);
-                    }
-                    let sc = self.spaces[k].colors();
-                    cv.circle(rr.x + 16.0, rr.y + 16.0, 5.0, sc.accent);
-                    if k == self.active_space {
-                        cv.stroke_circle(rr.x + 16.0, rr.y + 16.0, 7.0, 1.2, th.text.with_alpha(0.5));
-                    }
-                    let name = self.fonts.ellipsize(UI_MEDIUM, 13.5, &self.spaces[k].name, rr.w - 40.0);
-                    cv.text_mid(rr.x + 32.0, rr.y, rr.h, &name, UI_MEDIUM, 13.5, th.text.with_alpha(0.75));
-                    self.hits.push((rr, Hit::LibSpace(k)));
-                    y += 32.0;
-                }
-                y += 6.0;
-            }
         }
-        // bottom bar: back to the tabs (the Library button, lit, does the same)
         let by = top + h - 46.0;
         self.icon_button(cv, Icon::Back, x0 + 24.0, by + 22.0, Hit::LibBack, th, true);
-        let lr = R::new(x0 + sw - 40.0, by + 6.0, 32.0, 32.0);
-        cv.fill_rrect(lr.x, lr.y, lr.w, lr.h, 8.0, if th.dark { white(30) } else { white(170) });
         self.icon_button(cv, Icon::Library, x0 + sw - 24.0, by + 22.0, Hit::LibBack, th, true);
     }
 
@@ -911,7 +894,7 @@ impl Browser {
             self.close_library();
         } else {
             self.lib_prev = self.active_id();
-            self.library_section(4);
+            self.library_section(LIB_SECTIONS.len() - 1);
         }
     }
 
