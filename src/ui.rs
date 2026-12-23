@@ -381,6 +381,10 @@ impl Browser {
             cv.image(img, cx - size / 2.0, cy - size / 2.0, size, size);
             return;
         }
+        if let Some(img) = self.site_icon(url) {
+            cv.image(&img, cx - size / 2.0, cy - size / 2.0, size, size);
+            return;
+        }
         if url.starts_with("drift://") {
             let ic = match url {
                 u if u.starts_with("drift://library") => Icon::Library,

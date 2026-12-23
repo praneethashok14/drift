@@ -180,18 +180,7 @@ impl Browser {
     }
 
     fn fav_for(&self, url: &str) -> Option<Arc<Pixmap>> {
-        let host = host_of(url);
-        if host.is_empty() {
-            return None;
-        }
-        for sp in &self.spaces {
-            for t in sp.today.iter().chain(sp.pinned.iter().filter_map(|e| if let Entry::Tab(t) = e { Some(t) } else { None })) {
-                if t.favicon.is_some() && host_of(&t.url) == host {
-                    return t.favicon.clone();
-                }
-            }
-        }
-        None
+        self.site_icon(url)
     }
 
     pub fn paint_library(&mut self, cv: &mut Canvas, th: &Theme, x0: f32, top: f32, h: f32, sw: f32) {

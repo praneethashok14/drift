@@ -815,6 +815,8 @@ pub struct Browser {
     pub lib_filter: usize,
     pub lib_last: usize,
     pub lib_saved_w: Option<f32>,
+    pub site_icons: std::cell::RefCell<std::collections::HashMap<String, Option<Arc<Pixmap>>>>,
+    pub site_icon_src: std::collections::HashMap<String, Arc<Pixmap>>,
     pub lib_thumbs: std::collections::HashMap<String, Option<Arc<Pixmap>>>,
     pub sidebar_scroll: f32,
     pub next_id: u64,
@@ -956,6 +958,8 @@ impl Browser {
             lib_filter: 0,
             lib_last: 0,
             lib_saved_w: None,
+            site_icons: Default::default(),
+            site_icon_src: Default::default(),
             lib_thumbs: Default::default(),
             lib_prev: None,
             sidebar_scroll: 0.0,
@@ -1886,6 +1890,7 @@ impl Browser {
             }
         }
         if changed {
+            self.save_site_icons();
             self.run_js_actions();
         }
         changed
@@ -2062,7 +2067,7 @@ impl Browser {
                         CmdMode::EditUrl => Action::Open(h.url.clone()),
                         CmdMode::Split => Action::OpenSplit(h.url.clone()),
                     };
-                    res.push(CmdResult { icon: Icon::Clock, title: if h.title.is_empty() { h.url.clone() } else { h.title.clone() }, sub: h.url.clone(), hint: String::new(), action, favicon: None });
+                    res.push(CmdResult { icon: Icon::Clock, title: if h.title.is_empty() { h.url.clone() } else { h.title.clone() }, sub: h.url.clone(), hint: String::new(), action, favicon: self.site_icon(&h.url) });
                     n += 1;
                 }
             }
@@ -2072,7 +2077,7 @@ impl Browser {
                 res.push(CmdResult { icon, title: name.into(), sub: "Create".into(), hint: key.into(), action: Action::Cmd(c), favicon: None });
             }
             for h in self.history.iter().take(4) {
-                res.push(CmdResult { icon: Icon::Clock, title: if h.title.is_empty() { h.url.clone() } else { h.title.clone() }, sub: h.url.clone(), hint: String::new(), action: Action::OpenNewTab(h.url.clone()), favicon: None });
+                res.push(CmdResult { icon: Icon::Clock, title: if h.title.is_empty() { h.url.clone() } else { h.title.clone() }, sub: h.url.clone(), hint: String::new(), action: Action::OpenNewTab(h.url.clone()), favicon: self.site_icon(&h.url) });
             }
         }
         res.truncate(9);

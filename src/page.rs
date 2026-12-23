@@ -286,12 +286,31 @@ pub fn spawn_load(page: u64, load: u64, src: Source, vw: f32, jar: Option<Jar>, 
             }));
         }
         if want_favicon && (url.scheme == "http" || url.scheme == "https") {
+            // a real "icon" link first (not fluid-icon or mask-icon), then the touch icon
+            let rank = |rel: &str, href: &str| -> Option<u8> {
+                let rel = rel.to_ascii_lowercase();
+                let toks: Vec<&str> = rel.split_whitespace().collect();
+                if href.is_empty() || href.to_ascii_lowercase().split('?').next().unwrap_or("").ends_with(".svg") {
+                    return None;
+                }
+                if toks.contains(&"icon") {
+                    Some(0)
+                } else if toks.iter().any(|t| t.starts_with("apple-touch-icon")) {
+                    Some(1)
+                } else {
+                    None
+                }
+            };
             let icon_href = doc
                 .find_all("link")
                 .into_iter()
                 .filter_map(|n| doc.element(n))
-                .find(|e| e.attr("rel").map(|r| r.to_ascii_lowercase().contains("icon")).unwrap_or(false) && !e.attr("href").unwrap_or("").ends_with(".svg"))
-                .and_then(|e| e.attr("href").map(|s| s.to_string()))
+                .filter_map(|e| {
+                    let href = e.attr("href").unwrap_or("");
+                    rank(e.attr("rel").unwrap_or(""), href).map(|r| (r, href.to_string()))
+                })
+                .min_by_key(|(r, _)| *r)
+                .map(|(_, h)| h)
                 .unwrap_or_else(|| "/favicon.ico".into());
             if let Some(u) = base.resolve(&icon_href) {
                 if let Ok(r) = net::fetch(&u, "GET", None, jar.as_ref()) {

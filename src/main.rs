@@ -5,6 +5,7 @@ mod app;
 mod boostedit;
 mod notes;
 mod library;
+mod favicons;
 mod errpages;
 mod js;
 mod jsglue;
