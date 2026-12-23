@@ -411,36 +411,10 @@ fn ua_sheet() -> Stylesheet {
 }
 
 /// Inline `<svg>` drawings become images: each gets a `src` holding its own markup as a
-/// data: URL, and layout treats `svg` like `img`. (The parser keeps an svg's insides as
-/// raw text, so the markup is still all there.)
+/// data: URL, and layout treats `svg` like `img`. The parser builds an svg's insides as
+/// elements (so scripts can reach them), and `script_svgs` serializes them back.
 pub fn inline_svgs(doc: &mut crate::engine::dom::Document) {
-    for n in doc.find_all("svg") {
-        let Some(e) = doc.element(n) else { continue };
-        if e.attr("src").is_some() {
-            continue;
-        }
-        let inner = doc.text_content(n);
-        let mut markup = String::from("<svg");
-        let mut has_ns = false;
-        for (k, v) in &e.attrs {
-            has_ns |= k == "xmlns";
-            markup.push_str(&format!(" {}=\"{}\"", k, v.replace('&', "&amp;").replace('"', "&quot;")));
-        }
-        if !has_ns {
-            markup.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
-        }
-        if inner.contains("xlink:") && !e.attrs.iter().any(|(k, _)| k == "xmlns:xlink") {
-            markup.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
-        }
-        markup.push('>');
-        markup.push_str(&inner);
-        markup.push_str("</svg>");
-        let uri = format!("data:image/svg+xml;base64,{}", crate::errpages::b64(markup.as_bytes()));
-        doc.set_attr(n, "src", &uri);
-        if markup.to_ascii_lowercase().contains("currentcolor") {
-            doc.set_attr(n, "data-drift-cc", "1");
-        }
-    }
+    script_svgs(doc);
 }
 
 /// SVG's camelCase names, which DOM calls from scripts arrive lowercased.
@@ -470,8 +444,7 @@ fn svg_case(markup: &str) -> String {
     out
 }
 
-/// `<svg>`s that scripts built out of elements (the parser's own keep their markup as
-/// text, see `inline_svgs`) become images the same way, and again whenever they change.
+/// `<svg>`s become images (see `inline_svgs`), and again whenever scripts change them.
 pub fn script_svgs(doc: &mut crate::engine::dom::Document) {
     use crate::engine::dom::NodeKind;
     for n in doc.find_all("svg") {

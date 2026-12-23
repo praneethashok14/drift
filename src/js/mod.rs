@@ -1404,7 +1404,7 @@ fn flush(send: &impl Fn(LoadKind), page: u64, load: u64, tx: &Sender<LoadMsg>, w
             None
         };
         let mut imgs = vec![];
-        for i in st.doc.find_all("img").into_iter().filter(|_| st.images) {
+        for i in st.doc.find_all("img").into_iter().chain(st.doc.find_all("svg")).filter(|_| st.images) {
             if let Some(src) = st.doc.element(i).and_then(|e| e.attr("src")) {
                 if !src.is_empty() && st.seen_imgs.insert(src.to_string()) {
                     imgs.push(src.to_string());

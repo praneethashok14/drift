@@ -443,7 +443,12 @@ impl<'a> Layout<'a> {
         self.def_h.push(definite);
         let content_h = if replaced {
             let (_, ih) = self.image_size(n, &st, w);
-            let h = st.height.resolve_opt(0.0).unwrap_or(ih * if st.width.is_auto() { 1.0 } else { w / self.image_size(n, &st, avail).0.max(1.0) });
+            let ratio_h = ih * if st.width.is_auto() { 1.0 } else { w / self.image_size(n, &st, avail).0.max(1.0) };
+            let h = match st.height {
+                // a percentage of a definite height, else auto (keep the aspect ratio)
+                Len::Percent(_) | Len::Calc(..) => definite.unwrap_or(ratio_h),
+                _ => st.height.resolve_opt(0.0).unwrap_or(ratio_h),
+            };
             let src = self.paint_src(n, &st);
             self.out.items.push(Item::Image { r: R::new(cx, cy, w, h), src, radius: st.radius });
             h
@@ -462,6 +467,7 @@ impl<'a> Layout<'a> {
                 if st.border_box { (v - pt - pb - bt - bb).max(0.0) } else { v }
             }
             Len::Percent(_) | Len::Calc(..) if definite.is_some() && !replaced => definite.unwrap_or(content_h),
+            Len::Percent(_) | Len::Calc(..) if replaced => content_h,
             _ => match forced_h {
                 Some(fh) => (fh - mt - mb - pt - pb - bt - bb).max(0.0),
                 None => content_h,
@@ -566,9 +572,23 @@ impl<'a> Layout<'a> {
         let e = self.doc.element(n);
         let src = e.and_then(|e| e.attr("src")).unwrap_or("");
         let nat = self.images.get(src).map(|&(w, h)| (w as f32, h as f32));
-        let (nw, nh) = nat.unwrap_or((0.0, 0.0));
+        // an svg not decoded yet still has its size (or at least its shape) in its attributes
+        let attr_size = || -> Option<(f32, f32)> {
+            let e = e?;
+            let num = |k: &str| e.attr(k).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|v| *v > 0.0);
+            if let (Some(w), Some(h)) = (num("width"), num("height")) {
+                return Some((w, h));
+            }
+            let vb: Vec<f32> = e.attr("viewbox").or(e.attr("viewBox"))?.split([' ', ',']).filter_map(|t| t.parse().ok()).collect();
+            (vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0).then(|| (vb[2], vb[3]))
+        };
+        let (nw, nh) = nat.filter(|&(w, h)| w > 0.0 && h > 0.0).or_else(attr_size).unwrap_or((0.0, 0.0));
         let cw = st.width.resolve_opt(avail);
-        let ch = st.height.resolve_opt(0.0);
+        // a percentage height needs a definite height to resolve against; without one it is auto
+        let ch = match st.height {
+            Len::Percent(_) | Len::Calc(..) => self.def_h.last().copied().flatten().map(|ph| st.height.resolve(ph)),
+            _ => st.height.resolve_opt(0.0),
+        };
         let (mut w, mut h) = match (cw, ch) {
             (Some(w), Some(h)) => (w, h),
             (Some(w), None) => (w, if nw > 0.0 { w * nh / nw } else { w.min(0.0) }),
