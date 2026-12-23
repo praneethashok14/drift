@@ -322,7 +322,7 @@ fn file_name(u: &Url) -> String {
 
 /// Does an error response carry a real page worth showing (a site's own 404 with
 /// navigation), rather than a bare "404 Not Found" stub?
-fn substantial_html(t: &str) -> bool {
+pub(crate) fn substantial_html(t: &str) -> bool {
     let doc = html::parse(t);
     let body = doc.find_tag(0, "body").unwrap_or(0);
     let txt = doc.text_content(body);

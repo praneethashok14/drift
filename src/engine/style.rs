@@ -431,6 +431,8 @@ pub struct Style {
     pub max_height: Len,
     pub border_box: bool,
     pub opacity: f32,
+    /// `z-index` (None: auto)
+    pub z_index: Option<i32>,
     pub offsets: [Len; 4], // top right bottom left
     pub flex_column: bool,
     pub flex_wrap: bool,
@@ -501,6 +503,7 @@ impl Default for Style {
             max_height: Len::Auto,
             border_box: false,
             opacity: 1.0,
+            z_index: None,
             offsets: [Len::Auto; 4],
             flex_column: false,
             flex_wrap: false,
@@ -1413,6 +1416,7 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
         "cursor" => st.cursor_pointer = lv == "pointer",
         "animation" | "animation-name" => st.animated = !(lv == "none" || lv.is_empty() || lv.starts_with("none ")),
         "transform" | "translate" => st.translate = parse_translate(&lv, name == "translate", em, cx.vw),
+        "z-index" => st.z_index = lv.trim().parse::<i32>().ok(),
         "opacity" => {
             if let Ok(o) = lv.parse::<f32>() {
                 st.opacity = o.clamp(0.0, 1.0)

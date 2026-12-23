@@ -294,7 +294,7 @@ impl<'a> Layout<'a> {
         self.abs.push(vec![]);
         let (_, h) = self.block(html, 0.0, 0.0, width, WMode::Fill);
         let vh = crate::engine::style::view_h().max(1.0);
-        self.place_abs_frame(R::new(0.0, 0.0, width, vh.max(h.min(vh))));
+        self.place_abs_frame(R::new(0.0, 0.0, width, vh.max(h.min(vh))), 0);
         LayoutResult { out: self.out, height: h, width, bg }
     }
 
@@ -491,7 +491,7 @@ impl<'a> Layout<'a> {
         }
         if is_cb {
             // our absolutely positioned descendants, against our padding box
-            self.place_abs_frame(R::new(bx + bl, by + bt, w + pl + pr, h + pt + pb));
+            self.place_abs_frame(R::new(bx + bl, by + bt, w + pl + pr, h + pt + pb), mark.0);
         }
         if st.position == Position::Relative {
             let dx = st.offsets[3].resolve_opt(cb_w).or(st.offsets[1].resolve_opt(cb_w).map(|v| -v)).unwrap_or(0.0);
@@ -1185,8 +1185,23 @@ impl<'a> Layout<'a> {
                     }
                 }
             }
-            for &(i, lx) in line {
+            for (k, &(i, lx)) in line.iter().enumerate() {
                 let ix = x + shift + lx;
+                // a space between underlined (or struck) words carries the line across
+                if let II::Space { w: sw, .. } = &items[i] {
+                    let around = (k.checked_sub(1).and_then(|p| line.get(p)), line.get(k + 1));
+                    if let (Some(&(a, _)), Some(&(b, _))) = around {
+                        if let (II::Text { under: ua, strike: sa, color: ca, size: za, .. }, II::Text { under: ub, strike: sb, color: cb, .. }) = (&items[a], &items[b]) {
+                            let th = (za / 14.0).max(1.0);
+                            if *ua && *ub && ca == cb {
+                                self.out.items.push(Item::Rect { r: R::new(ix, baseline + za * 0.12, *sw, th), color: *ca, radius: 0.0 });
+                            }
+                            if *sa && *sb && ca == cb {
+                                self.out.items.push(Item::Rect { r: R::new(ix, baseline - za * 0.3, *sw, th), color: *ca, radius: 0.0 });
+                            }
+                        }
+                    }
+                }
                 match &items[i] {
                     II::Text { text, w: tw, font, size, color, under, strike, link, node, .. } => {
                         self.out.items.push(Item::Text { x: ix, y: baseline, text: text.clone(), font: *font, size: *size, color: *color, underline: *under, strike: *strike, node: *node });
@@ -1309,9 +1324,14 @@ impl<'a> Layout<'a> {
     }
 
     /// Lays out the boxes queued in the innermost frame against containing block `cb`.
-    fn place_abs_frame(&mut self, cb: R) {
-        let Some(list) = self.abs.pop() else { return };
+    /// `content_at`: where the containing block's own contents start in the paint list
+    /// (after its background and border); boxes with a negative z-index paint there.
+    fn place_abs_frame(&mut self, cb: R, content_at: usize) {
+        let Some(mut list) = self.abs.pop() else { return };
+        // paint order by z-index: negative under the contents, then auto/0, then positive
+        list.sort_by_key(|&(c, _, _)| self.st(c).z_index.unwrap_or(0));
         let mut seen = std::collections::HashSet::new();
+        let mut under = content_at;
         for (c, sx, sy) in list {
             if !seen.insert(c) {
                 continue;
@@ -1345,6 +1365,12 @@ impl<'a> Layout<'a> {
                 _ => sy,
             };
             self.out.shift_from(m, px, py);
+            if st.z_index.is_some_and(|z| z < 0) && m.0 > under && under <= self.out.items.len() {
+                let moved: Vec<Item> = self.out.items.drain(m.0..).collect();
+                let k = moved.len();
+                self.out.items.splice(under..under, moved);
+                under += k;
+            }
         }
     }
 

@@ -774,7 +774,7 @@ fn page_fetch(method: &str, url: &str, body: &str, hjson: &str, base: &Url, jar:
     });
     if js_debug() {
         let st = match &r { Some(Ok(x)) => x.status.to_string(), Some(Err(e)) => e.clone(), None => "bad url".into() };
-        eprintln!("[fetch] {method} {} -> {st}  headers {hjson}{}", url.chars().take(140).collect::<String>(), if body.is_empty() { String::new() } else { format!("  body {}", body.chars().take(600).collect::<String>()) });
+        eprintln!("[fetch] {method} {} -> {st}  headers {hjson}{}", url.chars().take(600).collect::<String>(), if body.is_empty() { String::new() } else { format!("  body {}", body.chars().take(600).collect::<String>()) });
     }
     match r {
         Some(Ok(resp)) => {

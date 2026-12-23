@@ -29,3 +29,11 @@ outside all of them. Keep this patch until boa fixes it upstream.
 
 Drop this folder and the `[patch.crates-io]` lines when Servo and boa agree on
 an ICU version and boa has the arrow `this` fix.
+
+## Scope binding lookup index (`src/scope.rs`)
+
+Scope analysis looked bindings up by scanning a `Vec` and comparing names, which is
+quadratic in the number of bindings. Closure-compiled bundles (YouTube's app is one
+9.8 MB function scope with tens of thousands of bindings) spent over a minute there.
+`Inner` now keeps a `name → index` `FxHashMap` beside the vector, filled on each
+binding creation; `find_binding`/`position` use it instead of scanning.

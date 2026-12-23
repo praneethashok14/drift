@@ -143,6 +143,7 @@ p.fish a {{ color: {INK}; font-weight: 700; }}
         },
         says = match p {
             Problem::Status(_, Some(s)) => format!(r#"<p class="says">What the website says: {}</p>"#, esc(s)),
+            Problem::NoConnection(err) => format!(r#"<p class="says">What went wrong: {}</p>"#, esc(&net_error_code(err))),
             _ => String::new(),
         },
     )
@@ -150,6 +151,32 @@ p.fish a {{ color: {INK}; font-weight: 700; }}
 
 /// The standard reason phrase for a status code, for responses that didn't send one
 /// (HTTP/2 has none at all).
+/// A network failure as the familiar browser error code (with the details after it).
+pub fn net_error_code(err: &str) -> String {
+    let e = err.to_ascii_lowercase();
+    let code = if e.contains("dns") || e.contains("lookup") || e.contains("resolve") || e.contains("name or service") {
+        "ERR_NAME_NOT_RESOLVED"
+    } else if e.contains("refused") {
+        "ERR_CONNECTION_REFUSED"
+    } else if e.contains("timed out") || e.contains("timeout") {
+        "ERR_CONNECTION_TIMED_OUT"
+    } else if e.contains("reset") {
+        "ERR_CONNECTION_RESET"
+    } else if e.contains("unreachable") {
+        "ERR_ADDRESS_UNREACHABLE"
+    } else if e.contains("proxy") {
+        "ERR_PROXY_CONNECTION_FAILED"
+    } else if e.contains("closed") || e.contains("eof") {
+        "ERR_CONNECTION_CLOSED"
+    } else if e.contains("ssl") || e.contains("tls") || e.contains("handshake") {
+        "ERR_SSL_PROTOCOL_ERROR"
+    } else {
+        "ERR_CONNECTION_FAILED"
+    };
+    let detail = err.trim();
+    if detail.is_empty() { code.to_string() } else { format!("{code} ({})", detail.chars().take(120).collect::<String>()) }
+}
+
 pub fn reason_phrase(code: u16) -> &'static str {
     match code {
         200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 205 => "Reset Content", 206 => "Partial Content",

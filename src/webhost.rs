@@ -269,6 +269,24 @@ impl WebHost {
                     let fallback = load.request.url.clone().into_url();
                     let url = url::Url::parse(&r.url.to_string()).unwrap_or(fallback);
                     let status = http::StatusCode::from_u16(r.status).unwrap_or(http::StatusCode::OK);
+                    // Drift's status pages, as with Drift's own engine: an error with no real
+                    // page of its own (:( for 4xx, ;) for 5xx, 💥 404, teapot 418), or an
+                    // empty successful page (:D).
+                    let mut r = r;
+                    if load.request.is_for_main_frame {
+                        let ct = r.content_type();
+                        let ours = if r.status >= 400 {
+                            !(ct.contains("html") && crate::page::substantial_html(&crate::net::decode_text(&r.body, &ct)))
+                        } else {
+                            // :D "Everything went fine": a successful page that came back empty
+                            (200..300).contains(&r.status) && load.request.method == http::Method::GET && r.body.iter().all(|b| b.is_ascii_whitespace())
+                        };
+                        if ours {
+                            let says = crate::errpages::website_says(r.status, &r.reason, r.header("server"));
+                            r.body = crate::errpages::page(crate::errpages::Problem::Status(r.status, Some(&says)), &r.url.to_string()).into_bytes();
+                            headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/html; charset=utf-8"));
+                        }
+                    }
                     let mut il = load.intercept(servo::WebResourceResponse::new(url).headers(headers).status_code(status).status_message(status.canonical_reason().unwrap_or("").as_bytes().to_vec()));
                     il.send_body_data(r.body);
                     il.finish();
