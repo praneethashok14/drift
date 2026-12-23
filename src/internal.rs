@@ -59,6 +59,7 @@ pub fn page(b: &Browser, url: &Url) -> String {
         "library" => match raw.trim_start_matches("drift://library").trim_start_matches('/').split(['?', '#']).next().unwrap_or("") {
             "media" => lib_media(b),
             "downloads" => lib_downloads(b),
+            "notes" => lib_notes(b),
             "spaces" => lib_spaces(b),
             "boosts" => lib_boosts(b),
             "archive" => lib_archive(b),
@@ -239,6 +240,25 @@ fn lib_spaces(b: &Browser) -> String {
     }
     h.push_str("<p class=\"muted\">Switch Spaces with the dots at the bottom of the sidebar, or Ctrl 1…9.</p>");
     shell("Spaces", &h)
+}
+
+fn lib_notes(b: &Browser) -> String {
+    let mut h = format!("{LIB_CSS}<h1>Notes</h1><p class=\"lead\">Quick notes, kept with your profile. <a class=\"btn\" href=\"drift://notes?do=new\">New note</a></p><div class=\"list\">");
+    if b.user_notes.is_empty() {
+        h.push_str("<div class=\"empty\">No notes yet. Start one with New note, or press Ctrl+Shift+N anywhere.</div>");
+    }
+    for n in &b.user_notes {
+        let preview: String = n.body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect();
+        h.push_str(&format!(
+            "<div class=\"item\"><div class=\"t\"><a href=\"drift://notes?do=open&id={}\">{}</a></div><div class=\"u\">{} · {}</div></div>",
+            n.id,
+            esc(&n.display_title()),
+            ago(n.updated),
+            esc(if preview.is_empty() { "Empty" } else { &preview })
+        ));
+    }
+    h.push_str("</div>");
+    shell("Notes", &h)
 }
 
 fn lib_boosts(b: &Browser) -> String {

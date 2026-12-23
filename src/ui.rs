@@ -111,6 +111,9 @@ impl Browser {
             self.paint_cmd(&mut cv, &th);
         }
         self.paint_perm_layers(&mut cv, &th);
+        if self.note_editor.is_some() {
+            self.paint_note_editor(&mut cv, &th);
+        }
         if self.boost_editor.is_some() {
             self.paint_boost_editor(&mut cv, &th);
         }
@@ -414,7 +417,6 @@ impl Browser {
         let sw = self.sidebar_w;
         let h = if floating { self.h - 6.0 } else { self.h };
         let top = if floating { 6.0 } else { 0.0 };
-        let (mx, my) = self.mouse;
         // drag region
         self.hits.push((R::new(x0, top, sw, 40.0), Hit::DragArea));
         if self.drawn_buttons() && !self.win_btns.left.is_empty() {
@@ -438,13 +440,53 @@ impl Browser {
         self.icon_button(cv, Icon::Forward, bx + 82.0, top + 20.0, Hit::Fwd, th, can_fwd);
         self.icon_button(cv, if loading { Icon::Stop } else { Icon::Reload }, bx + 108.0, top + 20.0, Hit::Reload, th, true);
 
-        if self.library.is_some() {
+        // the Library slides in from the right over the tabs, as in Arc, and back out
+        let target = if self.library.is_some() { 1.0 } else { 0.0 };
+        self.lib_anim += (target - self.lib_anim) * self.ease(0.28);
+        if (self.lib_anim - target).abs() < 0.002 {
+            self.lib_anim = target;
+        }
+        if self.lib_anim >= 1.0 {
             self.paint_library_rail(cv, th, x0, top, h, sw);
             if !floating {
                 self.hits.push((R::new(sw - 4.0, 40.0, 8.0, self.h - 90.0), Hit::SidebarEdge));
             }
             return;
         }
+        if self.lib_anim > 0.0 {
+            let a = self.lib_anim;
+            let (pw, ph) = (cv.pm.width(), cv.pm.height());
+            if let Some(mut off) = Pixmap::new(pw, ph) {
+                let (n_hits, n_rows) = (self.hits.len(), self.rows.len());
+                {
+                    let mut ocv = Canvas::new(&mut off, &fonts, self.scale);
+                    self.paint_sidebar_body(&mut ocv, th, x0 - a * sw, floating);
+                    self.paint_library_rail(&mut ocv, th, x0 + (1.0 - a) * sw, top, h, sw);
+                }
+                // nothing is clickable mid-slide; keep only what's inside the sidebar
+                self.hits.truncate(n_hits);
+                self.rows.truncate(n_rows);
+                let (l, r) = (((x0 * self.scale).max(0.0) as usize).min(pw as usize), (((x0 + sw) * self.scale).ceil().max(0.0) as usize).min(pw as usize));
+                let stride = pw as usize * 4;
+                let data = off.data_mut();
+                for row in data.chunks_mut(stride) {
+                    row[..l * 4].fill(0);
+                    row[r * 4..].fill(0);
+                }
+                cv.blit(&off, 0.0, 0.0, 1.0);
+            }
+            return;
+        }
+        self.paint_sidebar_body(cv, th, x0, floating);
+    }
+
+    /// The sidebar below its toolbar: address, favourites, the space's tabs, bottom bar.
+    fn paint_sidebar_body(&mut self, cv: &mut Canvas, th: &Theme, x0: f32, floating: bool) {
+        let fonts = self.fonts.clone();
+        let sw = self.sidebar_w;
+        let h = if floating { self.h - 6.0 } else { self.h };
+        let top = if floating { 6.0 } else { 0.0 };
+        let (mx, my) = self.mouse;
 
         // URL pill
         let pr = R::new(x0 + 10.0, top + 44.0, sw - 20.0, 36.0);
@@ -796,33 +838,50 @@ impl Browser {
     fn paint_library_rail(&mut self, cv: &mut Canvas, th: &Theme, x0: f32, top: f32, h: f32, sw: f32) {
         let (mx, my) = self.mouse;
         let sel = self.library.unwrap_or(0);
-        let n = LIB_SECTIONS.len();
-        // stretched over the whole space between the toolbar and the bottom bar
-        let y0 = top + 50.0;
-        let avail = (h - 50.0 - 56.0).max(60.0 * n as f32);
-        let item_h = avail / n as f32;
+        // heading, where the address pill sits in the tabs view
+        cv.text_mid(x0 + 20.0, top + 46.0, 34.0, "Library", UI_SEMIBOLD, 19.0, th.text);
+        // sections as sidebar rows, a little larger than tabs
+        let row_h = 44.0;
+        let mut y = top + 92.0;
+        let ic = if th.dark { th.accent.mix(Color::WHITE, 0.3) } else { th.accent.mix(Color::rgb(0, 0, 0), 0.35) };
         for (i, (icon, label, _)) in LIB_SECTIONS.iter().enumerate() {
-            let r = R::new(x0 + 12.0, y0 + i as f32 * item_h, sw - 24.0, item_h - 8.0);
+            let r = R::new(x0 + 8.0, y, sw - 16.0, row_h - 4.0);
             let hov = r.contains(mx, my);
             if i == sel {
-                cv.shadow(r.x, r.y, r.w, r.h, 12.0, 6.0, black(18));
-                cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, if th.dark { white(40) } else { white(200) });
+                cv.shadow(r.x, r.y, r.w, r.h, 10.0, 6.0, black(16));
+                cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, if th.dark { white(36) } else { white(205) });
             } else if hov {
-                cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, th.hover);
+                cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, th.hover);
             }
-            let c = if i == sel { th.text } else { th.text.with_alpha(0.8) };
-            // icon and label centred together in the item
-            // icons in a deeper shade of the theme colour (lighter in dark mode, to stay visible)
-            let ic = if th.dark { th.accent.mix(Color::WHITE, 0.3) } else { th.accent.mix(Color::rgb(0, 0, 0), 0.35) };
-            let ic = if i == sel { ic } else { ic.with_alpha(0.85) };
-            let cy = r.y + r.h / 2.0;
-            icons::draw(cv, *icon, r.x + r.w / 2.0, cy - 12.0, 30.0, ic);
-            let tw = self.fonts.measure(UI_MEDIUM, 14.5, label);
-            cv.text_mid(r.x + (r.w - tw) / 2.0, cy + 8.0, 22.0, label, UI_MEDIUM, 14.5, c);
+            icons::draw(cv, *icon, r.x + 22.0, r.y + r.h / 2.0, 20.0, if i == sel { ic } else { ic.with_alpha(0.85) });
+            cv.text_mid(r.x + 44.0, r.y, r.h, label, UI_MEDIUM, 15.0, if i == sel { th.text } else { th.text.with_alpha(0.82) });
             self.hits.push((r, Hit::LibItem(i)));
+            y += row_h;
+            // the Spaces row lists them, so a space is one click away
+            if *label == "Spaces" {
+                for k in 0..self.spaces.len() {
+                    let rr = R::new(x0 + 22.0, y, sw - 30.0, 32.0);
+                    if rr.contains(mx, my) {
+                        cv.fill_rrect(rr.x, rr.y, rr.w, rr.h, 8.0, th.hover);
+                    }
+                    let sc = self.spaces[k].colors();
+                    cv.circle(rr.x + 16.0, rr.y + 16.0, 5.0, sc.accent);
+                    if k == self.active_space {
+                        cv.stroke_circle(rr.x + 16.0, rr.y + 16.0, 7.0, 1.2, th.text.with_alpha(0.5));
+                    }
+                    let name = self.fonts.ellipsize(UI_MEDIUM, 13.5, &self.spaces[k].name, rr.w - 40.0);
+                    cv.text_mid(rr.x + 32.0, rr.y, rr.h, &name, UI_MEDIUM, 13.5, th.text.with_alpha(0.75));
+                    self.hits.push((rr, Hit::LibSpace(k)));
+                    y += 32.0;
+                }
+                y += 6.0;
+            }
         }
+        // bottom bar: back to the tabs (the Library button, lit, does the same)
         let by = top + h - 46.0;
         self.icon_button(cv, Icon::Back, x0 + 24.0, by + 22.0, Hit::LibBack, th, true);
+        let lr = R::new(x0 + sw - 40.0, by + 6.0, 32.0, 32.0);
+        cv.fill_rrect(lr.x, lr.y, lr.w, lr.h, 8.0, if th.dark { white(30) } else { white(170) });
         self.icon_button(cv, Icon::Library, x0 + sw - 24.0, by + 22.0, Hit::LibBack, th, true);
     }
 
@@ -833,7 +892,7 @@ impl Browser {
             MenuItem { label: label.to_string(), hint: hint.to_string(), icon: Some(icon), action: Action::Cmd(c) }
         };
         let sep = || MenuItem { label: "-".into(), hint: String::new(), icon: None, action: Action::None };
-        let mut items = vec![it(Cmd::NewTab), it(Cmd::LittleArc), it(Cmd::NewSpace), sep(), it(Cmd::Library), it(Cmd::Downloads), it(Cmd::ReopenArchived), it(Cmd::NewBoost), sep()];
+        let mut items = vec![it(Cmd::NewTab), it(Cmd::NewNote), it(Cmd::LittleArc), it(Cmd::NewSpace), sep(), it(Cmd::Library), it(Cmd::Downloads), it(Cmd::ReopenArchived), it(Cmd::NewBoost), sep()];
         items.extend([it(Cmd::Find), it(Cmd::Capture), it(Cmd::Reader), MenuItem { label: "zoom".into(), hint: String::new(), icon: None, action: Action::None }, sep()]);
         items.extend([it(Cmd::Settings), it(Cmd::Shortcuts), it(Cmd::About), sep(), it(Cmd::Quit)]);
         // under the ··· button
@@ -1642,6 +1701,12 @@ impl Browser {
             }
             return;
         }
+        if self.note_editor.is_some() && self.menu.is_none() && matches!(hit, Some(Hit::NoteBody | Hit::NoteTitle | Hit::NoteText | Hit::NoteDone | Hit::NoteDelete)) {
+            if b == Btn::Left {
+                self.note_down(hit, x, y);
+            }
+            return;
+        }
         // menu first
         if self.menu.is_some() {
             if let Some(Hit::MenuZoom(z)) = hit {
@@ -1789,6 +1854,10 @@ impl Browser {
             Hit::Library => self.toggle_library(),
             Hit::LibItem(i) => self.library_section(i),
             Hit::LibBack => self.close_library(),
+            Hit::LibSpace(k) => {
+                self.close_library();
+                self.switch_space(k);
+            }
             Hit::SpaceTitle => {
                 if dbl {
                     self.run_cmd(Cmd::RenameSpace);
@@ -2301,6 +2370,10 @@ impl Browser {
             self.boost_ed_text(t);
             return;
         }
+        if self.note_editor.is_some() && self.cmd.is_none() && self.rename.is_none() && self.find.is_none() {
+            self.note_text(t);
+            return;
+        }
         if let Some(rn) = &mut self.rename {
             rn.edit.insert(t);
             return;
@@ -2435,6 +2508,11 @@ impl Browser {
         }
         if self.boost_editor.is_some() {
             return self.boost_ed_key(k, m, clip);
+        }
+        // the app's own shortcuts still work while writing a note
+        let app_key = m.primary() && matches!(k, K::Char('t' | 'w' | 'l' | 'k' | 'n' | 'q' | 'b' | ',')) || matches!(k, K::F5 | K::F6);
+        if self.note_editor.is_some() && self.cmd.is_none() && self.rename.is_none() && self.find.is_none() && self.menu.is_none() && !app_key {
+            return self.note_key(k, m, clip);
         }
         if self.menu.is_some() {
             if *k == K::Esc {
@@ -2645,6 +2723,7 @@ impl Browser {
             (K::Char('b'), true, true, _) => Some(Cmd::Boost),
             (K::Char('c'), true, true, _) => Some(Cmd::CopyUrl),
             (K::Char('k'), true, true, _) => Some(Cmd::ClearToday),
+            (K::Char('n'), true, true, false) => Some(Cmd::NewNote),
             (K::Char('n'), true, _, true) | (K::Char('n'), true, false, false) => Some(Cmd::LittleArc),
             (K::Char('='), true, true, _) | (K::Char('+'), true, true, _) => Some(Cmd::SplitView),
             (K::Char('-'), true, true, _) | (K::Char('_'), true, true, _) => Some(Cmd::CloseSplit),
@@ -3013,6 +3092,7 @@ impl Browser {
             }
             Cmd::LittleArc => self.open_little(""),
             Cmd::NewBoost => self.open_boost_editor(),
+            Cmd::NewNote => self.new_note(),
             Cmd::Boost => self.boost_panel = !self.boost_panel,
             Cmd::Zap => {
                 self.zap_mode = true;

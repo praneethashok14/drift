@@ -354,9 +354,10 @@ pub enum CursorKind {
 }
 
 /// The Library rail, like Arc's: icon, label, page.
-pub const LIB_SECTIONS: [(crate::icons::Icon, &str, &str); 5] = [
+pub const LIB_SECTIONS: [(crate::icons::Icon, &str, &str); 6] = [
     (crate::icons::Icon::Image, "Media", "drift://library/media"),
     (crate::icons::Icon::Download, "Downloads", "drift://library/downloads"),
+    (crate::icons::Icon::Edit, "Notes", "drift://library/notes"),
     (crate::icons::Icon::Space, "Spaces", "drift://library/spaces"),
     (crate::icons::Icon::Boost, "Boosts", "drift://library/boosts"),
     (crate::icons::Icon::Archive, "Archived Tabs", "drift://library/archive"),
@@ -411,6 +412,7 @@ pub enum Req {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cmd {
     NewTab,
+    NewNote,
     NewSpace,
     NextSpace,
     PrevSpace,
@@ -462,6 +464,7 @@ pub fn cmd_info(c: Cmd) -> (&'static str, &'static str, Icon) {
     match c {
         Cmd::NewTab => ("New Tab", "Ctrl+T", Icon::Plus),
         Cmd::NewBoost => ("New Boost…", "", Icon::Boost),
+        Cmd::NewNote => ("New Note", "Ctrl+Shift+N", Icon::Edit),
         Cmd::NewSpace => ("New Space", "", Icon::Space),
         Cmd::NextSpace => ("Next Space", "Ctrl+Alt+→", Icon::Forward),
         Cmd::PrevSpace => ("Previous Space", "Ctrl+Alt+←", Icon::Back),
@@ -510,7 +513,7 @@ pub fn cmd_info(c: Cmd) -> (&'static str, &'static str, Icon) {
 }
 
 pub const ALL_CMDS: &[Cmd] = &[
-    Cmd::NewTab, Cmd::NewBoost, Cmd::EditUrl, Cmd::SplitView, Cmd::CloseSplit, Cmd::LittleArc, Cmd::Boost, Cmd::Zap, Cmd::Night, Cmd::Reader,
+    Cmd::NewTab, Cmd::NewNote, Cmd::NewBoost, Cmd::EditUrl, Cmd::SplitView, Cmd::CloseSplit, Cmd::LittleArc, Cmd::Boost, Cmd::Zap, Cmd::Night, Cmd::Reader,
     Cmd::Capture, Cmd::CaptureFull, Cmd::Find, Cmd::PinTab, Cmd::Favorite, Cmd::Duplicate, Cmd::CopyUrl, Cmd::RenameTab,
     Cmd::CloseTab, Cmd::ReopenArchived, Cmd::ClearToday, Cmd::NewFolder, Cmd::NewSpace, Cmd::RenameSpace, Cmd::SpaceTheme,
     Cmd::ToggleDark, Cmd::NextSpace, Cmd::PrevSpace, Cmd::DeleteSpace, Cmd::Route, Cmd::ToggleSidebar, Cmd::Library,
@@ -684,6 +687,12 @@ pub enum Hit {
     Library,
     /// A section of the Library rail (see LIB_SECTIONS), and its back arrow.
     LibItem(usize),
+    LibSpace(usize),
+    NoteBody,
+    NoteTitle,
+    NoteText,
+    NoteDone,
+    NoteDelete,
     LibBack,
     SpaceTitle,
     SidebarEdge,
@@ -787,6 +796,8 @@ pub struct Browser {
     /// was active before the Library opened.
     pub library: Option<usize>,
     pub lib_prev: Option<TabId>,
+    /// The slide between the tabs (0) and the Library (1) in the sidebar.
+    pub lib_anim: f32,
     pub sidebar_scroll: f32,
     pub next_id: u64,
     pub cmd: Option<CmdBar>,
@@ -829,6 +840,8 @@ pub struct Browser {
     pub mods: Mods,
     pub theme_drag: Option<ThemeDrag>,
     pub boost_editor: Option<crate::boostedit::BoostEditor>,
+    pub user_notes: Vec<crate::notes::Note>,
+    pub note_editor: Option<crate::notes::NoteEditor>,
     /// Waiting permission requests; the first one for the visible page is shown.
     pub perm_prompts: Vec<crate::permui::PermPrompt>,
     /// Site Settings popover open (from the address bar).
@@ -916,6 +929,7 @@ impl Browser {
             last_paint: None,
             side_cache: None,
             library: None,
+            lib_anim: 0.0,
             lib_prev: None,
             sidebar_scroll: 0.0,
             next_id: 100,
@@ -958,6 +972,8 @@ impl Browser {
             select_popup: None,
             mods: Mods::default(),
             theme_drag: None,
+            user_notes: crate::notes::load_notes(),
+            note_editor: None,
             boost_editor: None,
             perm_prompts: vec![],
             site_panel: false,
@@ -1524,6 +1540,14 @@ impl Browser {
 
     pub fn navigate(&mut self, id: TabId, url: Url, method: &str, body: Option<Vec<u8>>) {
         // Buttons on Drift's own error pages.
+        if url.scheme == "drift" && crate::internal::name(&url) == "notes" {
+            match crate::internal::q_param(&url, "do").as_deref() {
+                Some("new") => self.new_note(),
+                Some("open") => self.open_note(crate::internal::q_param(&url, "id").and_then(|v| v.parse().ok()).unwrap_or(0)),
+                _ => {}
+            }
+            return;
+        }
         if url.scheme == "drift" && crate::internal::name(&url) == "back" {
             if self.active_id() == Some(id) {
                 self.go_back();
@@ -2213,6 +2237,9 @@ impl Browser {
             return true;
         }
         if (self.btn_reveal - self.btn_target()).abs() > 0.01 {
+            return true;
+        }
+        if (self.lib_anim - if self.library.is_some() { 1.0 } else { 0.0 }).abs() > 0.001 {
             return true;
         }
         self.little.iter().any(|l| anim_page(&l.page) || l.page.loading)

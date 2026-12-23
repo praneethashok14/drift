@@ -3,6 +3,7 @@
 //! Drift — an Arc-inspired browser. Web pages are drawn by Servo.
 mod app;
 mod boostedit;
+mod notes;
 mod errpages;
 mod js;
 mod jsglue;
