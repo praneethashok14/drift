@@ -28,7 +28,7 @@ Web pages are drawn by **[Servo](https://servo.org)**, an independent web engine
 Download from the [Releases page](https://github.com/praneethashok14/drift/releases):
 
 - **Windows:** run `DriftSetup-<version>.exe`. It installs for you without admin rights (or for everyone, if you choose), adds Drift to the Start menu and lets you pick it as your default browser.
-- **macOS:** open `Drift-<version>-macos-aarch64.dmg` and drag Drift into Applications. Or unpack the `macos` tar.gz and run `./install.sh`.
+- **macOS** (Apple silicon only): open `Drift-<version>-macos-aarch64.dmg` and drag Drift into Applications. Or unpack the `macos` tar.gz and run `./install.sh`.
 - **Linux:** unpack the `linux` tar.gz and run `./install.sh` (with `sudo` to install for everyone). It adds Drift to your app menu. Arch: `paru -S drift-browser-git`.
 
 `./install.sh --uninstall` removes it again; your profile stays. Drift isn't signed yet, so Windows may show a SmartScreen warning (More info → Run anyway), and macOS may ask you to right-click Drift → Open the first time.
