@@ -416,6 +416,11 @@ pub struct Style {
     pub bg_pos: (Len, Len),
     /// background-repeat in (x, y)
     pub bg_repeat: (bool, bool),
+    /// mask-image: the box (its background) shows only where this image is opaque
+    pub mask_image: Option<String>,
+    pub mask_size: BgSize,
+    pub mask_pos: (Len, Len),
+    pub mask_repeat: (bool, bool),
     pub underline: bool,
     pub line_through: bool,
     pub margin: [Len; 4],
@@ -484,6 +489,10 @@ impl Default for Style {
             position: Position::Static,
             float: Float::None,
             background: Color::TRANSPARENT,
+            mask_image: None,
+            mask_size: BgSize::Auto,
+            mask_pos: (Len::Percent(0.0), Len::Percent(0.0)),
+            mask_repeat: (true, true),
             bg_image: None,
             bg_size: BgSize::Auto,
             bg_pos: (Len::Percent(0.0), Len::Percent(0.0)),
@@ -1055,10 +1064,17 @@ fn calc(expr: &str, em: f32, vw: f32) -> Option<f32> {
 }
 
 fn resolve_vars(v: &str, vars: &Vars, depth: u32) -> Option<String> {
+    resolve_vars_in(v, vars, depth, &mut Vec::new())
+}
+
+/// Expands var() references. `seen` holds the custom properties being expanded:
+/// one that refers back to itself is a cycle, which CSS treats as undefined, so
+/// its var() takes the fallback (Wikipedia sets --x: var(--x, 1rem)).
+fn resolve_vars_in(v: &str, vars: &Vars, depth: u32, seen: &mut Vec<String>) -> Option<String> {
     if !v.contains("var(") {
         return Some(v.to_string());
     }
-    if depth > 8 {
+    if depth > 16 {
         return None;
     }
     let p = v.find("var(")?;
@@ -1078,12 +1094,22 @@ fn resolve_vars(v: &str, vars: &Vars, depth: u32) -> Option<String> {
         Some((n, f)) => (n.trim(), Some(f.trim())),
         None => (inner.trim(), None),
     };
-    let sub = match vars.get(name) {
-        Some(x) => resolve_vars(x, vars, depth + 1)?,
-        None => resolve_vars(fallback?, vars, depth + 1)?,
+    let defined = vars.get(name).filter(|_| !seen.iter().any(|s| s == name));
+    let sub = match defined {
+        Some(x) => {
+            seen.push(name.to_string());
+            let r = resolve_vars_in(x, vars, depth + 1, seen);
+            seen.pop();
+            match r {
+                Some(r) => r,
+                // a cycle further down: the fallback, as for an undefined property
+                None => resolve_vars_in(fallback?, vars, depth + 1, seen)?,
+            }
+        }
+        None => resolve_vars_in(fallback?, vars, depth + 1, seen)?,
     };
     let out = format!("{}{}{}", &v[..p], sub, &rest[end + 1..]);
-    resolve_vars(&out, vars, depth + 1)
+    resolve_vars_in(&out, vars, depth + 1, seen)
 }
 
 fn four<T: Copy>(vals: &[T]) -> Option<[T; 4]> {
@@ -1410,6 +1436,65 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
                 "repeat-x" | "repeat no-repeat" => (true, false),
                 "repeat-y" | "no-repeat repeat" => (false, true),
                 _ => (true, true),
+            }
+        }
+        "mask-image" | "-webkit-mask-image" => {
+            st.mask_image = if lv.contains("url(") { v.find("url(").and_then(|u| extract_url(&v[u..])) } else { None };
+        }
+        "mask-size" | "-webkit-mask-size" => {
+            if let Some(b) = parse_bg_size(lv.split(',').next().unwrap_or(""), em, cx.vw) {
+                st.mask_size = b;
+            }
+        }
+        "mask-position" | "-webkit-mask-position" => st.mask_pos = parse_bg_pos(lv.split(',').next().unwrap_or(""), em, cx.vw),
+        "mask-repeat" | "-webkit-mask-repeat" => {
+            st.mask_repeat = match lv.split(',').next().unwrap_or("").trim() {
+                "no-repeat" | "no-repeat no-repeat" => (false, false),
+                "repeat-x" | "repeat no-repeat" => (true, false),
+                "repeat-y" | "no-repeat repeat" => (false, true),
+                _ => (true, true),
+            }
+        }
+        "mask" | "-webkit-mask" => {
+            // the shorthand: an image, then position / size and repeat
+            st.mask_image = None;
+            st.mask_size = BgSize::Auto;
+            st.mask_pos = (Len::Percent(0.0), Len::Percent(0.0));
+            st.mask_repeat = (true, true);
+            if lv == "none" || !lv.contains("url(") {
+                return;
+            }
+            let u = v.find("url(").unwrap_or(0);
+            st.mask_image = extract_url(&v[u..]);
+            let lu = lv.find("url(").unwrap_or(0);
+            let tail = &lv[lu..];
+            let rest = format!("{} {}", &lv[..lu], &tail[url_end(tail)..]);
+            let (pos_part, size_part) = match rest.split_once('/') {
+                Some((a, b)) => (a.to_string(), Some(b.to_string())),
+                None => (rest.clone(), None),
+            };
+            let mut pos_toks = vec![];
+            for t in pos_part.split_whitespace() {
+                match t {
+                    "no-repeat" => st.mask_repeat = (false, false),
+                    "repeat-x" => st.mask_repeat = (true, false),
+                    "repeat-y" => st.mask_repeat = (false, true),
+                    "left" | "right" | "top" | "bottom" | "center" => pos_toks.push(t.to_string()),
+                    _ if t.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.') => pos_toks.push(t.to_string()),
+                    _ => {}
+                }
+            }
+            if !pos_toks.is_empty() {
+                st.mask_pos = parse_bg_pos(&pos_toks.join(" "), em, cx.vw);
+            }
+            if let Some(sz) = size_part {
+                let toks: Vec<&str> = sz.split_whitespace().filter(|t| !t.contains("repeat")).take(2).collect();
+                if let Some(b) = parse_bg_size(&toks.join(" "), em, cx.vw) {
+                    st.mask_size = b;
+                }
+                if sz.contains("no-repeat") {
+                    st.mask_repeat = (false, false);
+                }
             }
         }
         "visibility" => st.visible = lv == "visible",

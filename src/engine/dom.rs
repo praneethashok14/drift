@@ -278,6 +278,14 @@ impl Document {
         let pos = sibs.iter().position(|&s| s == id).unwrap_or(0);
         sibs[..pos].iter().rev().copied().filter(|&s| self.element(s).is_some()).collect()
     }
+    /// Position among siblings with the same tag, and how many there are.
+    pub fn type_index(&self, id: NodeId) -> (usize, usize) {
+        let Some(p) = self.nodes[id].parent else { return (0, 1) };
+        let tag = self.element(id).map(|e| e.tag.clone()).unwrap_or_default();
+        let els: Vec<NodeId> = self.nodes[p].children.iter().copied().filter(|&s| self.element(s).is_some_and(|e| e.tag == tag)).collect();
+        (els.iter().position(|&s| s == id).unwrap_or(0), els.len())
+    }
+
     pub fn element_index(&self, id: NodeId) -> (usize, usize) {
         let Some(p) = self.nodes[id].parent else { return (0, 1) };
         let els: Vec<NodeId> = self.nodes[p].children.iter().copied().filter(|&s| self.element(s).is_some()).collect();

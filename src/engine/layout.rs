@@ -36,7 +36,7 @@ pub enum Item {
     Text { x: f32, y: f32, text: String, font: FontId, size: f32, color: Color, underline: bool, strike: bool, node: NodeId },
     Image { r: R, src: String, radius: f32 },
     /// A CSS background image over the box `r` (its border box).
-    BgImage { r: R, src: String, size: BgSize, pos: (Len, Len), repeat: (bool, bool), radius: f32 },
+    BgImage { r: R, src: String, size: BgSize, pos: (Len, Len), repeat: (bool, bool), radius: f32, mask: Option<Color> },
     Bullet { cx: f32, cy: f32, r: f32, color: Color, kind: u8 },
     Check { r: R, checked: bool, radio: bool },
     Caret { x: f32, y: f32, h: f32, node: NodeId },
@@ -416,12 +416,15 @@ impl<'a> Layout<'a> {
         let cy = by + bt + pt;
         // reserve background
         let bg_idx = self.out.items.len();
-        let has_bg = !st.background.is_transparent() || st.bg_image.is_some();
+        let has_bg = !st.background.is_transparent() || st.bg_image.is_some() || st.mask_image.is_some();
         let has_border = bt + br + bb + bl > 0.0;
         if has_bg {
             self.out.items.push(Item::Rect { r: R::default(), color: st.background, radius: st.radius });
-            if let Some(src) = &st.bg_image {
-                self.out.items.push(Item::BgImage { r: R::default(), src: src.clone(), size: st.bg_size, pos: st.bg_pos, repeat: st.bg_repeat, radius: st.radius });
+            if let Some(m) = &st.mask_image {
+                // the background colour, shown through the mask
+                self.out.items.push(Item::BgImage { r: R::default(), src: m.clone(), size: st.mask_size, pos: st.mask_pos, repeat: st.mask_repeat, radius: st.radius, mask: Some(st.background) });
+            } else if let Some(src) = &st.bg_image {
+                self.out.items.push(Item::BgImage { r: R::default(), src: src.clone(), size: st.bg_size, pos: st.bg_pos, repeat: st.bg_repeat, radius: st.radius, mask: None });
             }
         }
         let border_idx = self.out.items.len();
@@ -483,7 +486,8 @@ impl<'a> Layout<'a> {
         let bw = w + hpad;
         let bh = h + pt + pb + bt + bb;
         if has_bg {
-            self.out.items[bg_idx] = Item::Rect { r: R::new(bx, by, bw, bh), color: st.background, radius: st.radius };
+            let fill = if st.mask_image.is_some() { Color::TRANSPARENT } else { st.background };
+            self.out.items[bg_idx] = Item::Rect { r: R::new(bx, by, bw, bh), color: fill, radius: st.radius };
             if let Some(Item::BgImage { r, .. }) = self.out.items.get_mut(bg_idx + 1) {
                 *r = R::new(bx, by, bw, bh);
             }
@@ -1748,9 +1752,9 @@ impl<'a> Layout<'a> {
             return;
         }
         let st = self.st(c);
-        let has_bg = !st.background.is_transparent() || st.bg_image.is_some();
+        let has_bg = !st.background.is_transparent() || st.bg_image.is_some() || st.mask_image.is_some();
         let has_border = st.border_w.iter().any(|&b| b > 0.0);
-        let n = has_bg as usize + (has_bg && st.bg_image.is_some()) as usize + has_border as usize;
+        let n = has_bg as usize + (has_bg && (st.bg_image.is_some() || st.mask_image.is_some())) as usize + has_border as usize;
         for k in m.0..(m.0 + n).min(self.out.items.len()) {
             match self.out.items.get_mut(k) {
                 Some(Item::Rect { r, .. }) | Some(Item::Border { r, .. }) | Some(Item::BgImage { r, .. }) => r.h += dh,

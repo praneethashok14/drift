@@ -98,6 +98,8 @@ impl JsHandle {
 struct St {
     /// This script thread's own inbox (workers post finished fetches to it).
     self_tx: Option<Sender<JsIn>>,
+    /// A reply waiting for its promise: JSON text, read by N.takeReply.
+    reply: Option<String>,
     doc: Document,
     dirty: bool,
     url: Url,
@@ -830,6 +832,9 @@ native!(n_fetch_async, |a, ctx| {
     });
     Ok(JsValue::undefined())
 });
+native!(n_take_reply, |_a, _ctx| {
+    Ok(jstr(&with(|st| st.reply.take()).unwrap_or_else(|| "null".into())))
+});
 native!(n_parse_url, |a, ctx| {
     let u = s(a, 0, ctx)?;
     let b = s(a, 1, ctx)?;
@@ -916,7 +921,7 @@ fn install(ctx: &mut Context) {
         ("setUrl", n_set_url, 1), ("histGo", n_hist_go, 1), ("ua", n_ua, 0), ("platform", n_platform, 0), ("clip", n_clip, 1),
         ("perm", n_perm, 1), ("permAsk", n_perm_ask, 2), ("policy", n_policy, 1), ("policyList", n_policy_list, 0), ("secure", n_secure, 0),
         ("gesture", n_gesture, 0), ("lna", n_lna, 1), ("notify", n_notify, 2), ("clipRead", n_clip_read, 1), ("fullscreen", n_fullscreen, 1),
-        ("store", n_store, 4), ("storeKeys", n_store_keys, 1), ("fetch", n_fetch, 4), ("fetchAsync", n_fetch_async, 5), ("parseUrl", n_parse_url, 2), ("debug", n_debug, 0), ("bt", n_bt, 0), ("moduleInline", n_module_inline, 2), ("cssState", n_css_state, 1), ("setCurrentScript", n_set_current_script, 1), ("tz", n_tz, 0), ("validSelector", n_valid_selector, 1), ("b64", n_b64, 2),
+        ("store", n_store, 4), ("storeKeys", n_store_keys, 1), ("fetch", n_fetch, 4), ("fetchAsync", n_fetch_async, 5), ("takeReply", n_take_reply, 0), ("parseUrl", n_parse_url, 2), ("debug", n_debug, 0), ("bt", n_bt, 0), ("moduleInline", n_module_inline, 2), ("cssState", n_css_state, 1), ("setCurrentScript", n_set_current_script, 1), ("tz", n_tz, 0), ("validSelector", n_valid_selector, 1), ("b64", n_b64, 2),
     ];
     let mut init = ObjectInitializer::new(ctx);
     for (name, f, len) in fns {
@@ -1111,6 +1116,7 @@ pub fn spawn(page: u64, load: u64, url: Url, doc: Document, css: Vec<(String, St
                 url: url.clone(),
                 jar: jar.clone(),
                 self_tx: Some(self_tx.clone()),
+                reply: None,
                 shared,
                 actions: vec![],
                 current_script: None,
@@ -1302,7 +1308,10 @@ fn event_loop(ctx: &mut Context, rx: Receiver<JsIn>, send: &impl Fn(LoadKind), p
                 continue;
             }
             Ok(JsIn::Resolve { id, value }) => {
-                run(ctx, &format!("__drift_resolve({id}, {value})"));
+                // handed over as a string and JSON-parsed: pasting a 10 MB reply into
+                // source code makes the parser chew through it as a literal
+                with(|st| st.reply = Some(value));
+                run(ctx, &format!("__drift_resolve({id}, JSON.parse(__n.takeReply()))"));
                 flush(send, page, load, tx, wake);
                 last_flush = Instant::now();
                 continue;
@@ -1405,11 +1414,19 @@ fn flush(send: &impl Fn(LoadKind), page: u64, load: u64, tx: &Sender<LoadMsg>, w
         };
         let mut imgs = vec![];
         for i in st.doc.find_all("img").into_iter().chain(st.doc.find_all("svg")).filter(|_| st.images) {
+            // at most 64 loads per flush; the rest stay unseen and go out with the next one
+            if imgs.len() >= 64 {
+                break;
+            }
             if let Some(src) = st.doc.element(i).and_then(|e| e.attr("src")) {
                 if !src.is_empty() && st.seen_imgs.insert(src.to_string()) {
                     imgs.push(src.to_string());
                 }
             }
+        }
+        if imgs.len() >= 64 {
+            // more images wait: flush again shortly
+            st.dirty = true;
         }
         let form = if st.form_dirty {
             st.form_dirty = false;
@@ -1426,7 +1443,7 @@ fn flush(send: &impl Fn(LoadKind), page: u64, load: u64, tx: &Sender<LoadMsg>, w
     for a in actions {
         send(LoadKind::Js(a));
     }
-    for src in imgs.into_iter().take(64) {
+    for src in imgs {
         let (tx, wake, jar, base) = (tx.clone(), wake.clone(), jar.clone(), base.clone());
         std::thread::spawn(move || {
             let Some(u) = base.resolve(&src) else { return };

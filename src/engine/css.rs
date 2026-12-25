@@ -56,6 +56,16 @@ pub enum Pseudo {
     Is(Vec<Selector>),
     /// :where(), which matches like :is() but adds no specificity.
     Where(Vec<Selector>),
+    /// nth-of-type(a, b), and last-of-type / nth-last-* when `from_end`
+    NthType(i32, i32, bool),
+    NthLastChild(i32, i32),
+    /// :not() with a list or a complex selector
+    NotAny(Vec<Selector>),
+    Enabled,
+    Disabled,
+    Checked,
+    Required,
+    Optional,
     Never,
 }
 
@@ -248,7 +258,8 @@ fn parse_rules(src: &str, vw: f32, sheet: &mut Stylesheet, parents: Option<&[Str
             let name = name.to_ascii_lowercase();
             let go = match name.as_str() {
                 "media" => media_matches(cond, vw),
-                "supports" | "layer" | "document" | "container" | "scope" => true,
+                "supports" => supports_matches(cond),
+                "layer" | "document" | "container" | "scope" => true,
                 _ => false,
             };
             if go {
@@ -488,6 +499,7 @@ fn compound_spec(c: &Compound) -> u32 {
     for p in &c.pseudos {
         s += match p {
             Pseudo::Not(inner) => compound_spec(inner),
+            Pseudo::NotAny(sels) => sels.iter().map(|s| s.specificity).max().unwrap_or(0),
             Pseudo::Is(sels) => sels.iter().map(|s| s.specificity).max().unwrap_or(0),
             Pseudo::Where(_) => 0,
             _ => 100,
@@ -593,11 +605,19 @@ fn parse_compound(chars: &[char], mut i: usize) -> Option<(Compound, usize)> {
                     "first-child" => Pseudo::FirstChild,
                     "last-child" => Pseudo::LastChild,
                     "only-child" => Pseudo::OnlyChild,
-                    "first-of-type" => Pseudo::FirstChild,
-                    "last-of-type" => Pseudo::LastChild,
+                    "first-of-type" => Pseudo::NthType(0, 1, false),
+                    "last-of-type" => Pseudo::NthType(0, 1, true),
+                    "only-of-type" => {
+                        c.pseudos.push(Pseudo::NthType(0, 1, false));
+                        Pseudo::NthType(0, 1, true)
+                    }
+                    "enabled" => Pseudo::Enabled,
+                    "disabled" => Pseudo::Disabled,
+                    "checked" => Pseudo::Checked,
+                    "required" => Pseudo::Required,
+                    "optional" => Pseudo::Optional,
                     "link" | "any-link" => Pseudo::Link,
-                    "visited" | "hover" | "active" | "focus" | "focus-within" | "focus-visible" | "checked"
-                    | "disabled" | "target" | "invalid" | "placeholder-shown" | "indeterminate" | "defined" => {
+"visited" | "hover" | "active" | "focus" | "focus-within" | "focus-visible" | "target" | "invalid" | "placeholder-shown" | "indeterminate" | "defined" => {
                         if name == "defined" {
                             continue;
                         }
@@ -605,15 +625,31 @@ fn parse_compound(chars: &[char], mut i: usize) -> Option<(Compound, usize)> {
                     }
                     "root" => Pseudo::Root,
                     "empty" => Pseudo::Empty,
-                    "nth-child" | "nth-of-type" => {
-                        let (a, b) = parse_nth(&arg);
+                    "nth-child" => {
+                        // "An+B of S" is rare; the selector part is ignored
+                        let (a, b) = parse_nth(arg.split(" of ").next().unwrap_or(""));
                         Pseudo::NthChild(a, b)
+                    }
+                    "nth-of-type" => {
+                        let (a, b) = parse_nth(&arg);
+                        Pseudo::NthType(a, b, false)
+                    }
+                    "nth-last-of-type" => {
+                        let (a, b) = parse_nth(&arg);
+                        Pseudo::NthType(a, b, true)
+                    }
+                    "nth-last-child" => {
+                        let (a, b) = parse_nth(&arg);
+                        Pseudo::NthLastChild(a, b)
                     }
                     "not" => {
                         let ch: Vec<char> = arg.trim().chars().collect();
                         match parse_compound(&ch, 0) {
                             Some((inner, n)) if n == ch.len() => Pseudo::Not(Box::new(inner)),
-                            _ => Pseudo::Never,
+                            _ => {
+                                let sels: Vec<Selector> = split_top(&arg, ',').iter().filter_map(|s| parse_selector(s.trim())).collect();
+                                if sels.is_empty() { Pseudo::Never } else { Pseudo::NotAny(sels) }
+                            }
                         }
                     }
                     "is" | "where" | "matches" | "-webkit-any" => {
@@ -635,6 +671,15 @@ fn parse_compound(chars: &[char], mut i: usize) -> Option<(Compound, usize)> {
         }
     }
     Some((c, i))
+}
+
+fn nth_ok(a: i32, b: i32, idx: i32) -> bool {
+    if a == 0 {
+        idx == b
+    } else {
+        let d = idx - b;
+        d % a == 0 && d / a >= 0
+    }
 }
 
 fn parse_nth(arg: &str) -> (i32, i32) {
@@ -712,6 +757,38 @@ fn compound_matches(doc: &Document, node: NodeId, c: &Compound) -> bool {
             Pseudo::Root => e.tag == "html",
             Pseudo::Empty => doc.nodes[node].children.is_empty(),
             Pseudo::Not(inner) => !compound_matches(doc, node, inner),
+            Pseudo::NotAny(sels) => !sels.iter().any(|s| selector_matches(doc, node, s)),
+            Pseudo::NthType(a, b, from_end) => {
+                let (i, n) = doc.type_index(node);
+                let idx = if *from_end { (n - i) as i32 } else { i as i32 + 1 };
+                nth_ok(*a, *b, idx)
+            }
+            Pseudo::NthLastChild(a, b) => {
+                let (i, n) = doc.element_index(node);
+                nth_ok(*a, *b, (n - i) as i32)
+            }
+            Pseudo::Enabled | Pseudo::Disabled => {
+                let form = matches!(e.tag.as_str(), "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset");
+                let off = form && (e.attr("disabled").is_some() || {
+                    // inside a disabled fieldset
+                    let mut p = doc.nodes[node].parent;
+                    let mut dis = false;
+                    while let Some(q) = p {
+                        if doc.element(q).is_some_and(|f| f.tag == "fieldset" && f.attr("disabled").is_some()) {
+                            dis = true;
+                            break;
+                        }
+                        p = doc.nodes[q].parent;
+                    }
+                    dis
+                });
+                form && (off == matches!(p, Pseudo::Disabled))
+            }
+            Pseudo::Checked => (e.tag == "input" && e.attr("checked").is_some()) || (e.tag == "option" && e.attr("selected").is_some()),
+            Pseudo::Required | Pseudo::Optional => {
+                let form = matches!(e.tag.as_str(), "input" | "select" | "textarea");
+                form && (e.attr("required").is_some() == matches!(p, Pseudo::Required))
+            }
             Pseudo::Is(sels) | Pseudo::Where(sels) => sels.iter().any(|s| selector_matches(doc, node, s)),
         };
         if !ok {
@@ -788,4 +865,154 @@ pub fn selector_ok(list: &str) -> bool {
     }
     parts.push(&list[start..]);
     depth == 0 && parts.iter().all(|p| !p.trim().is_empty() && parse_selector(p.trim()).is_some())
+}
+
+
+/// Properties Drift's style engine understands, for @supports.
+const SUPPORTED: &[&str] = &[
+    "align-items", "align-self", "animation", "animation-name", "background", "background-color", "background-image", "background-position",
+    "background-repeat", "background-size", "border", "border-bottom", "border-collapse", "border-color", "border-left", "border-radius", "border-right",
+    "border-style", "border-top", "border-width", "bottom", "box-sizing", "color", "column-gap", "cursor", "display", "flex", "flex-basis",
+    "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap", "float", "font", "font-family", "font-size", "font-style", "font-weight",
+    "gap", "grid-area", "grid-auto-rows", "grid-column", "grid-row", "grid-template-areas", "grid-template-columns", "grid-template-rows", "height",
+    "inset", "justify-content", "justify-items", "justify-self", "left", "letter-spacing", "line-height", "list-style", "list-style-type", "margin",
+    "margin-block", "margin-inline", "mask", "mask-image", "mask-position", "mask-repeat", "mask-size", "-webkit-mask", "-webkit-mask-image",
+    "-webkit-mask-position", "-webkit-mask-repeat", "-webkit-mask-size", "max-height", "max-width", "min-height", "min-width", "opacity", "overflow",
+    "overflow-x", "overflow-y", "padding", "padding-block", "padding-inline", "place-items", "place-self", "position", "right", "row-gap",
+    "text-align", "text-decoration", "text-decoration-line", "text-transform", "top", "transform", "translate", "vertical-align", "visibility",
+    "white-space", "width", "z-index",
+];
+
+/// Evaluates an @supports condition: (prop: value), not, and, or, selector().
+pub fn supports_matches(cond: &str) -> bool {
+    let toks = cond.trim();
+    sup_or(toks).unwrap_or(false)
+}
+
+/// Splits `s` at top-level occurrences of the keyword `kw` (" and " / " or ").
+fn sup_split<'a>(s: &'a str, kw: &str) -> Vec<&'a str> {
+    let (mut out, mut depth, mut start) = (vec![], 0i32, 0usize);
+    let lower = s.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ if depth == 0 && lower[i..].starts_with(kw) => {
+                out.push(&s[start..i]);
+                i += kw.len();
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn sup_or(s: &str) -> Option<bool> {
+    let parts = sup_split(s, " or ");
+    if parts.len() > 1 {
+        let mut any = false;
+        for p in parts {
+            any |= sup_and(p.trim())?;
+        }
+        return Some(any);
+    }
+    sup_and(s.trim())
+}
+
+fn sup_and(s: &str) -> Option<bool> {
+    let parts = sup_split(s, " and ");
+    let mut all = true;
+    for p in parts {
+        all &= sup_not(p.trim())?;
+    }
+    Some(all)
+}
+
+fn sup_not(s: &str) -> Option<bool> {
+    let l = s.to_ascii_lowercase();
+    if let Some(rest) = l.strip_prefix("not") {
+        if rest.starts_with(|c: char| c.is_whitespace() || c == '(') {
+            return sup_not(s[3..].trim()).map(|b| !b);
+        }
+    }
+    sup_atom(s)
+}
+
+fn sup_atom(s: &str) -> Option<bool> {
+    let s = s.trim();
+    let l = s.to_ascii_lowercase();
+    if l.starts_with("selector(") {
+        return Some(true);
+    }
+    if l.starts_with("font-tech(") || l.starts_with("font-format(") {
+        return Some(false);
+    }
+    let inner = s.strip_prefix('(')?.strip_suffix(')')?.trim();
+    // a nested condition, or a declaration
+    if inner.starts_with('(') || inner.to_ascii_lowercase().starts_with("not ") || inner.to_ascii_lowercase().starts_with("not(") {
+        return sup_or(inner);
+    }
+    let (prop, val) = inner.split_once(':')?;
+    let prop = prop.trim().to_ascii_lowercase();
+    let val = val.trim().to_ascii_lowercase();
+    if prop.starts_with("--") {
+        return Some(true);
+    }
+    if !SUPPORTED.contains(&prop.as_str()) {
+        return Some(false);
+    }
+    // values Drift doesn't lay out
+    let unsupported_val = match prop.as_str() {
+        "display" => ["contents", "subgrid", "ruby"].iter().any(|v| val.contains(v)),
+        _ => false,
+    } || val.contains("color-mix(") || val.contains("oklch(") || val.contains("lab(") || val.contains("anchor(");
+    Some(!unsupported_val)
+}
+
+#[cfg(test)]
+mod supports_tests {
+    use super::supports_matches as s;
+    #[test]
+    fn conditions() {
+        assert!(s("(mask-image: none)"));
+        assert!(s("(-webkit-mask-image:none) or (mask-image:none)"));
+        assert!(!s("not ((-webkit-mask-image:none) or (mask-image:none))"));
+        assert!(!s("(backdrop-filter: blur(4px))"));
+        assert!(s("not (backdrop-filter: blur(4px))"));
+        assert!(s("(display: grid) and (gap: 1rem)"));
+        assert!(!s("(display: grid) and (aspect-ratio: 1)"));
+        assert!(s("(--x: 1)"));
+        assert!(!s("(color: color-mix(in srgb, red, blue))"));
+    }
+}
+
+#[cfg(test)]
+mod pseudo_tests {
+    use super::*;
+    fn ids(src: &str, sel: &str) -> Vec<String> {
+        let doc = crate::engine::html::parse(src);
+        let s = parse_selector(sel).expect("selector");
+        (0..doc.nodes.len()).filter(|&n| selector_matches(&doc, n, &s)).filter_map(|n| doc.element(n).and_then(|e| e.id.clone())).collect()
+    }
+    #[test]
+    fn form_and_type_pseudos() {
+        let f = r#"<form><button id=a></button><button id=b disabled></button><fieldset disabled><input id=c></fieldset><input id=d type=checkbox checked required><div id=e></div></form>"#;
+        assert_eq!(ids(f, "button:enabled"), vec!["a"]);
+        assert_eq!(ids(f, ":disabled"), vec!["b", "c"]);
+        assert_eq!(ids(f, ":checked"), vec!["d"]);
+        assert_eq!(ids(f, "input:required"), vec!["d"]);
+        assert_eq!(ids(f, "input:optional"), vec!["c"]);
+        let t = r#"<div><p id=p1></p><span id=s1></span><p id=p2></p><span id=s2></span><p id=p3></p></div>"#;
+        assert_eq!(ids(t, "p:first-of-type"), vec!["p1"]);
+        assert_eq!(ids(t, "span:last-of-type"), vec!["s2"]);
+        assert_eq!(ids(t, "p:nth-of-type(2)"), vec!["p2"]);
+        assert_eq!(ids(t, ":nth-last-child(1)"), vec!["p3"]);
+        assert_eq!(ids(t, "div > :not(p, #s1)"), vec!["s2"]);
+    }
 }

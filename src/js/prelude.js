@@ -247,7 +247,9 @@
       const t = N.ntype(this.__id);
       if (t === 3 || t === 8) { const old = moOn() ? N.text(this.__id) : null; N.setText(this.__id, v == null ? "" : String(v)); moData(this, old); return; }
       const gone = moOn() ? this.childNodes : null;
+      const olds = CE.size && N.connected(this.__id) ? this.childNodes : null;
       N.setText(this.__id, v == null ? "" : String(v));
+      if (olds) olds.forEach(ceRemoved);
       if (gone && (gone.length || this.firstChild)) moList(this, this.childNodes, gone, null, null);
       if (N.ntype(this.__id) === 1 && N.tag(this.__id) === "script" && N.connected(this.__id)) startScript(this); }
     get nodeValue() { const t = N.ntype(this.__id); return t === 3 || t === 8 ? N.text(this.__id) : null; }
@@ -263,6 +265,8 @@
         return c;
       }
       if (moOn()) { const op = c.parentNode; if (op) moList(op, [], [c], c.previousSibling, c.nextSibling); }
+      // a move disconnects first, then connects where it lands, as in browsers
+      if (CE.size && c.__id !== undefined && N.connected(c.__id)) ceRemoved(c);
       N.insert(this.__id, idOf(c), at); nodeInserted(c);
       if (moOn()) moList(this, [c], [], c.previousSibling, c.nextSibling);
       return c;
@@ -704,7 +708,7 @@
     get nextElementSibling() { return sib(this, 1, true); }
     get previousElementSibling() { return sib(this, -1, true); }
     get innerHTML() { return N.html(this.__id, false); }
-    set innerHTML(v) { const gone = moOn() ? this.childNodes : null; N.setHtml(this.__id, String(v)); if (gone) moList(this, this.childNodes, gone, null, null); markInert(this); if (CE.size) this.childNodes.forEach(ceInserted); }
+    set innerHTML(v) { const gone = moOn() ? this.childNodes : null; const olds = CE.size && N.connected(this.__id) ? this.childNodes : null; N.setHtml(this.__id, String(v)); if (olds) olds.forEach(ceRemoved); if (gone) moList(this, this.childNodes, gone, null, null); markInert(this); if (CE.size) this.childNodes.forEach(ceInserted); }
     get outerHTML() { return N.html(this.__id, true); }
     set outerHTML(v) { const t = G.document.createElement("template"); t.innerHTML = v; const p = this.parentNode; if (p) { t.childNodes.forEach((c) => p.insertBefore(c, this)); this.remove(); } }
     get innerText() { return this.textContent; }

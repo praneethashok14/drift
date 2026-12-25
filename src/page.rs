@@ -792,8 +792,8 @@ impl Page {
             if st.display == style::Display::None {
                 continue;
             }
-            if let Some(u) = &st.bg_image {
-                if self.bg_asked.len() < 80 && !self.images.contains_key(u) && self.bg_asked.insert(u.clone()) {
+            for u in st.mask_image.iter().chain(st.bg_image.iter()) {
+                if self.bg_asked.len() < 160 && !self.images.contains_key(u) && self.bg_asked.insert(u.clone()) {
                     want.push(u.clone());
                 }
             }
@@ -961,7 +961,7 @@ impl Page {
                         cv.fill_rect(r.x, r.y, r.w, r.h, col(Color::rgba(0, 0, 0, 14)));
                     }
                 }
-                Item::BgImage { r, src, size, pos, repeat, radius } => {
+                Item::BgImage { r, src, size, pos, repeat, radius, mask } => {
                     if let Some(img) = self.images.get(src) {
                         let (nw, nh) = (img.width() as f32, img.height() as f32);
                         let (iw, ih) = match *size {
@@ -994,7 +994,32 @@ impl Page {
                         };
                         let ix = r.x + at(pos.0, r.w - iw);
                         let iy = r.y + at(pos.1, r.h - ih);
-                        cv.image_fill(img, ix, iy, iw, ih, *repeat, r.x, r.y, r.w, r.h, *radius);
+                        match mask {
+                            None => cv.image_fill(img, ix, iy, iw, ih, *repeat, r.x, r.y, r.w, r.h, *radius),
+                            Some(c) => {
+                                // paint the mask offscreen, then keep only its alpha, in the box's colour
+                                let c = col(*c);
+                                let sc = cv.scale;
+                                if c.a > 0 && r.w * r.h * sc * sc < 4.0e6 {
+                                    if let Some(mut off) = Pixmap::new((r.w * sc).ceil().max(1.0) as u32, (r.h * sc).ceil().max(1.0) as u32) {
+                                        {
+                                            let mut ocv = Canvas::new(&mut off, cv.fonts, sc);
+                                            ocv.dx = -r.x;
+                                            ocv.dy = -r.y;
+                                            ocv.image_fill(img, ix, iy, iw, ih, *repeat, r.x, r.y, r.w, r.h, *radius);
+                                        }
+                                        for px in off.data_mut().chunks_exact_mut(4) {
+                                            let a = px[3] as u32 * c.a as u32 / 255;
+                                            px[0] = (c.r as u32 * a / 255) as u8;
+                                            px[1] = (c.g as u32 * a / 255) as u8;
+                                            px[2] = (c.b as u32 * a / 255) as u8;
+                                            px[3] = a as u8;
+                                        }
+                                        cv.blit(&off, r.x, r.y, 1.0);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Item::Bullet { cx, cy, r, color, kind } => match kind {
