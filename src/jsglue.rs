@@ -39,6 +39,10 @@ impl Page {
         let l = self.layout.as_ref()?;
         let z = self.zoom();
         let (dx, dy) = (x / z, (y + self.scroll) / z);
+        // a form control under the point is the target, whatever text is near it
+        if let Some((_, n, _)) = l.out.inputs.iter().rev().find(|(r, _, _)| r.contains(dx, dy)) {
+            return Some(*n);
+        }
         let mut best: Option<(f32, NodeId)> = None;
         for it in &l.out.items {
             if let crate::engine::layout::Item::Text { x: tx, y: ty, text, size, node, .. } = it {
@@ -56,6 +60,30 @@ impl Page {
             return if doc.element(n).is_some() { Some(n) } else { doc.nodes.get(n).and_then(|nd| nd.parent).or(Some(n)) };
         }
         self.box_at(x, y).map(|(n, _)| n)
+    }
+
+    /// The form control a click on `n` activates when `n` is in a <label>: its
+    /// `for` control, else the first one inside it.
+    pub fn label_control(&self, n: NodeId) -> Option<NodeId> {
+        let doc = self.doc.as_ref()?;
+        if matches!(doc.tag(n), "input" | "select" | "textarea" | "button") {
+            return None;
+        }
+        let label = std::iter::once(n).chain(doc.ancestors(n)).find(|&a| doc.tag(a) == "label")?;
+        if let Some(id) = doc.element(label).and_then(|e| e.attr("for")) {
+            return doc.find_id(id);
+        }
+        let mut stack = doc.nodes[label].children.clone();
+        stack.reverse();
+        while let Some(c) = stack.pop() {
+            if matches!(doc.tag(c), "input" | "select" | "textarea" | "button") {
+                return Some(c);
+            }
+            let mut kids = doc.nodes[c].children.clone();
+            kids.reverse();
+            stack.extend(kids);
+        }
+        None
     }
 
     pub fn js_eval(&self, code: &str) {
@@ -212,7 +240,13 @@ impl Browser {
                     self.toast("Pop-up blocked");
                 }
             }
-            JsAction::Submit(n) => {
+            JsAction::PostFrame { .. } | JsAction::PostPort { .. } => {
+                if let Some(p) = self.js_page(tid) {
+                    p.frame_action(a);
+                }
+            }
+            JsAction::PostParent { .. } | JsAction::Loaded => {}
+                        JsAction::Submit(n) => {
                 let sub = self.js_page(tid).and_then(|p| p.submit_form(n));
                 if let (Some(id), Some((u, m, body))) = (tid, sub) {
                     self.navigate(id, u, &m, body);

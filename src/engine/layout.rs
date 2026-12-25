@@ -115,6 +115,13 @@ impl Output {
     fn mark(&self) -> Mark {
         Mark(self.items.len(), self.links.len(), self.inputs.len(), self.boxes.len())
     }
+    /// Drops everything laid out since `m`.
+    fn truncate(&mut self, m: Mark) {
+        self.items.truncate(m.0);
+        self.links.truncate(m.1);
+        self.inputs.truncate(m.2);
+        self.boxes.truncate(m.3);
+    }
     fn shift_from(&mut self, m: Mark, dx: f32, dy: f32) {
         if dx == 0.0 && dy == 0.0 {
             return;
@@ -159,6 +166,9 @@ impl Output {
         self.shift_from(m, dx, dy);
     }
 }
+
+/// The `src` of an Item::Image that shows an iframe: this, then the iframe's node id.
+pub const FRAME_SRC: &str = "\u{1}frame:";
 
 pub struct FormState {
     pub values: HashMap<NodeId, String>,
@@ -237,7 +247,9 @@ enum II {
     Text { text: String, w: f32, font: FontId, size: f32, color: Color, under: bool, strike: bool, lh: f32, asc: f32, desc: f32, link: Option<Rc<str>>, node: NodeId, boxes: Rc<[usize]>, nowrap: bool },
     Space { w: f32, lh: f32, boxes: Rc<[usize]>, link: Option<Rc<str>>, keep: bool },
     Break { lh: f32 },
-    Atom { w: f32, h: f32, baseline: f32, kind: AtomKind, link: Option<Rc<str>>, boxes: Rc<[usize]>, node: NodeId, input: Option<InputKind> },
+    /// `top`: vertical-align is top (2) or bottom (3), placed against the line box
+    /// rather than the baseline
+    Atom { w: f32, h: f32, baseline: f32, top: u8, kind: AtomKind, link: Option<Rc<str>>, boxes: Rc<[usize]>, node: NodeId, input: Option<InputKind> },
     Edge { w: f32, boxes: Rc<[usize]> },
 }
 
@@ -408,7 +420,7 @@ impl<'a> Layout<'a> {
         let [bt, br, bb, bl] = st.border_w;
         let hpad = pl + pr + bl + br;
         let tag = self.doc.tag(n).to_string();
-        let replaced = tag == "img" || tag == "svg";
+        let replaced = tag == "img" || tag == "svg" || tag == "iframe";
 
         let avail = (cb_w - ml - mr - hpad).max(0.0);
         let mut w = match st.width.resolve_opt(cb_w) {
@@ -416,6 +428,11 @@ impl<'a> Layout<'a> {
                 if st.border_box { (v - hpad).max(0.0) } else { v }
             }
             None => match mode {
+                // an auto-width table is as wide as its columns want, up to the line
+                WMode::Fill if st.display == Display::Table => {
+                    let ic = self.intrinsic(n, true) - ml - mr - hpad;
+                    ic.min(avail).max(0.0)
+                }
                 WMode::Fill => avail,
                 WMode::Shrink => {
                     let ic = self.intrinsic(n, true) - ml - mr - hpad;
@@ -453,7 +470,7 @@ impl<'a> Layout<'a> {
             if space > 0.5 {
                 let la = st.margin[3].is_auto();
                 let ra = st.margin[1].is_auto();
-                if la && ra {
+                if (la && ra) || (!la && !ra && self.parent_centers(n)) {
                     ml += space / 2.0;
                 } else if la {
                     ml += space;
@@ -671,7 +688,13 @@ impl<'a> Layout<'a> {
             let vb: Vec<f32> = e.attr("viewbox").or(e.attr("viewBox"))?.split([' ', ',']).filter_map(|t| t.parse().ok()).collect();
             (vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0).then(|| (vb[2], vb[3]))
         };
-        let (nw, nh) = nat.filter(|&(w, h)| w > 0.0 && h > 0.0).or_else(attr_size).unwrap_or((0.0, 0.0));
+        let mut wh = nat.filter(|&(w, h)| w > 0.0 && h > 0.0).or_else(attr_size);
+        if e.is_some_and(|e| e.tag == "iframe") {
+            // a frame's own size: its width / height attributes, else 300 x 150
+            let num = |k: &str| e.and_then(|e| e.attr(k)).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|v| *v >= 0.0);
+            wh = Some((num("width").unwrap_or(300.0), num("height").unwrap_or(150.0)));
+        }
+        let (nw, nh) = wh.unwrap_or((0.0, 0.0));
         let cw = st.width.resolve_opt(avail);
         // a percentage height needs a definite height to resolve against; without one it is auto
         let ch = match st.height {
@@ -1022,7 +1045,8 @@ impl<'a> Layout<'a> {
                     if ml > 0.0 {
                         items.push(II::Edge { w: ml, boxes: boxes.clone() });
                     }
-                    items.push(II::Atom { w, h, baseline: h, kind: AtomKind::Image(src, st.radius, st.object_fit), link, boxes: boxes.clone(), node: n, input: None });
+                    let (baseline, top) = self.atom_align(n, &st, h, h);
+                    items.push(II::Atom { w, h, baseline, top, kind: AtomKind::Image(src, st.radius, st.object_fit), link, boxes: boxes.clone(), node: n, input: None });
                     if mr > 0.0 {
                         items.push(II::Edge { w: mr, boxes });
                     }
@@ -1046,11 +1070,13 @@ impl<'a> Layout<'a> {
                     self.bfc.push(vec![]);
                     let (w, h) = self.block(n, 0.0, 0.0, avail, mode);
                     self.bfc.pop();
-                    let base = self.baseline_probe.unwrap_or(h);
+                    // its last line's baseline; the bottom edge when it has none or clips
+                    let base = if st.overflow_hidden { h } else { self.baseline_probe.unwrap_or(h).min(h) };
                     self.baseline_probe = probe;
                     let sub = std::mem::replace(&mut self.out, saved);
                     let input = if tag == "button" { Some(InputKind::Submit) } else { None };
-                    items.push(II::Atom { w, h, baseline: base.min(h), kind: AtomKind::Laid(sub), link, boxes: boxes.clone(), node: n, input });
+                    let (base, top) = self.atom_align(n, &st, h, base);
+                    items.push(II::Atom { w, h, baseline: base, top, kind: AtomKind::Laid(sub), link, boxes: boxes.clone(), node: n, input });
                     if mode == WMode::Fill {
                         items.push(II::Break { lh: 0.0 });
                     }
@@ -1130,7 +1156,7 @@ impl<'a> Layout<'a> {
             o.items.push(Item::Check { r: R::new(0.0, 0.0, w, h), checked, radio: kind == InputKind::Radio });
             o.inputs.push((R::new(0.0, 0.0, w, h), n, kind));
             items.push(II::Edge { w: 3.0, boxes: boxes.clone() });
-            items.push(II::Atom { w, h, baseline: h - 1.0, kind: AtomKind::Laid(o), link, boxes: boxes.clone(), node: n, input: Some(kind) });
+            items.push(II::Atom { w, h, baseline: h - 1.0, top: 0, kind: AtomKind::Laid(o), link, boxes: boxes.clone(), node: n, input: Some(kind) });
             items.push(II::Edge { w: 3.0, boxes });
             return;
         }
@@ -1192,7 +1218,9 @@ impl<'a> Layout<'a> {
             o.items.push(Item::Border { r: R::new(-2.0, -2.0, w + 4.0, h + 4.0), w: [2.0; 4], c: [Color::rgb(80, 120, 255); 4], radius: st.radius + 2.0 });
         }
         let tx = bw[3] + pad[3];
-        let base = bw[0] + pad[0] + (lh - (asc + desc)) / 2.0 + asc;
+        // one-line controls centre their text in whatever height they were given
+        let line_box = if kind == InputKind::TextArea { lh } else { content_h };
+        let base = bw[0] + pad[0] + (line_box - (asc + desc)) / 2.0 + asc;
         let shown = self.fonts.ellipsize(font, size, &text, content_w + 1.0);
         let tx = if kind == InputKind::Submit { tx + (content_w - self.fonts.measure(font, size, &shown)).max(0.0) / 2.0 } else { tx };
         let color = if placeholder { Color::rgb(140, 140, 140) } else { st.color };
@@ -1208,7 +1236,7 @@ impl<'a> Layout<'a> {
         if ml > 0.0 {
             items.push(II::Edge { w: ml, boxes: boxes.clone() });
         }
-        items.push(II::Atom { w, h, baseline: base + desc * 0.0, kind: AtomKind::Laid(o), link, boxes: boxes.clone(), node: n, input: Some(kind) });
+        items.push(II::Atom { w, h, baseline: base + desc * 0.0, top: 0, kind: AtomKind::Laid(o), link, boxes: boxes.clone(), node: n, input: Some(kind) });
         if mr > 0.0 {
             items.push(II::Edge { w: mr, boxes });
         }
@@ -1436,12 +1464,17 @@ impl<'a> Layout<'a> {
             let mut above = 0.0f32;
             let mut below = 0.0f32;
             let mut has_content = false;
+            let mut tall = 0.0f32;
             for &(i, _) in line {
                 match &items[i] {
                     II::Text { lh, asc, desc, .. } => {
                         let half = (lh - (asc + desc)) / 2.0;
                         above = above.max(asc + half);
                         below = below.max(desc + half);
+                        has_content = true;
+                    }
+                    II::Atom { h, top, .. } if *top != 0 => {
+                        tall = tall.max(*h);
                         has_content = true;
                     }
                     II::Atom { h, baseline, .. } => {
@@ -1461,6 +1494,10 @@ impl<'a> Layout<'a> {
             if !has_content && line_breaks_lh[li] == 0.0 {
                 continue;
             }
+            // top- and bottom-aligned boxes make the line as tall as they need
+            if tall > above + below {
+                below = tall - above;
+            }
             let lw = line
                 .iter()
                 .rev()
@@ -1473,9 +1510,8 @@ impl<'a> Layout<'a> {
                 TextAlign::Right => (lwid - lw).max(0.0),
             };
             let baseline = ly + above;
-            if self.baseline_probe.is_none() {
-                self.baseline_probe = Some(baseline);
-            }
+            // an inline-block's baseline is its last line's
+            self.baseline_probe = Some(baseline);
             let line_h = above + below;
             // decoration backgrounds
             if !decos.is_empty() {
@@ -1535,8 +1571,12 @@ impl<'a> Layout<'a> {
                             self.out.links.push((R::new(ix, ly, *sw, line_h), l.clone()));
                         }
                     }
-                    II::Atom { w: aw, h, baseline: ab, kind, link, node, input, .. } => {
-                        let top = baseline - ab;
+                    II::Atom { w: aw, h, baseline: ab, top: va, kind, link, node, input, .. } => {
+                        let top = match va {
+                            2 => baseline - above,
+                            3 => baseline + below - h,
+                            _ => baseline - ab,
+                        };
                         match kind {
                             AtomKind::Image(src, radius, fit) => {
                                 self.out.items.push(Item::Image { r: R::new(ix, top, *aw, *h), src: src.clone(), radius: *radius, fit: *fit });
@@ -1569,12 +1609,17 @@ impl<'a> Layout<'a> {
             let mut above = 0.0f32;
             let mut below = 0.0f32;
             let mut has_content = false;
+            let mut tall = 0.0f32;
             for &(i, _) in line {
                 match &items[i] {
                     II::Text { lh, asc, desc, .. } => {
                         let half = (lh - (asc + desc)) / 2.0;
                         above = above.max(asc + half);
                         below = below.max(desc + half);
+                        has_content = true;
+                    }
+                    II::Atom { h, top, .. } if *top != 0 => {
+                        tall = tall.max(*h);
                         has_content = true;
                     }
                     II::Atom { h, baseline, .. } => {
@@ -1594,6 +1639,10 @@ impl<'a> Layout<'a> {
             if !has_content && line_breaks_lh[li] == 0.0 {
                 continue;
             }
+            // top- and bottom-aligned boxes make the line as tall as they need
+            if tall > above + below {
+                below = tall - above;
+            }
             let lw = line
                 .iter()
                 .rev()
@@ -1607,17 +1656,35 @@ impl<'a> Layout<'a> {
             };
             let baseline = ly2 + above;
             for &(i, lx) in line {
-                if let II::Atom { kind, baseline: ab, .. } = &mut items[i] {
+                if let II::Atom { kind, baseline: ab, top: va, h, .. } = &mut items[i] {
                     if let AtomKind::Laid(_) = kind {
-                        let ab = *ab;
+                        let top = match *va {
+                            2 => baseline - above,
+                            3 => baseline + below - *h,
+                            _ => baseline - *ab,
+                        };
                         let AtomKind::Laid(sub) = std::mem::replace(kind, AtomKind::Empty) else { unreachable!() };
-                        self.out.append(sub, x + shift + lx, baseline - ab);
+                        self.out.append(sub, x + shift + lx, top);
                     }
                 }
             }
             ly2 += above + below;
         }
         ly - y
+    }
+
+    /// An inline box's baseline for its vertical-align (its own baseline `base`
+    /// when that's `baseline`), and whether it goes against the line's top or bottom.
+    fn atom_align(&self, n: NodeId, st: &Style, h: f32, base: f32) -> (f32, u8) {
+        let pfs = self.doc.nodes.get(n).and_then(|nd| nd.parent).filter(|&p| self.doc.element(p).is_some()).map(|p| self.st(p).font_size).unwrap_or(st.font_size);
+        match st.valign {
+            // its middle on the parent's baseline plus half an x-height
+            1 => (h / 2.0 + pfs * 0.25, 0),
+            2 | 3 => (base, st.valign),
+            4 => (pfs * 0.9, 0),
+            5 => (h - pfs * 0.22, 0),
+            _ => (base, 0),
+        }
     }
 
     // ---------- intrinsic sizes ----------
@@ -1652,6 +1719,13 @@ impl<'a> Layout<'a> {
     /// `content_at`: where the containing block's own contents start in the paint list
     /// (after its background and border); boxes with a negative z-index paint there.
     fn place_abs_frame(&mut self, cb: R, content_at: usize) {
+        let probe = self.baseline_probe;
+        self.place_abs_frame_inner(cb, content_at);
+        // out-of-flow boxes don't give their container a baseline
+        self.baseline_probe = probe;
+    }
+
+    fn place_abs_frame_inner(&mut self, cb: R, content_at: usize) {
         let Some(mut list) = self.abs.pop() else { return };
         let mut raised = self.raised.pop().unwrap_or_default();
         // paint order by z-index: negative under the contents, then auto/0, then positive
@@ -1719,6 +1793,10 @@ impl<'a> Layout<'a> {
     /// text colour appended (`#cc=rrggbb`); the page renders that coloured copy.
     fn paint_src(&self, n: NodeId, st: &Style) -> String {
         let Some(e) = self.doc.element(n) else { return String::new() };
+        if e.tag == "iframe" {
+            // painted from the frame's own page (see Page::frames)
+            return format!("{FRAME_SRC}{n}");
+        }
         let src = e.attr("src").unwrap_or("");
         if e.attr("data-drift-cc").is_some() {
             let c = st.color;
@@ -1771,7 +1849,7 @@ impl<'a> Layout<'a> {
                     let inner = if st.border_box { wv } else { wv + hp(st.padding[1]) + hp(st.padding[3]) + st.border_w[1] + st.border_w[3] };
                     return inner + hp(st.margin[1]) + hp(st.margin[3]);
                 }
-                if tag == "img" || tag == "svg" {
+                if tag == "img" || tag == "svg" || tag == "iframe" {
                     let (w, _) = self.image_size(n, &st, 10000.0);
                     return if !max && matches!(st.max_width, Len::Percent(_)) { 0.0f32.max(w.min(50.0)) } else { w } + edges;
                 }
@@ -1792,10 +1870,30 @@ impl<'a> Layout<'a> {
                     Display::Table | Display::TableRowGroup => {
                         // sum of cell widths across a row, max across rows
                         result = 0.0;
-                        for r in self.table_rows(n) {
-                            let cells = self.row_cells(r);
-                            let s: f32 = cells.iter().map(|&c| self.intrinsic(c, max)).sum();
-                            result = f32::max(result, s + 2.0 * (cells.len() as f32 + 1.0));
+                        let sp = self.table_spacing(n);
+                        for (_, cells) in self.table_rows(n) {
+                            let ws: Vec<f32> = cells.iter().map(|&c| self.intrinsic(c, max)).collect();
+                            let mut s: f32 = ws.iter().sum();
+                            if max {
+                                // percentage columns: the table is as wide as it must be
+                                // for each to get its share and the rest what they want
+                                let pcts: Vec<Option<f32>> = cells.iter().map(|&c| match self.st(c).width { Len::Percent(p) if p > 0.0 => Some(p / 100.0), _ => None }).collect();
+                                let total_p: f32 = pcts.iter().flatten().sum();
+                                if total_p > 0.0 {
+                                    let rest: f32 = ws.iter().zip(&pcts).filter(|(_, p)| p.is_none()).map(|(w, _)| *w).sum();
+                                    let mut need = s;
+                                    for (w, p) in ws.iter().zip(&pcts) {
+                                        if let Some(p) = p {
+                                            need = need.max(w / p);
+                                        }
+                                    }
+                                    if total_p < 0.999 {
+                                        need = need.max(rest / (1.0 - total_p));
+                                    }
+                                    s = need;
+                                }
+                            }
+                            result = f32::max(result, s + sp * (cells.len() as f32 + 1.0));
                         }
                     }
                     Display::Grid | Display::InlineGrid => {
@@ -1869,21 +1967,59 @@ impl<'a> Layout<'a> {
     }
 
     // ---------- tables ----------
-    fn table_rows(&self, n: NodeId) -> Vec<NodeId> {
-        let mut rows = vec![];
+    /// Is `n` inside a <center> (or an align=center element), which centres the
+    /// blocks in it as well as the text?
+    fn parent_centers(&self, n: NodeId) -> bool {
+        let Some(p) = self.doc.nodes.get(n).and_then(|nd| nd.parent) else { return false };
+        let Some(e) = self.doc.element(p) else { return false };
+        e.tag == "center" || (matches!(e.tag.as_str(), "div" | "td" | "th" | "p") && e.attr("align").is_some_and(|a| a.eq_ignore_ascii_case("center") || a.eq_ignore_ascii_case("middle")))
+    }
+
+    /// A table's rows with their cells. A row is None when it's anonymous: cells
+    /// placed straight in the table (or a row group) share one.
+    fn table_rows(&self, n: NodeId) -> Vec<(Option<NodeId>, Vec<NodeId>)> {
+        let mut rows: Vec<(Option<NodeId>, Vec<NodeId>)> = vec![];
         let mut kids = vec![];
         self.element_children(n, &mut kids);
+        let mut anon: Vec<NodeId> = vec![];
         for c in kids {
             if self.doc.element(c).is_none() {
                 continue;
             }
             match self.st(c).display {
-                Display::TableRow => rows.push(c),
-                Display::TableRowGroup => rows.extend(self.table_rows(c)),
+                Display::TableCell => {
+                    anon.push(c);
+                    continue;
+                }
+                Display::TableRow => {
+                    if !anon.is_empty() {
+                        rows.push((None, std::mem::take(&mut anon)));
+                    }
+                    rows.push((Some(c), self.row_cells(c)));
+                }
+                Display::TableRowGroup => {
+                    if !anon.is_empty() {
+                        rows.push((None, std::mem::take(&mut anon)));
+                    }
+                    rows.extend(self.table_rows(c));
+                }
                 _ => {}
             }
         }
+        if !anon.is_empty() {
+            rows.push((None, anon));
+        }
         rows
+    }
+
+    /// Space between a table's cells: the cellspacing attribute, else 2px for a
+    /// <table> (the UA sheet's border-spacing) and none for other table boxes.
+    fn table_spacing(&self, n: NodeId) -> f32 {
+        if self.st(n).collapse {
+            return 0.0;
+        }
+        let Some(e) = self.doc.element(n) else { return 0.0 };
+        e.attr("cellspacing").and_then(|s| s.parse::<f32>().ok()).unwrap_or(if e.tag == "table" { 2.0 } else { 0.0 })
     }
     fn row_cells(&self, r: NodeId) -> Vec<NodeId> {
         let mut kids = vec![];
@@ -1892,15 +2028,17 @@ impl<'a> Layout<'a> {
     }
 
     fn table(&mut self, n: NodeId, x: f32, y: f32, w: f32, auto_w: bool) -> f32 {
-        let rows = self.table_rows(n);
+        let table_rows = self.table_rows(n);
+        let rows: Vec<Option<NodeId>> = table_rows.iter().map(|r| r.0).collect();
+        let spacing = self.table_spacing(n);
         let e = self.doc.element(n).unwrap();
-        let spacing = if self.st(n).collapse { 0.0 } else { e.attr("cellspacing").and_then(|s| s.parse::<f32>().ok()).unwrap_or(2.0) };
         let cellpad = e.attr("cellpadding").and_then(|s| s.parse::<f32>().ok());
+        // a definite height the rows share out (that's what centres a middle cell)
+        let table_h = self.def_h.last().copied().flatten();
         let mut grid: Vec<Vec<(NodeId, usize)>> = vec![];
         let mut ncols = 0;
-        for &r in &rows {
-            let cells: Vec<(NodeId, usize)> = self
-                .row_cells(r)
+        for (_, row_cells) in table_rows {
+            let cells: Vec<(NodeId, usize)> = row_cells
                 .into_iter()
                 .map(|c| (c, self.doc.element(c).and_then(|e| e.attr("colspan")).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).clamp(1, 50)))
                 .collect();
@@ -1986,8 +2124,14 @@ impl<'a> Layout<'a> {
         if cols.iter().all(|&c| c == 0.0) {
             cols = vec![avail / ncols as f32; ncols];
         }
-        cy += spacing;
-        for row in &grid {
+        let start_y = cy;
+        let start = self.out.mark();
+        let mut min_h = vec![0.0f32; grid.len()];
+        let mut pass = 0;
+        loop {
+        cy = start_y + spacing;
+        let mut row_hs = vec![];
+        for (ri, row) in grid.iter().enumerate() {
             let row_mark = self.out.items.len();
             let mut cx = x + spacing;
             let mut col = 0;
@@ -1999,14 +2143,18 @@ impl<'a> Layout<'a> {
                 let end = (col + span).min(ncols);
                 let cw: f32 = cols[col..end].iter().sum::<f32>() + spacing * (end - col - 1) as f32;
                 let m = self.out.mark();
+                let before = self.baseline_probe.take();
                 let (_, h) = self.cell(c, cx, cy, cw, cellpad);
-                cells_info.push((c, m, h, cx, cw));
+                let probe = self.baseline_probe;
+                self.baseline_probe = probe.or(before);
+                cells_info.push((c, m, h, cx, cw, probe));
                 cx += cw + spacing;
                 col = end;
             }
-            let row_h = cells_info.iter().map(|c| c.2).fold(0.0, f32::max);
+            let row_h = cells_info.iter().map(|c| c.2).fold(min_h[ri], f32::max);
+            row_hs.push(row_h);
             // row background
-            if let Some(&r) = rows.get(grid.iter().position(|g| std::ptr::eq(g, row)).unwrap_or(0)) {
+            if let Some(&Some(r)) = rows.get(ri) {
                 let rbg = self.st(r).background;
                 if !rbg.is_transparent() {
                     self.out.items.insert(row_mark, Item::Rect { r: R::new(x, cy, w, row_h), color: rbg, radius: 0.0 });
@@ -2015,7 +2163,7 @@ impl<'a> Layout<'a> {
                     }
                 }
             }
-            for (c, m, h, cx, cw) in cells_info {
+            for (c, m, h, cx, cw, probe) in cells_info {
                 // stretch cell background/border to row height
                 let st = self.st(c).clone();
                 if h < row_h {
@@ -2023,6 +2171,9 @@ impl<'a> Layout<'a> {
                         let dy = (row_h - h) / 2.0;
                         let skip = (!st.background.is_transparent()) as usize + (st.border_w.iter().any(|&b| b > 0.0)) as usize;
                         self.out.shift_from(Mark(m.0 + skip, m.1, m.2, m.3), 0.0, dy);
+                        if probe.is_some() && self.baseline_probe == probe {
+                            self.baseline_probe = probe.map(|p| p + dy);
+                        }
                     }
                     let mut k = m.0;
                     if !st.background.is_transparent() {
@@ -2039,6 +2190,18 @@ impl<'a> Layout<'a> {
                 }
             }
             cy += row_h + spacing;
+        }
+        // rows shorter than the table's own height grow to fill it, evenly: lay them
+        // out again with that as their least height
+        match table_h {
+            Some(th) if pass == 0 && cy - y + 0.5 < th && !row_hs.is_empty() => {
+                let extra = (th - (cy - y)) / row_hs.len() as f32;
+                min_h = row_hs.iter().map(|h| h + extra).collect();
+                self.out.truncate(start);
+                pass += 1;
+            }
+            _ => break,
+        }
         }
         cy - y
     }

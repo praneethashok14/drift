@@ -1373,10 +1373,14 @@ impl Browser {
     }
 
     fn with_page<T>(&mut self, tid: Option<TabId>, f: impl FnOnce(&mut Page) -> T) -> Option<T> {
-        match tid {
-            None => self.peek.as_mut().map(|p| f(&mut p.page)),
-            Some(id) => self.tab_mut(id).and_then(|t| t.page.as_mut()).map(f),
-        }
+        let path = std::mem::take(&mut self.frame_path);
+        let page = match tid {
+            None => self.peek.as_mut().map(|p| &mut p.page),
+            Some(id) => self.tab_mut(id).and_then(|t| t.page.as_mut()),
+        };
+        let out = page.and_then(|p| p.frame_mut(&path)).map(f);
+        self.frame_path = path;
+        out
     }
 
     pub fn handle(&mut self, ev: Ev) -> bool {
@@ -2007,6 +2011,19 @@ impl Browser {
 
     fn page_click(&mut self, x: f32, y: f32, mods: Mods) {
         let Some((tid, r)) = self.page_under(x, y) else { return };
+        // a click in an iframe goes to the frame's page, at the point in its own view
+        let hit = self.with_page(tid, |p| p.frame_at(x - r.x, y - r.y)).flatten();
+        if let Some((path, fx, fy)) = hit {
+            self.frame_path = path;
+            self.page_click_at(x, y, mods, tid, r, fx, fy);
+            self.frame_path.clear();
+            return;
+        }
+        self.page_click_at(x, y, mods, tid, r, x - r.x, y - r.y);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn page_click_at(&mut self, x: f32, y: f32, mods: Mods, tid: Option<TabId>, r: R, px: f32, py: f32) {
         if let Some((fid, fr)) = self.fish_at {
             if tid == Some(fid) && fr.contains(x, y) && self.peek.is_none() {
                 if let Some(g) = &mut self.fishing {
@@ -2017,8 +2034,7 @@ impl Browser {
                 return;
             }
         }
-        let (px, py) = (x - r.x, y - r.y);
-        if self.zap_mode && tid.is_some() {
+        if self.zap_mode && tid.is_some() && self.frame_path.is_empty() {
             let target = self.with_page(tid, |p| p.box_at(px, py).map(|(n, _)| p.selector_for(n))).flatten();
             if let Some(sel) = target {
                 if !sel.is_empty() {
@@ -2045,7 +2061,19 @@ impl Browser {
                 return;
             }
         }
-        let input = self.with_page(tid, |p| p.input_at(px, py)).flatten();
+        // a click on a label is a click on its control
+        let control = target.and_then(|n| self.with_page(tid, |p| p.label_control(n)).flatten());
+        let input = match control {
+            Some(c) => {
+                let init = format!("{{\"clientX\":{px},\"clientY\":{py},\"button\":0}}");
+                let prevented = self.with_page(tid, |p| p.js_event(c as i64, "click", &init, true));
+                if prevented == Some(true) {
+                    return;
+                }
+                self.with_page(tid, |p| p.layout.as_ref().and_then(|l| l.out.inputs.iter().find(|(_, n, _)| *n == c).map(|(_, n, k)| (*n, *k)))).flatten()
+            }
+            None => self.with_page(tid, |p| p.input_at(px, py)).flatten(),
+        };
         if let Some((node, kind)) = input {
             match kind {
                 InputKind::Checkbox | InputKind::Radio => {
@@ -2135,6 +2163,11 @@ impl Browser {
     }
 
     fn nav_in(&mut self, tid: Option<TabId>, u: Url, method: &str, body: Option<Vec<u8>>) {
+        if !self.frame_path.is_empty() {
+            // inside an iframe: the frame goes there, the tab stays
+            self.with_page(tid, |p| p.frame_navigate(u, method, body));
+            return;
+        }
         match tid {
             Some(id) => self.navigate(id, u, method, body),
             None => {

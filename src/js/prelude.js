@@ -548,14 +548,22 @@
   // Messages are delivered as tasks (after the current script and its microtasks).
   class MessagePort extends EventTarget {
     constructor() { super(); this._other = null; this._started = false; this._q = []; this._closed = false; this.onmessage = null; this.onmessageerror = null; }
-    postMessage(data) {
-      const o = this._other; if (!o || this._closed) return;
-      let copy = data; try { copy = G.structuredClone ? G.structuredClone(data) : data; } catch (e) {}
-      G.setTimeout(() => o._deliver(copy), 0);
-    }
-    _deliver(data) {
+    postMessage(data, transfer) {
       if (this._closed) return;
-      const ev = new G.MessageEvent("message", { data }); try { Object.defineProperty(ev, "target", { value: this }); } catch (e) {}
+      if (transfer && !Array.isArray(transfer)) transfer = transfer.transfer;
+      if (this._rid) {
+        // the other end lives in another frame's scripts: the browser carries it there
+        N.postPort(this._rid, this._rside, frameData(data), JSON.stringify(sendPorts(transfer)));
+        return;
+      }
+      const o = this._other; if (!o) return;
+      let copy = data; try { copy = G.structuredClone ? G.structuredClone(data) : data; } catch (e) {}
+      const ports = (transfer || []).filter((p) => p instanceof MessagePort);
+      G.setTimeout(() => o._deliver(copy, ports), 0);
+    }
+    _deliver(data, ports) {
+      if (this._closed) return;
+      const ev = new G.MessageEvent("message", { data, ports: ports || [] }); try { Object.defineProperty(ev, "target", { value: this }); } catch (e) {}
       if (typeof this.onmessage === "function") try { this.onmessage.call(this, ev); } catch (e) { report(e); }
       for (const l of (this.__ml || []).slice()) try { typeof l === "function" ? l.call(this, ev) : l.handleEvent(ev); } catch (e) { report(e); }
     }
@@ -566,6 +574,67 @@
   }
   class MessageChannel { constructor() { this.port1 = new MessagePort(); this.port2 = new MessagePort(); this.port1._other = this.port2; this.port2._other = this.port1; } }
   G.MessageChannel = MessageChannel; G.MessagePort = MessagePort;
+
+  // ---------------- frames ----------------
+  // Each frame runs in its own script engine. Messages between them (postMessage,
+  // and MessagePorts handed over in one) go through the browser as JSON text.
+  // A port whose other end is elsewhere has _rid (the pair's id) and _rside ("a"
+  // or "b", its own end); the browser hands its messages to the opposite end.
+  const REMOTE_PORTS = new Map();
+  function frameData(d) { try { const j = JSON.stringify(d); return j === undefined ? "null" : j; } catch (e) { return "null"; } }
+  function sendPorts(transfer) {
+    const out = [];
+    for (const p of transfer || []) {
+      if (!(p instanceof MessagePort)) continue;
+      if (p._rid) {
+        // a port from elsewhere, passed on again: its new holder answers for it
+        REMOTE_PORTS.delete(p._rid + p._rside);
+        out.push([p._rid, p._rside]);
+      } else {
+        const id = N.portId();
+        const o = p._other;
+        if (o) { o._other = null; o._rid = id; o._rside = "a"; REMOTE_PORTS.set(id + "a", o); }
+        out.push([id, "b"]);
+      }
+      p._closed = true;
+      p._other = null;
+    }
+    return out;
+  }
+  function takePorts(json) {
+    let list = []; try { list = JSON.parse(json || "[]"); } catch (e) {}
+    return list.map(([id, side]) => { const p = new MessagePort(); p._rid = id; p._rside = side; REMOTE_PORTS.set(id + side, p); return p; });
+  }
+  function parseData(json) { try { return JSON.parse(json); } catch (e) { return null; } }
+  G.__drift_port = (id, side, json, ports) => {
+    const p = REMOTE_PORTS.get(id + side);
+    if (p) p._deliver(parseData(json), takePorts(ports));
+  };
+  // A window in another engine: all a page can do with one is post to it.
+  function remoteWindow(post) {
+    const w = {
+      postMessage(data, a, b) {
+        let origin = "*", transfer = b;
+        if (a && typeof a === "object") { origin = a.targetOrigin || "/"; transfer = a.transfer; } else if (a !== undefined) origin = String(a);
+        post(frameData(data), origin, JSON.stringify(sendPorts(transfer)));
+      },
+      closed: false, length: 0, focus() {}, blur() {}, close() {},
+    };
+    w.window = w.self = w.frames = w;
+    return w;
+  }
+  const frameWindows = new Map();
+  function frameWindow(id) {
+    let w = frameWindows.get(id);
+    if (!w) { w = remoteWindow((d, o, p) => N.postFrame(id, d, o, p)); frameWindows.set(id, w); }
+    return w;
+  }
+  const PARENT = N.framed() ? remoteWindow((d, o, p) => N.postParent(d, o, p)) : null;
+  G.__drift_message = (json, origin, source, ports) => {
+    const src = source === -1 ? PARENT : source === -2 ? G : frameWindow(source);
+    const ev = new G.MessageEvent("message", { data: parseData(json), origin, source: src, ports: takePorts(ports) });
+    dispatch(WIN, ev);
+  };
   class DocumentFragment extends Node {}
   // el.onclick = fn: an IDL handler property must reach Drift's listener registry too,
   // or the engine won't route the event to the page.
@@ -891,7 +960,7 @@
   withProps(HTMLMediaElement, { muted: boolAttr("muted"), autoplay: boolAttr("autoplay"), loop: boolAttr("loop"), controls: boolAttr("controls") });
   const HTMLVideoElement = mk("HTMLVideoElement", HTMLMediaElement);
   const HTMLAudioElement = mk("HTMLAudioElement", HTMLMediaElement);
-  const HTMLIFrameElement = mk("HTMLIFrameElement", HTMLSrcElement, { get contentWindow() { return null; }, get contentDocument() { return null; } });
+  const HTMLIFrameElement = mk("HTMLIFrameElement", HTMLSrcElement, { get contentWindow() { return this.isConnected ? frameWindow(this.__id) : null; }, get contentDocument() { return null; } });
   const HTMLDetailsElement = withProps(mk("HTMLDetailsElement", HTMLElement), { open: boolAttr("open") });
   const HTMLDialogElement = mk("HTMLDialogElement", HTMLElement, {
     show() { this.setAttribute("open", ""); }, showModal() { this.setAttribute("open", ""); },
@@ -1206,13 +1275,20 @@
   Object.setPrototypeOf(G, Window.prototype);
   G.Window = Window;
   Object.assign(G, {
-    window: G, self: G, globalThis: G, top: G, parent: G, frames: G, opener: null, document: doc, closed: false, frameElement: null,
+    window: G, self: G, globalThis: G, top: PARENT || G, parent: PARENT || G, frames: G, opener: null, document: doc, closed: false, frameElement: null,
     Node, CharacterData, Text, Comment, Element, HTMLElement, HTMLInputElement, HTMLFormElement, HTMLAnchorElement, HTMLLinkElement, HTMLScriptElement, HTMLImageElement, HTMLTemplateElement, HTMLCanvasElement, HTMLSelectElement,
     ...ELEMENT_CLASSES,
     Document, HTMLDocument: Document, DocumentFragment, EventTarget, Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, CustomEvent, SubmitEvent,
     innerWidth: N.vw(), innerHeight: N.vh(), outerWidth: N.vw(), outerHeight: N.vh(), devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
     screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1080, colorDepth: 24, pixelDepth: 24, orientation: { type: "landscape-primary", angle: 0, addEventListener() {} } },
-    scrollTo() {}, scrollBy() {}, scroll() {}, focus() {}, blur() {}, print() {}, stop() {}, close() {}, postMessage() {}, moveTo() {}, resizeTo() {},
+    scrollTo() {}, scrollBy() {}, scroll() {}, focus() {}, blur() {}, print() {}, stop() {}, close() {}, moveTo() {}, resizeTo() {},
+    postMessage(data, a, b) {
+      // to this window itself: a task, like a browser's
+      let transfer = b; if (a && typeof a === "object") transfer = a.transfer;
+      const ports = (transfer || []).filter((p) => p instanceof MessagePort);
+      let copy = data; try { copy = G.structuredClone ? G.structuredClone(data) : data; } catch (e) {}
+      G.setTimeout(() => dispatch(WIN, new G.MessageEvent("message", { data: copy, origin: N.origin(), source: G, ports })), 0);
+    },
     alert: (m) => N.log("alert", String(m)), confirm: (m) => { N.log("confirm", String(m)); return true; }, prompt: () => null,
     getComputedStyle: (el) => computedStyle(el),
     matchMedia: (q) => ({ matches: N.media(String(q)), media: q, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, onchange: null }),
@@ -1928,8 +2004,8 @@
     stream() { const b = this._b; return new G.ReadableStream({ start(c) { if (b.length) c.enqueue(b.slice()); c.close(); } }); }
   };
   G.File = class File extends G.Blob { constructor(parts, name, o) { super(parts, o); this.name = String(name); this.lastModified = (o && o.lastModified) || Date.now(); this.webkitRelativePath = ""; } };
-  G.Worker = class { constructor() {} postMessage() {} terminate() {} addEventListener() {} };
-  G.BroadcastChannel = class { postMessage() {} close() {} addEventListener() {} };
+  G.Worker = class { constructor() {} postMessage() {} terminate() {} addEventListener() {} removeEventListener() {} };
+  G.BroadcastChannel = class { postMessage() {} close() {} addEventListener() {} removeEventListener() {} };
   G.WebSocket = class { constructor() { G.setTimeout(() => this.onerror && this.onerror(new Event("error")), 0); } send() {} close() {} addEventListener() {} };
   G.indexedDB = undefined;
 })(globalThis);

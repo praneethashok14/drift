@@ -593,6 +593,31 @@ pub struct Page {
     pub fetcher: Option<Fetcher>,
     /// Background images already asked for in this load.
     bg_asked: HashSet<String>,
+    /// The page's iframes that are showing, each a page of its own.
+    pub frames: Vec<Frame>,
+    /// a frame got a message since the frames were last laid out
+    dirty_frames: bool,
+    /// messages for this page's scripts that came before they started
+    pending_js: Vec<crate::js::JsIn>,
+}
+
+/// Does a postMessage target origin ("*", "/" or an origin) let a window at `u` have it?
+fn origin_ok(target: &str, u: &Url) -> bool {
+    if target == "*" || target == "/" {
+        return true;
+    }
+    // "https://host:443" is "https://host"
+    let t = Url::parse(target).map(|t| crate::js::origin(&t)).unwrap_or_else(|| target.trim_end_matches('/').to_string());
+    t == crate::js::origin(u)
+}
+
+/// An iframe: its own page, shown in the box layout gave the iframe element.
+pub struct Frame {
+    pub node: NodeId,
+    pub src: String,
+    pub page: Page,
+    /// the frame's content box, in its parent's document coordinates
+    pub r: R,
 }
 
 static NEXT_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -638,7 +663,215 @@ impl Page {
             web_expect: false,
             fetcher: None,
             bg_asked: HashSet::new(),
+            frames: vec![],
+            dirty_frames: false,
+            pending_js: vec![],
         }
+    }
+
+    /// Hands a loader message to this page or to the frame (at any depth) it's
+    /// for. Gives it back when it's for neither.
+    pub fn route(&mut self, page: u64, load: u64, kind: LoadKind, vw: f32) -> Option<LoadKind> {
+        if self.id == page {
+            if self.load_id == load {
+                self.accept(kind, vw);
+            }
+            return None;
+        }
+        let mut kind = kind;
+        for i in 0..self.frames.len() {
+            let f = &mut self.frames[i];
+            let w = f.r.w;
+            match f.page.route(page, load, kind, w) {
+                None => {
+                    self.dirty_frames = true;
+                    self.drain_frame(i);
+                    return None;
+                }
+                Some(k) => kind = k,
+            }
+        }
+        Some(kind)
+    }
+
+    /// Hands a message to this page's scripts, or keeps it until they start.
+    fn send_js(&mut self, m: crate::js::JsIn) {
+        match &self.js {
+            Some(js) => {
+                let _ = js.tx.send(m);
+            }
+            None if self.loading && self.pending_js.len() < 200 => self.pending_js.push(m),
+            None => {}
+        }
+    }
+
+    /// Does what frame `i`'s scripts asked that its parent (this page) must see to.
+    fn drain_frame(&mut self, i: usize) {
+        use crate::js::{JsAction, JsIn};
+        let Some(f) = self.frames.get_mut(i) else { return };
+        let acts = std::mem::take(&mut f.page.js_actions);
+        let node = f.node;
+        for a in acts {
+            match a {
+                JsAction::Nav(u) => {
+                    if let Some(url) = self.url.resolve(&u) {
+                        self.frames[i].page.frame_navigate(url, "GET", None);
+                    }
+                }
+                JsAction::PostFrame { .. } => self.frames[i].page.frame_action(a),
+                JsAction::PostParent { data, origin, ports } => {
+                    if !origin_ok(&origin, &self.url) {
+                        continue;
+                    }
+                    let from = crate::js::origin(&self.frames[i].page.url);
+                    self.send_js(JsIn::Message { data, origin: from, source: node as i64, ports });
+                }
+                // up to the top page, which hands it to every frame
+                JsAction::PostPort { .. } => self.js_actions.push(a),
+                JsAction::Loaded => {
+                    self.js_event(node as i64, "load", "{}", false);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The frame messages this page's own scripts sent (see JsAction::PostFrame, PostPort).
+    pub fn frame_action(&mut self, a: crate::js::JsAction) {
+        use crate::js::{JsAction, JsIn};
+        match a {
+            JsAction::PostFrame { node, data, origin, ports } => {
+                let from = crate::js::origin(&self.url);
+                if let Some(f) = self.frames.iter_mut().find(|f| f.node == node) {
+                    if origin_ok(&origin, &f.page.url) {
+                        f.page.send_js(JsIn::Message { data, origin: from, source: -1, ports });
+                    }
+                }
+            }
+            JsAction::PostPort { id, side, data, ports } => {
+                let to = if side == "a" { "b" } else { "a" };
+                self.port_deliver(&id, to, &data, &ports);
+            }
+            _ => {}
+        }
+    }
+
+    /// Gives a port message to every page in this tree; the one holding that end takes it.
+    fn port_deliver(&mut self, id: &str, side: &str, data: &str, ports: &str) {
+        if self.js.is_some() || self.loading {
+            self.send_js(crate::js::JsIn::Port { id: id.into(), side: side.into(), data: data.into(), ports: ports.into() });
+        }
+        for f in &mut self.frames {
+            f.page.port_deliver(id, side, data, ports);
+        }
+    }
+
+    /// Loads `url` in this page where it is: a link followed inside an iframe.
+    pub fn frame_navigate(&mut self, url: Url, method: &str, body: Option<Vec<u8>>) {
+        let Some(fx) = &self.fetcher else { return };
+        let (tx, wake, jar) = (fx.tx.clone(), fx.wake.clone(), fx.jar.clone());
+        self.load_id += 1;
+        self.loading = true;
+        self.url = url.clone();
+        self.js = None;
+        self.frames.clear();
+        self.pending_js.clear();
+        self.reset_fetches();
+        let w = if self.layout_w > 0.0 { self.layout_w } else { 300.0 };
+        spawn_load(self.id, self.load_id, Source::Net { url, method: method.into(), body }, w, jar, tx, wake, false, true);
+    }
+
+    /// The frame under (x, y) (viewport coordinates), deepest first: the path of
+    /// frame indexes to it and the point in its own viewport.
+    pub fn frame_at(&self, x: f32, y: f32) -> Option<(Vec<usize>, f32, f32)> {
+        let (dx, dy) = self.to_doc(x, y);
+        for (i, f) in self.frames.iter().enumerate().rev() {
+            if f.r.contains(dx, dy) {
+                let (fx, fy) = (dx - f.r.x, dy - f.r.y);
+                if let Some((mut path, ix, iy)) = f.page.frame_at(fx, fy) {
+                    path.insert(0, i);
+                    return Some((path, ix, iy));
+                }
+                return Some((vec![i], fx, fy));
+            }
+        }
+        None
+    }
+
+    /// The frame a path from `frame_at` leads to (this page for an empty path).
+    pub fn frame_mut(&mut self, path: &[usize]) -> Option<&mut Page> {
+        match path.split_first() {
+            None => Some(self),
+            Some((&i, rest)) => self.frames.get_mut(i)?.page.frame_mut(rest),
+        }
+    }
+
+    /// Starts, keeps or drops frames to match the iframes layout placed, and lays
+    /// out the ones that are showing.
+    fn sync_frames(&mut self, fonts: &Fonts) {
+        let Some(l) = &self.layout else { return };
+        let Some(doc) = self.doc.clone() else { return };
+        let mut want: Vec<(NodeId, String, R)> = vec![];
+        for it in &l.out.items {
+            let Item::Image { r, src, .. } = it else { continue };
+            let Some(n) = src.strip_prefix(crate::engine::layout::FRAME_SRC).and_then(|n| n.parse::<NodeId>().ok()) else { continue };
+            // a hidden or tiny frame (trackers, ads) isn't worth a page
+            if r.w < 2.0 || r.h < 2.0 {
+                continue;
+            }
+            let Some(e) = doc.element(n) else { continue };
+            let src = match e.attr("srcdoc") {
+                Some(_) => "about:srcdoc".to_string(),
+                None => e.attr("src").and_then(|s| self.resolve(s)).map(|u| u.to_string()).unwrap_or_else(|| "about:blank".into()),
+            };
+            want.push((n, src, *r));
+        }
+        let mut old = std::mem::take(&mut self.frames);
+        for (n, src, r) in want {
+            if let Some(i) = old.iter().position(|f| f.node == n && f.src == src) {
+                let mut f = old.swap_remove(i);
+                if f.r != r {
+                    f.page.dirty = true;
+                }
+                f.r = r;
+                self.frames.push(f);
+                continue;
+            }
+            let url = Url::parse(&src).unwrap_or_else(|| self.url.clone());
+            let mut page = Page::new(url.clone());
+            crate::js::mark_framed(page.id);
+            page.load_id = 1;
+            page.loading = true;
+            let source = if src == "about:srcdoc" {
+                let html = doc.element(n).and_then(|e| e.attr("srcdoc")).unwrap_or("").to_string();
+                Some(Source::Html { url: self.url.clone(), html })
+            } else if url.scheme == "http" || url.scheme == "https" {
+                Some(Source::Net { url: url.clone(), method: "GET".into(), body: None })
+            } else {
+                None
+            };
+            if let (Some(source), Some(fx)) = (source, &self.fetcher) {
+                page.fetcher = Some(Fetcher { tx: fx.tx.clone(), wake: fx.wake.clone(), jar: fx.jar.clone() });
+                spawn_load(page.id, page.load_id, source, r.w, fx.jar.clone(), fx.tx.clone(), fx.wake.clone(), false, true);
+            } else {
+                page.loading = false;
+            }
+            self.frames.push(Frame { node: n, src, page, r });
+        }
+        self.layout_frames(fonts);
+    }
+
+    fn layout_frames(&mut self, fonts: &Fonts) {
+        if self.frames.is_empty() {
+            return;
+        }
+        // a frame's vh units are its own height: put the page's back after
+        let vh = style::view_h();
+        for f in &mut self.frames {
+            f.page.ensure_layout(f.r.w, f.r.h, fonts);
+        }
+        style::set_view_h(vh);
+        self.dirty_frames = false;
     }
 
     pub fn zoom(&self) -> f32 {
@@ -679,6 +912,9 @@ impl Page {
                 true
             }
             LoadKind::JsReady(h) => {
+                for m in self.pending_js.drain(..) {
+                    let _ = h.tx.send(m);
+                }
                 self.js = Some(h);
                 // scripts run here, so <noscript> fallbacks go away
                 self.restyle(vw);
@@ -850,6 +1086,7 @@ impl Page {
             self.restyle(lw);
         }
         if !self.dirty && (self.layout_w - lw).abs() < 0.5 && self.layout.is_some() {
+            self.layout_frames(fonts);
             return;
         }
         if (self.styled_w - lw).abs() > 1.0 && self.css.iter().any(|c| c.contains("@media")) && !self.boost.reader {
@@ -896,6 +1133,7 @@ impl Page {
         self.layout = Some(res);
         self.layout_w = lw;
         self.dirty = false;
+        self.sync_frames(fonts);
         if let Some(f) = self.pending_fragment.take() {
             self.scroll_to_fragment(&f);
         }
@@ -962,7 +1200,8 @@ impl Page {
         cv.scale = base_scale * zoom;
         let scroll = self.scroll / zoom;
         let vh = view_h / zoom;
-        cv.dy = -scroll;
+        let base_dy = cv.dy;
+        cv.dy = base_dy - scroll;
         let boost = self.boost.clone();
         let col = |c: Color| boost.color(c);
         let base_clip = cv.clip;
@@ -1018,6 +1257,12 @@ impl Page {
                     }
                     if *strike {
                         cv.fill_rect(*x, y - size * 0.3, w, (size / 14.0).max(1.0), c);
+                    }
+                }
+                Item::Image { src, .. } if src.starts_with(crate::engine::layout::FRAME_SRC) => {
+                    let n = src[crate::engine::layout::FRAME_SRC.len()..].parse::<NodeId>().ok();
+                    if let Some(f) = self.frames.iter().find(|f| Some(f.node) == n) {
+                        self.paint_frame(cv, f);
                     }
                 }
                 Item::Image { r, src, fit, .. } => {
@@ -1160,8 +1405,24 @@ impl Page {
                 }
             }
         }
-        cv.dy = 0.0;
+        cv.dy = base_dy;
         cv.scale = base_scale;
+    }
+
+    /// Draws a frame's page into its box (r, in this page's coordinates).
+    fn paint_frame(&self, cv: &mut Canvas, f: &Frame) {
+        let saved = (cv.dx, cv.dy, cv.clip);
+        let r = f.r;
+        let col = self.boost.color(f.page.bg());
+        cv.fill_rect(r.x, r.y, r.w, r.h, col);
+        cv.dx = saved.0 + r.x;
+        cv.dy = saved.1 + r.y;
+        // the frame's own coordinates from here: its box, scrolled
+        cv.clip = Some((0.0, f.page.scroll, r.w, r.h));
+        f.page.paint_inner(cv, r.h, None);
+        cv.dx = saved.0;
+        cv.dy = saved.1;
+        cv.clip = saved.2;
     }
 
     fn to_doc(&self, x: f32, y: f32) -> (f32, f32) {

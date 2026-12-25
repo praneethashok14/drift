@@ -769,6 +769,8 @@ pub struct Browser {
     /// The drift://fishing URL whose ?from=&err= context the game holds.
     pub fish_url: String,
     pub fish_grab: bool,
+    /// While a click inside an iframe is handled: the frame it's in (see Page::frame_at).
+    pub frame_path: Vec<usize>,
     pub fish_keys: Vec<K>,
     pub setup_done: bool,
     pub history: Vec<HistS>,
@@ -926,6 +928,7 @@ impl Browser {
             fish_at: None,
             fish_url: String::new(),
             fish_grab: false,
+            frame_path: vec![],
             fish_keys: vec![],
             setup_done: true,
             history: vec![],
@@ -1838,6 +1841,13 @@ impl Browser {
                 continue;
             }
             let _ = &mut handled;
+            // a frame's message: the page that holds the frame takes it
+            let mut msg = msg;
+            if let Some(kind) = self.route_to_frame(msg.page, msg.load, msg.kind, vw) {
+                msg.kind = kind;
+            } else {
+                continue;
+            }
             let ids: Vec<TabId> = self.all_tab_ids();
             for id in ids {
                 let Some(t) = self.tab_mut(id) else { continue };
@@ -1894,6 +1904,30 @@ impl Browser {
             self.run_js_actions();
         }
         changed
+    }
+
+    /// Gives a loader message to the frame it's for, in any open page; hands it
+    /// back when no frame wants it.
+    fn route_to_frame(&mut self, pid: u64, load: u64, kind: LoadKind, vw: f32) -> Option<LoadKind> {
+        let mut kind = kind;
+        if let Some(pk) = &mut self.peek {
+            if pk.page.id != pid && !pk.page.frames.is_empty() {
+                kind = pk.page.route(pid, load, kind, vw)?;
+            }
+        }
+        for l in self.little.iter_mut() {
+            if l.page.id != pid && !l.page.frames.is_empty() {
+                let w = l.w;
+                kind = l.page.route(pid, load, kind, w)?;
+            }
+        }
+        for id in self.all_tab_ids() {
+            let Some(p) = self.tab_mut(id).and_then(|t| t.page.as_mut()) else { continue };
+            if p.id != pid && !p.frames.is_empty() {
+                kind = p.route(pid, load, kind, vw)?;
+            }
+        }
+        Some(kind)
     }
 
     pub fn all_tab_ids(&self) -> Vec<TabId> {

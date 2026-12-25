@@ -598,6 +598,8 @@ pub struct Style {
     /// clear: 0 none, 1 left, 2 right, 3 both
     pub clear: u8,
     pub vertical_middle: bool,
+    /// vertical-align: 0 baseline, 1 middle, 2 top, 3 bottom, 4 text-top, 5 text-bottom
+    pub valign: u8,
     pub collapse: bool,
     pub decoration_inherited: (bool, bool, Color),
 }
@@ -678,6 +680,7 @@ impl Default for Style {
             clear: 0,
             overflow_hidden: false,
             vertical_middle: false,
+            valign: 0,
             collapse: false,
             decoration_inherited: (false, false, Color::BLACK),
         }
@@ -800,7 +803,10 @@ fn copy_prop(name: &str, st: &mut Style, src: &Style) {
         "transform" | "translate" => st.translate = src.translate,
         "overflow" | "overflow-x" | "overflow-y" => { st.overflow_hidden = src.overflow_hidden; st.new_bfc = src.new_bfc; }
         "clear" => st.clear = src.clear,
-        "vertical-align" => st.vertical_middle = src.vertical_middle,
+        "vertical-align" => {
+            st.vertical_middle = src.vertical_middle;
+            st.valign = src.valign;
+        }
         n if n.starts_with("margin-") => { if let Some(i) = side(n) { st.margin[i] = src.margin[i]; } }
         n if n.starts_with("padding-") => { if let Some(i) = side(n) { st.padding[i] = src.padding[i]; } }
         n if n.starts_with("border-") && n.ends_with("-width") => { if let Some(i) = side(n.trim_end_matches("-width")) { st.border_w[i] = src.border_w[i]; } }
@@ -815,11 +821,14 @@ html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, pre, blockqu
 section, article, aside, main, figure, figcaption, address, hr, fieldset, legend, details, summary, center,
 dialog, menu, hgroup, search, picture { display: block }
 li { display: list-item }
-head, script, style, title, meta, link, template, base, noscript[hidden], [hidden], datalist, iframe, video, audio, canvas, object, embed, dialog, map, area, param, source, track { display: none }
+iframe { display: inline-block; border: 2px inset #767676 }
+iframe[frameborder="0"], iframe[frameborder=no] { border: 0 }
+head, script, style, title, meta, link, template, base, noscript[hidden], [hidden], datalist, video, audio, canvas, object, embed, dialog, map, area, param, source, track { display: none }
 table { display: table; border-collapse: separate }
-thead, tbody, tfoot { display: table-row-group }
-tr { display: table-row }
-td, th { display: table-cell; padding: 2px 4px; vertical-align: middle }
+thead, tbody, tfoot { display: table-row-group; vertical-align: middle }
+tr { display: table-row; vertical-align: inherit }
+table { vertical-align: middle }
+td, th { display: table-cell; padding: 2px 4px; vertical-align: inherit }
 th { font-weight: bold; text-align: center }
 caption { display: block; text-align: center }
 body { margin: 8px; line-height: 1.4 }
@@ -857,6 +866,7 @@ input, button, select, textarea { display: inline-block; font-size: 13.3px; bord
 button { background-color: #e9e9ed; cursor: pointer }
 input[type=hidden] { display: none }
 input[type=submit], input[type=button], input[type=reset] { background-color: #e9e9ed; cursor: pointer }
+button, input[type=submit], input[type=button], input[type=reset], input[type=image] { box-sizing: border-box }
 textarea { font-family: monospace }
 select { background-color: #e9e9ed }
 option, optgroup { display: none }
@@ -2068,7 +2078,10 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
             st.new_bfc = !lv.split_whitespace().all(|v| v == "visible" || v == "clip");
         }
         "clear" => st.clear = match lv.as_str() { "left" | "inline-start" => 1, "right" | "inline-end" => 2, "both" | "all" => 3, _ => 0 },
-        "vertical-align" => st.vertical_middle = lv == "middle",
+        "vertical-align" => {
+            st.vertical_middle = lv == "middle";
+            st.valign = match lv.as_str() { "middle" => 1, "top" => 2, "bottom" => 3, "text-top" => 4, "text-bottom" => 5, _ => 0 };
+        }
         "border-collapse" => st.collapse = lv == "collapse",
         _ => {}
     }
@@ -2556,9 +2569,8 @@ fn style_one(
     }
     matched.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
     let mut st = Style::inherit_from(pst);
-    if !generated {
-        // presentational attributes
-        presentational(e, &mut st);
+    if !generated && e.tag == "font" {
+        presentational_font(e, &mut st);
     }
     // custom properties first
     let mut vars: Option<HashMap<String, String>> = None;
@@ -2580,10 +2592,20 @@ fn style_one(
             apply(&mut st, &m.4.name, &m.4.value, &cx);
         }
     }
+    // presentational attributes (align, bgcolor, width...) come between the
+    // browser's own sheet and the page's
+    let mut hinted = generated;
     for m in &matched {
+        if !hinted && m.0 >= 1 {
+            presentational(e, &mut st);
+            hinted = true;
+        }
         if !m.4.name.starts_with("--") && m.4.name != "font-size" {
             apply(&mut st, &m.4.name, &m.4.value, &cx);
         }
+    }
+    if !hinted {
+        presentational(e, &mut st);
     }
     if pst.display == Display::None {
         st.display = Display::None;
@@ -2591,20 +2613,22 @@ fn style_one(
     (st, pe_mask)
 }
 
+/// <font color size face>: before any rule, so that em sizes inside see the size.
+fn presentational_font(e: &Element, st: &mut Style) {
+    if let Some(c) = e.attr("color").and_then(|c| parse_color(c, st.color)) {
+        st.color = c;
+    }
+    if let Some(sz) = e.attr("size").and_then(|s| s.trim().parse::<i32>().ok()) {
+        st.font_size = [10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0][(sz.clamp(1, 7) - 1) as usize];
+    }
+    if let Some(f) = e.attr("face").and_then(parse_family) {
+        st.family = f;
+    }
+}
+
 fn presentational(e: &Element, st: &mut Style) {
     if let Some(c) = e.attr("bgcolor").and_then(|c| parse_color(c, st.color)) {
         st.background = c;
-    }
-    if e.tag == "font" {
-        if let Some(c) = e.attr("color").and_then(|c| parse_color(c, st.color)) {
-            st.color = c;
-        }
-        if let Some(sz) = e.attr("size").and_then(|s| s.trim().parse::<i32>().ok()) {
-            st.font_size = [10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0][(sz.clamp(1, 7) - 1) as usize];
-        }
-        if let Some(f) = e.attr("face").and_then(parse_family) {
-            st.family = f;
-        }
     }
     if let Some(a) = e.attr("align") {
         match a.to_ascii_lowercase().as_str() {
@@ -2622,6 +2646,15 @@ fn presentational(e: &Element, st: &mut Style) {
                     if is_w { st.width = l } else { st.height = l }
                 }
             }
+        }
+    }
+    if matches!(e.tag.as_str(), "td" | "th" | "tr" | "tbody" | "thead" | "tfoot") {
+        if matches!(e.tag.as_str(), "td" | "th") && e.attr("nowrap").is_some() {
+            st.white_space = WhiteSpace::NoWrap;
+        }
+        if let Some(v) = e.attr("valign") {
+            st.valign = match v.to_ascii_lowercase().as_str() { "top" => 2, "bottom" => 3, "middle" | "center" => 1, _ => 0 };
+            st.vertical_middle = st.valign == 1;
         }
     }
     if e.tag == "table" {

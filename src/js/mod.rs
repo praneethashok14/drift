@@ -60,6 +60,11 @@ pub enum JsIn {
     Resolve { id: u32, value: String },
     /// A stylesheet fetched on a worker (None: it failed).
     Css { url: String, text: Option<String> },
+    /// A postMessage from another frame: `data` and `ports` are JSON, `source` is
+    /// -1 for the parent window, else the node of the iframe it came from.
+    Message { data: String, origin: String, source: i64, ports: String },
+    /// A message for the `side` end of the port pair `id`, if it's held here.
+    Port { id: String, side: String, data: String, ports: String },
 }
 
 /// Things scripts ask the browser to do.
@@ -83,6 +88,29 @@ pub enum JsAction {
     Fullscreen(bool),
     /// window.open; `gesture` = during a click/keypress.
     Popup { url: String, gesture: bool },
+    /// postMessage to the window of the iframe at `node`.
+    PostFrame { node: NodeId, data: String, origin: String, ports: String },
+    /// postMessage from a frame to the page around it.
+    PostParent { data: String, origin: String, ports: String },
+    /// A message on a port whose other end (the side that isn't `side`) is in another frame.
+    PostPort { id: String, side: String, data: String, ports: String },
+    /// The page's load event has run (an iframe's parent then gets its own).
+    Loaded,
+}
+
+/// Pages shown in an iframe: their scripts see `window.parent` as another window.
+static FRAMED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
+pub fn mark_framed(page: u64) {
+    FRAMED.lock().unwrap().get_or_insert_with(HashSet::new).insert(page);
+}
+
+fn is_framed(page: u64) -> bool {
+    FRAMED.lock().unwrap().as_ref().is_some_and(|s| s.contains(&page))
+}
+
+thread_local! {
+    static THIS_PAGE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl JsHandle {
@@ -859,6 +887,30 @@ native!(n_zip, |a, ctx| {
         Err(_) => JsValue::null(),
     })
 });
+native!(n_framed, |_a, _ctx| { Ok(JsValue::from(is_framed(THIS_PAGE.with(|p| p.get())))) });
+native!(n_port_id, |_a, _ctx| {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(jstr(&format!("p{}.{n}", std::process::id())))
+});
+native!(n_post_frame, |a, ctx| {
+    let node = a.first().and_then(|v| v.as_number()).unwrap_or(-1.0);
+    let (data, origin, ports) = (s(a, 1, ctx)?, s(a, 2, ctx)?, s(a, 3, ctx)?);
+    if node >= 0.0 {
+        with(|st| st.actions.push(JsAction::PostFrame { node: node as NodeId, data, origin, ports }));
+    }
+    Ok(JsValue::undefined())
+});
+native!(n_post_parent, |a, ctx| {
+    let (data, origin, ports) = (s(a, 0, ctx)?, s(a, 1, ctx)?, s(a, 2, ctx)?);
+    with(|st| st.actions.push(JsAction::PostParent { data, origin, ports }));
+    Ok(JsValue::undefined())
+});
+native!(n_post_port, |a, ctx| {
+    let (id, side, data, ports) = (s(a, 0, ctx)?, s(a, 1, ctx)?, s(a, 2, ctx)?, s(a, 3, ctx)?);
+    with(|st| st.actions.push(JsAction::PostPort { id, side, data, ports }));
+    Ok(JsValue::undefined())
+});
 native!(n_take_reply, |_a, _ctx| {
     Ok(jstr(&with(|st| st.reply.take()).unwrap_or_else(|| "null".into())))
 });
@@ -877,7 +929,7 @@ native!(n_b64, |a, ctx| {
     Ok(jstr(&if enc { b64_encode(&t.chars().map(|c| c as u32 as u8).collect::<Vec<u8>>()) } else { b64_decode(&t).into_iter().map(|b| b as char).collect() }))
 });
 
-fn origin(u: &Url) -> String {
+pub fn origin(u: &Url) -> String {
     if u.host.is_empty() {
         return "null".into();
     }
@@ -948,7 +1000,7 @@ fn install(ctx: &mut Context) {
         ("setUrl", n_set_url, 1), ("histGo", n_hist_go, 1), ("ua", n_ua, 0), ("platform", n_platform, 0), ("clip", n_clip, 1),
         ("perm", n_perm, 1), ("permAsk", n_perm_ask, 2), ("policy", n_policy, 1), ("policyList", n_policy_list, 0), ("secure", n_secure, 0),
         ("gesture", n_gesture, 0), ("lna", n_lna, 1), ("notify", n_notify, 2), ("clipRead", n_clip_read, 1), ("fullscreen", n_fullscreen, 1),
-        ("store", n_store, 4), ("storeKeys", n_store_keys, 1), ("fetch", n_fetch, 4), ("fetchAsync", n_fetch_async, 5), ("takeReply", n_take_reply, 0), ("zip", n_zip, 3), ("parseUrl", n_parse_url, 2), ("debug", n_debug, 0), ("bt", n_bt, 0), ("moduleInline", n_module_inline, 2), ("cssState", n_css_state, 1), ("setCurrentScript", n_set_current_script, 1), ("tz", n_tz, 0), ("validSelector", n_valid_selector, 1), ("b64", n_b64, 2),
+        ("store", n_store, 4), ("storeKeys", n_store_keys, 1), ("fetch", n_fetch, 4), ("fetchAsync", n_fetch_async, 5), ("takeReply", n_take_reply, 0), ("framed", n_framed, 0), ("portId", n_port_id, 0), ("postFrame", n_post_frame, 4), ("postParent", n_post_parent, 3), ("postPort", n_post_port, 4), ("zip", n_zip, 3), ("parseUrl", n_parse_url, 2), ("debug", n_debug, 0), ("bt", n_bt, 0), ("moduleInline", n_module_inline, 2), ("cssState", n_css_state, 1), ("setCurrentScript", n_set_current_script, 1), ("tz", n_tz, 0), ("validSelector", n_valid_selector, 1), ("b64", n_b64, 2),
     ];
     let mut init = ObjectInitializer::new(ctx);
     for (name, f, len) in fns {
@@ -1132,6 +1184,7 @@ pub fn spawn(page: u64, load: u64, url: Url, doc: Document, css: Vec<(String, St
     };
     send(LoadKind::JsReady(handle));
     let _ = std::thread::Builder::new().name("drift-js".into()).stack_size(64 << 20).spawn(move || {
+        THIS_PAGE.with(|p| p.set(page));
         let local_path = crate::state::data_dir().join("storage").join(format!("{}.json", url.host.replace(':', "_")));
         let local: HashMap<String, String> = std::fs::read_to_string(&local_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let seen_imgs: HashSet<String> = doc.find_all("img").iter().filter_map(|&i| doc.element(i).and_then(|e| e.attr("src")).map(|s| s.to_string())).collect();
@@ -1260,6 +1313,7 @@ pub fn spawn(page: u64, load: u64, url: Url, doc: Document, css: Vec<(String, St
         run(&mut ctx, "__drift_dispatch(0,'readystatechange',{});__drift_dispatch(0,'DOMContentLoaded',{bubbles:true})");
         with(|st| st.ready = "complete");
         run(&mut ctx, "__drift_dispatch(0,'readystatechange',{});__drift_dispatch(-1,'load',{});__drift_dispatch(-1,'pageshow',{})");
+        with(|st| st.actions.push(JsAction::Loaded));
         flush(&send, page, load, &tx, &wake);
         event_loop(&mut ctx, in_rx, &send, page, load, &tx, &wake);
     });
@@ -1339,6 +1393,22 @@ fn event_loop(ctx: &mut Context, rx: Receiver<JsIn>, send: &impl Fn(LoadKind), p
                 // source code makes the parser chew through it as a literal
                 with(|st| st.reply = Some(value));
                 run(ctx, &format!("__drift_resolve({id}, JSON.parse(__n.takeReply()))"));
+                flush(send, page, load, tx, wake);
+                last_flush = Instant::now();
+                continue;
+            }
+            Ok(JsIn::Message { data, origin, source, ports }) => {
+                with(|st| st.reply = Some(data));
+                let q = |v: &str| serde_json::Value::String(v.to_string()).to_string();
+                run(ctx, &format!("__drift_message(__n.takeReply(), {}, {source}, {})", q(&origin), q(&ports)));
+                flush(send, page, load, tx, wake);
+                last_flush = Instant::now();
+                continue;
+            }
+            Ok(JsIn::Port { id, side, data, ports }) => {
+                with(|st| st.reply = Some(data));
+                let q = |v: &str| serde_json::Value::String(v.to_string()).to_string();
+                run(ctx, &format!("__drift_port({}, {}, __n.takeReply(), {})", q(&id), q(&side), q(&ports)));
                 flush(send, page, load, tx, wake);
                 last_flush = Instant::now();
                 continue;
