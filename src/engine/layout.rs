@@ -1007,8 +1007,11 @@ impl<'a> Layout<'a> {
                     return;
                 }
                 // plain inline element
-                let pl = len_px(st.padding[3], avail) + st.border_w[3] + len_px(st.margin[3], avail);
-                let pr = len_px(st.padding[1], avail) + st.border_w[1] + len_px(st.margin[1], avail);
+                // margins sit outside the background; padding and border inside it
+                let pl = len_px(st.padding[3], avail) + st.border_w[3];
+                let pr = len_px(st.padding[1], avail) + st.border_w[1];
+                let (ml, mr) = (len_px(st.margin[3], avail), len_px(st.margin[1], avail));
+                let outer = boxes.clone();
                 let decorated = !st.background.is_transparent() || st.border_w.iter().any(|&b| b > 0.0);
                 let boxes = if decorated {
                     let font = pick_font(st.family, st.font_weight, st.italic);
@@ -1028,6 +1031,9 @@ impl<'a> Layout<'a> {
                 } else {
                     boxes
                 };
+                if ml != 0.0 {
+                    items.push(II::Edge { w: ml, boxes: outer.clone() });
+                }
                 if pl > 0.0 {
                     items.push(II::Edge { w: pl, boxes: boxes.clone() });
                 }
@@ -1037,6 +1043,9 @@ impl<'a> Layout<'a> {
                 }
                 if pr > 0.0 {
                     items.push(II::Edge { w: pr, boxes });
+                }
+                if mr != 0.0 {
+                    items.push(II::Edge { w: mr, boxes: outer });
                 }
             }
             _ => {}
