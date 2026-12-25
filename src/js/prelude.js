@@ -1279,14 +1279,32 @@
     [Symbol.iterator]() { return this.m.entries(); }
   }
   class Response {
-    constructor(body, init) { init = init || {}; this._t = body == null ? "" : String(body); this.status = init.status ?? 200; this.ok = this.status >= 200 && this.status < 300; this.statusText = init.statusText || ""; this.headers = new Headers(init.headers); this.url = init.url || ""; this.redirected = false; this.type = "basic"; this.bodyUsed = false; }
-    text() { return Promise.resolve(this._t); }
-    json() { return new Promise((res, rej) => { try { res(JSON.parse(this._t)); } catch (e) { rej(e); } }); }
+    constructor(body, init) { init = init || {}; this._s = isStream(body) ? body : null; this._t = body == null || this._s ? "" : typeof body === "string" ? body : body instanceof ArrayBuffer || ArrayBuffer.isView(body) || body._b instanceof Uint8Array ? new G.TextDecoder().decode(toBytes(body)) : String(body); this.status = init.status ?? 200; this.ok = this.status >= 200 && this.status < 300; this.statusText = init.statusText || ""; this.headers = new Headers(init.headers); this.url = init.url || ""; this.redirected = false; this.type = "basic"; this.bodyUsed = false; }
+    _ready() { if (!this._s) return Promise.resolve(this._t); const s = this._s; this._s = null; return readAll(s).then((b) => (this._t = new G.TextDecoder().decode(b))); }
+    get body() { if (this._s) return this._s; const t = this._t; return new G.ReadableStream({ start(c) { if (t) c.enqueue(new G.TextEncoder().encode(t)); c.close(); } }); }
+    text() { return this._ready(); }
+    json() { return this._ready().then((t) => JSON.parse(t)); }
     blob() { return Promise.resolve({ size: this._t.length, type: this.headers.get("content-type") || "", text: () => Promise.resolve(this._t) }); }
     arrayBuffer() { return Promise.resolve(new TextEncoder().encode(this._t).buffer); }
     clone() { return new Response(this._t, { status: this.status, headers: this.headers, url: this.url }); }
   }
-  class Request { constructor(u, o) { this.url = typeof u === "string" ? u : u.url; Object.assign(this, o || {}); this.headers = new Headers(o && o.headers); this.method = (o && o.method) || "GET"; } }
+  class Request {
+    constructor(u, o) {
+      o = o || {};
+      const src = u instanceof Request ? u : null;
+      this.url = src ? src.url : N.resolve(String(u instanceof URL ? u.href : u));
+      this.method = String(o.method || (src && src.method) || "GET").toUpperCase();
+      this.headers = new Headers(o.headers || (src && src.headers));
+      this.body = o.body !== undefined ? o.body : src ? src.body : null;
+      for (const k of ["credentials", "mode", "cache", "redirect", "referrer", "referrerPolicy", "integrity", "keepalive", "signal", "priority", "duplex"]) this[k] = o[k] !== undefined ? o[k] : src ? src[k] : undefined;
+      this.bodyUsed = false;
+    }
+    clone() { return new Request(this); }
+    arrayBuffer() { return bodyBytes(this.body).then((b) => b.slice().buffer); }
+    text() { return bodyBytes(this.body).then((b) => new G.TextDecoder().decode(b)); }
+    json() { return this.text().then(JSON.parse); }
+    blob() { return bodyBytes(this.body).then((b) => new G.Blob([b], { type: this.headers.get("content-type") || "" })); }
+  }
   // any HeadersInit (Headers, [[k, v]], {k: v}) as a plain object
   function headerObject(h) {
     const o = {};
@@ -1297,7 +1315,22 @@
     else for (const k of Object.keys(h)) o[k.toLowerCase()] = String(h[k]);
     return o;
   }
-  const bodyText = (body) => body == null ? "" : typeof body === "string" ? body : body instanceof URLSearchParams ? body.toString() : typeof FormData !== "undefined" && body instanceof FormData ? new URLSearchParams([...body.entries()].map(([k, v]) => [k, String(v)])).toString() : body instanceof ArrayBuffer || ArrayBuffer.isView(body) ? new TextDecoder().decode(body) : typeof body === "object" && typeof body.text === "function" && body._t !== undefined ? body._t : String(body);
+  // ---- bytes: what Blob, streams and request bodies carry ----
+  const toBytes = (v) => v == null ? new Uint8Array(0)
+    : typeof v === "string" ? new G.TextEncoder().encode(v)
+    : v instanceof ArrayBuffer ? new Uint8Array(v)
+    : ArrayBuffer.isView(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength)
+    : v._b instanceof Uint8Array ? v._b
+    : new G.TextEncoder().encode(String(v));
+  const concatBytes = (list) => { let n = 0; for (const c of list) n += c.length; const o = new Uint8Array(n); let i = 0; for (const c of list) { o.set(c, i); i += c.length; } return o; };
+  const bytesB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return N.b64(s, true); };
+  const b64Bytes = (b) => { const s = N.b64(b, false); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; };
+  const readAll = async (st) => { const r = st.getReader(); const parts = []; for (;;) { const { value, done } = await r.read(); if (done) break; parts.push(toBytes(value)); } return concatBytes(parts); };
+  const isStream = (b) => b != null && typeof b === "object" && typeof b.getReader === "function";
+  const bodyBytes = (b) => isStream(b) ? readAll(b) : Promise.resolve(toBytes(b));
+  // bytes travel to Drift as base64 behind a marker, so gzip and protobuf bodies arrive intact
+  const binBody = (b) => "\u0000b64:" + bytesB64(toBytes(b));
+  const bodyText = (body) => body == null ? "" : typeof body === "string" ? body : body instanceof URLSearchParams ? body.toString() : typeof FormData !== "undefined" && body instanceof FormData ? new URLSearchParams([...body.entries()].map(([k, v]) => [k, String(v)])).toString() : body instanceof ArrayBuffer || ArrayBuffer.isView(body) || body._b instanceof Uint8Array ? binBody(body) : typeof body === "object" && typeof body.text === "function" && body._t !== undefined ? body._t : String(body);
   const unpack = (r) => { let hs = {}; try { hs = JSON.parse(r[4] || "{}"); } catch (e) {} return { status: r[0], text: r[1], url: r[2], ct: r[3], headers: hs, reason: r[5] || "" }; };
   // blocking (sync XHR only)
   function doFetch(method, url, body, headers) {
@@ -1317,9 +1350,11 @@
     const signal = opts.signal || (input && input.signal);
     if (signal && signal.aborted) return Promise.reject(signal.reason);
     const gate = N.lna(String(url)) === "prompt" ? askPerm("local-network-access") : Promise.resolve("granted");
-    return gate.then(() => new Promise((resolve, reject) => {
+    const body0 = opts.body !== undefined ? opts.body : input && input.body;
+    const ready = isStream(body0) ? readAll(body0) : Promise.resolve(body0);
+    return Promise.all([gate, ready]).then(([, body]) => new Promise((resolve, reject) => {
       if (signal) signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-      fetchAsync(method, url, opts.body !== undefined ? opts.body : input && input.body, hdrs).then((r) => {
+      fetchAsync(method, url, body, hdrs).then((r) => {
         if (signal && signal.aborted) return;
         if (r.status === 0) return reject(new TypeError("Failed to fetch"));
         const res = new Response(r.text, { status: r.status, statusText: r.reason, headers: r.headers });
@@ -1783,14 +1818,47 @@
     Object.assign(G.EventSource, { CONNECTING: 0, OPEN: 1, CLOSED: 2 });
     // streams: enough for feature checks and simple enqueue/read use
     G.ReadableStream = class ReadableStream {
-      constructor(src) { this._q = []; this._done = false; this._wait = null; const c = { enqueue: (v) => { this._q.push(v); this._wake(); }, close: () => { this._done = true; this._wake(); }, error: (e) => { this._err = e; this._wake(); }, desiredSize: 1 }; this.locked = false; if (src && src.start) Promise.resolve().then(() => src.start(c)); this._pull = src && src.pull ? () => src.pull(c) : null; }
+      constructor(src) { this._q = []; this._done = false; this._wait = null; const c = this._c = { enqueue: (v) => { this._q.push(v); this._wake(); }, close: () => { this._done = true; this._wake(); }, error: (e) => { this._err = e; this._wake(); }, desiredSize: 1 }; this.locked = false; if (src && src.start) Promise.resolve().then(() => src.start(c)); this._pull = src && src.pull ? () => src.pull(c) : null; }
       _wake() { if (this._wait) { const w = this._wait; this._wait = null; w(); } }
       getReader() { this.locked = true; const st = this; return { read() { return new Promise(function go(res, rej) { if (st._err) return rej(st._err); if (st._q.length) return res({ value: st._q.shift(), done: false }); if (st._done) return res({ value: undefined, done: true }); st._wait = () => go(res, rej); if (st._pull) st._pull(); }); }, releaseLock() { st.locked = false; }, cancel() { st._done = true; return Promise.resolve(); }, closed: Promise.resolve() }; }
       cancel() { this._done = true; return Promise.resolve(); }
+      pipeThrough(t, o) { this.pipeTo(t.writable, o).catch(() => {}); return t.readable; }
+      async pipeTo(ws, o) { const r = this.getReader(); const w = ws.getWriter(); for (;;) { const { value, done } = await r.read(); if (done) break; await w.write(value); } if (!(o && o.preventClose)) await w.close(); }
+      tee() { const a = new G.ReadableStream(), b = new G.ReadableStream(); (async () => { const r = this.getReader(); for (;;) { const { value, done } = await r.read(); if (done) break; a._c.enqueue(value); b._c.enqueue(value); } a._c.close(); b._c.close(); })(); return [a, b]; }
       async *[Symbol.asyncIterator]() { const r = this.getReader(); for (;;) { const { value, done } = await r.read(); if (done) return; yield value; } }
     };
     G.WritableStream = class WritableStream { constructor(sink) { this._s = sink || {}; this.locked = false; } getWriter() { const s = this._s; return { write: (c) => Promise.resolve(s.write && s.write(c)), close: () => Promise.resolve(s.close && s.close()), abort: () => Promise.resolve(), releaseLock() {}, ready: Promise.resolve(), closed: Promise.resolve() }; } };
-    G.TransformStream = class TransformStream { constructor() { this.readable = new G.ReadableStream(); this.writable = new G.WritableStream(); } };
+    G.TransformStream = class TransformStream {
+      constructor(tr) {
+        tr = tr || {};
+        this.readable = new G.ReadableStream();
+        const c = this.readable._c;
+        const ctl = { enqueue: (v) => c.enqueue(v), terminate: () => c.close(), error: (e) => c.error(e), desiredSize: 1 };
+        if (tr.start) tr.start(ctl);
+        this.writable = new G.WritableStream({
+          write: (chunk) => (tr.transform ? tr.transform(chunk, ctl) : ctl.enqueue(chunk)),
+          close: () => Promise.resolve(tr.flush && tr.flush(ctl)).then(() => c.close(), (e) => c.error(e)),
+          abort: (e) => c.error(e),
+        });
+      }
+    };
+    // gzip / deflate, done by Drift in one go when the stream closes
+    const zipStream = (fmt, compress) => {
+      const parts = [];
+      return new G.TransformStream({
+        transform(ch) { parts.push(toBytes(ch).slice()); },
+        flush(ctl) { const r = N.zip(bytesB64(concatBytes(parts)), fmt, compress); if (r == null) throw new TypeError("The compressed data was not valid " + fmt); ctl.enqueue(b64Bytes(r)); },
+      });
+    };
+    const zipClass = (name, compress) => class {
+      constructor(f) {
+        f = String(f);
+        if (!["gzip", "deflate", "deflate-raw"].includes(f)) throw new TypeError("Failed to construct '" + name + "': Unsupported compression format: '" + f + "'");
+        const t = zipStream(f, compress); this.readable = t.readable; this.writable = t.writable;
+      }
+    };
+    G.CompressionStream = zipClass("CompressionStream", true);
+    G.DecompressionStream = zipClass("DecompressionStream", false);
     G.Crypto = function Crypto() { throw new TypeError("Illegal constructor"); };
     Object.setPrototypeOf(G.crypto, G.Crypto.prototype);
   }
@@ -1845,7 +1913,20 @@
   if (!("adoptedStyleSheets" in G.document)) G.document.adoptedStyleSheets = [];
   G.reportError = (e) => { console.error(String(e) + (e && e.stack ? "\n" + e.stack : "")); try { G.dispatchEvent({ type: "error", error: e, message: String(e && e.message || e) }); } catch (_) {} };
   G.AbortController = class { constructor() { this.signal = new AbortSignal(); } abort(reason) { this.signal.__abort(reason); } };
-  G.Blob = class { constructor(parts, o) { this._t = (parts || []).join(""); this.size = this._t.length; this.type = (o && o.type) || ""; } text() { return Promise.resolve(this._t); } };
+  G.Blob = class Blob {
+    constructor(parts, o) { this._b = concatBytes([...(parts || [])].map(toBytes)); this.size = this._b.length; this.type = String((o && o.type) || "").toLowerCase(); }
+    get _t() { return new G.TextDecoder().decode(this._b); }
+    text() { return Promise.resolve(this._t); }
+    arrayBuffer() { return Promise.resolve(this._b.slice().buffer); }
+    bytes() { return Promise.resolve(this._b.slice()); }
+    slice(a, b, type) {
+      const n = this.size;
+      a = a == null ? 0 : a < 0 ? Math.max(n + a, 0) : Math.min(a, n);
+      b = b == null ? n : b < 0 ? Math.max(n + b, 0) : Math.min(b, n);
+      return new G.Blob([this._b.slice(a, Math.max(a, b))], { type: type || "" });
+    }
+    stream() { const b = this._b; return new G.ReadableStream({ start(c) { if (b.length) c.enqueue(b.slice()); c.close(); } }); }
+  };
   G.File = class File extends G.Blob { constructor(parts, name, o) { super(parts, o); this.name = String(name); this.lastModified = (o && o.lastModified) || Date.now(); this.webkitRelativePath = ""; } };
   G.Worker = class { constructor() {} postMessage() {} terminate() {} addEventListener() {} };
   G.BroadcastChannel = class { postMessage() {} close() {} addEventListener() {} };

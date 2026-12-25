@@ -772,11 +772,15 @@ fn page_fetch(method: &str, url: &str, body: &str, hjson: &str, base: &Url, jar:
                 browser.push(("Origin".into(), origin));
             }
         }
-        net::fetch_as(&u, method, if body.is_empty() { None } else { Some(body.as_bytes()) }, &headers, &browser, jar.as_ref())
+        let bytes: Vec<u8> = match body.strip_prefix("\u{0}b64:") {
+            Some(b) => b64_decode(b),
+            None => body.as_bytes().to_vec(),
+        };
+        net::fetch_as(&u, method, if bytes.is_empty() { None } else { Some(&bytes) }, &headers, &browser, jar.as_ref())
     });
     if js_debug() {
         let st = match &r { Some(Ok(x)) => x.status.to_string(), Some(Err(e)) => e.clone(), None => "bad url".into() };
-        eprintln!("[fetch] {method} {} -> {st}  headers {hjson}{}", url.chars().take(600).collect::<String>(), if body.is_empty() { String::new() } else { format!("  body {}", body.chars().take(600).collect::<String>()) });
+        eprintln!("[fetch] {method} {} -> {st}  headers {hjson}{}", url.chars().take(600).collect::<String>(), if body.is_empty() { String::new() } else if body.starts_with('\u{0}') { format!("  body <{} bytes>", body.len() * 3 / 4) } else { format!("  body {}", body.chars().take(600).collect::<String>()) });
     }
     match r {
         Some(Ok(resp)) => {
@@ -831,6 +835,29 @@ native!(n_fetch_async, |a, ctx| {
         }
     });
     Ok(JsValue::undefined())
+});
+// CompressionStream / DecompressionStream: (base64 bytes, format, compress) -> base64, or null on bad data
+native!(n_zip, |a, ctx| {
+    use std::io::{Read, Write};
+    let data = b64_decode(&s(a, 0, ctx)?);
+    let fmt = s(a, 1, ctx)?;
+    let compress = a.get_or_undefined(2).to_boolean();
+    let lvl = flate2::Compression::default();
+    let out: std::io::Result<Vec<u8>> = (|| {
+        Ok(match (fmt.as_str(), compress) {
+            ("gzip", true) => { let mut e = flate2::write::GzEncoder::new(Vec::new(), lvl); e.write_all(&data)?; e.finish()? }
+            ("deflate", true) => { let mut e = flate2::write::ZlibEncoder::new(Vec::new(), lvl); e.write_all(&data)?; e.finish()? }
+            ("deflate-raw", true) => { let mut e = flate2::write::DeflateEncoder::new(Vec::new(), lvl); e.write_all(&data)?; e.finish()? }
+            ("gzip", false) => { let mut v = vec![]; flate2::read::MultiGzDecoder::new(&data[..]).read_to_end(&mut v)?; v }
+            ("deflate", false) => { let mut v = vec![]; flate2::read::ZlibDecoder::new(&data[..]).read_to_end(&mut v)?; v }
+            ("deflate-raw", false) => { let mut v = vec![]; flate2::read::DeflateDecoder::new(&data[..]).read_to_end(&mut v)?; v }
+            _ => return Err(std::io::Error::other("format")),
+        })
+    })();
+    Ok(match out {
+        Ok(v) => jstr(&b64_encode(&v)),
+        Err(_) => JsValue::null(),
+    })
 });
 native!(n_take_reply, |_a, _ctx| {
     Ok(jstr(&with(|st| st.reply.take()).unwrap_or_else(|| "null".into())))
@@ -921,7 +948,7 @@ fn install(ctx: &mut Context) {
         ("setUrl", n_set_url, 1), ("histGo", n_hist_go, 1), ("ua", n_ua, 0), ("platform", n_platform, 0), ("clip", n_clip, 1),
         ("perm", n_perm, 1), ("permAsk", n_perm_ask, 2), ("policy", n_policy, 1), ("policyList", n_policy_list, 0), ("secure", n_secure, 0),
         ("gesture", n_gesture, 0), ("lna", n_lna, 1), ("notify", n_notify, 2), ("clipRead", n_clip_read, 1), ("fullscreen", n_fullscreen, 1),
-        ("store", n_store, 4), ("storeKeys", n_store_keys, 1), ("fetch", n_fetch, 4), ("fetchAsync", n_fetch_async, 5), ("takeReply", n_take_reply, 0), ("parseUrl", n_parse_url, 2), ("debug", n_debug, 0), ("bt", n_bt, 0), ("moduleInline", n_module_inline, 2), ("cssState", n_css_state, 1), ("setCurrentScript", n_set_current_script, 1), ("tz", n_tz, 0), ("validSelector", n_valid_selector, 1), ("b64", n_b64, 2),
+        ("store", n_store, 4), ("storeKeys", n_store_keys, 1), ("fetch", n_fetch, 4), ("fetchAsync", n_fetch_async, 5), ("takeReply", n_take_reply, 0), ("zip", n_zip, 3), ("parseUrl", n_parse_url, 2), ("debug", n_debug, 0), ("bt", n_bt, 0), ("moduleInline", n_module_inline, 2), ("cssState", n_css_state, 1), ("setCurrentScript", n_set_current_script, 1), ("tz", n_tz, 0), ("validSelector", n_valid_selector, 1), ("b64", n_b64, 2),
     ];
     let mut init = ObjectInitializer::new(ctx);
     for (name, f, len) in fns {
