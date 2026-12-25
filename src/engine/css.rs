@@ -1,6 +1,6 @@
 //! CSS parser: stylesheets, selectors, media queries.
 
-use super::dom::{Document, NodeId};
+use super::dom::{Document, NodeId, NodeKind};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -45,6 +45,9 @@ pub enum AttrOp {
 
 #[derive(Debug, Clone)]
 pub enum Pseudo {
+    /// `::before` / `::after` while parsing; lifted into Selector::pseudo_el
+    Before,
+    After,
     FirstChild,
     LastChild,
     OnlyChild,
@@ -83,6 +86,20 @@ pub struct Selector {
     /// Rightmost compound first; combinator links to the next (leftward) compound.
     pub parts: Vec<(Compound, Combinator)>,
     pub specificity: u32,
+    /// 0, or the pseudo-element it styles: PE_BEFORE / PE_AFTER
+    pub pseudo_el: u8,
+}
+
+pub const PE_BEFORE: u8 = 1;
+pub const PE_AFTER: u8 = 2;
+
+/// Which generated box a node is (layout adds `::before` / `::after` elements), or 0.
+pub fn pseudo_kind(doc: &Document, node: NodeId) -> u8 {
+    match doc.element(node).map(|e| e.tag.as_str()) {
+        Some("::before") => PE_BEFORE,
+        Some("::after") => PE_AFTER,
+        _ => 0,
+    }
 }
 
 pub fn strip_comments(s: &str) -> String {
@@ -475,7 +492,22 @@ pub fn parse_selector(s: &str) -> Option<Selector> {
     if compounds.is_empty() {
         return None;
     }
-    let mut spec = 0u32;
+    // a pseudo-element belongs to the subject (last) compound; anywhere else nothing matches
+    let mut pseudo_el = 0u8;
+    let last = compounds.len() - 1;
+    for (k, c) in compounds.iter_mut().enumerate() {
+        let had = c.pseudos.len();
+        let pe = c.pseudos.iter().find_map(|p| match p { Pseudo::Before => Some(PE_BEFORE), Pseudo::After => Some(PE_AFTER), _ => None });
+        c.pseudos.retain(|p| !matches!(p, Pseudo::Before | Pseudo::After));
+        if let Some(pe) = pe {
+            if k == last && had - c.pseudos.len() == 1 {
+                pseudo_el = pe;
+            } else {
+                c.pseudos.push(Pseudo::Never);
+            }
+        }
+    }
+    let mut spec = if pseudo_el != 0 { 1 } else { 0u32 };
     for c in &compounds {
         spec += compound_spec(c);
     }
@@ -487,7 +519,7 @@ pub fn parse_selector(s: &str) -> Option<Selector> {
         let _ = n;
         parts.push((c, comb));
     }
-    Some(Selector { parts, specificity: spec })
+    Some(Selector { parts, specificity: spec, pseudo_el })
 }
 
 fn compound_spec(c: &Compound) -> u32 {
@@ -597,7 +629,11 @@ fn parse_compound(chars: &[char], mut i: usize) -> Option<(Compound, usize)> {
                     ni += 1;
                 }
                 i = ni;
-                if double || matches!(name.as_str(), "before" | "after" | "first-line" | "first-letter") {
+                if name == "before" || name == "after" {
+                    c.pseudos.push(if name == "before" { Pseudo::Before } else { Pseudo::After });
+                    continue;
+                }
+                if double || matches!(name.as_str(), "first-line" | "first-letter") {
                     c.pseudos.push(Pseudo::Never);
                     continue;
                 }
@@ -737,7 +773,7 @@ fn compound_matches(doc: &Document, node: NodeId, c: &Compound) -> bool {
     }
     for p in &c.pseudos {
         let ok = match p {
-            Pseudo::Never => false,
+            Pseudo::Never | Pseudo::Before | Pseudo::After => false,
             Pseudo::FirstChild => doc.element_index(node).0 == 0,
             Pseudo::LastChild => {
                 let (i, n) = doc.element_index(node);
@@ -755,7 +791,12 @@ fn compound_matches(doc: &Document, node: NodeId, c: &Compound) -> bool {
             }
             Pseudo::Link => e.tag == "a" && e.attr("href").is_some(),
             Pseudo::Root => e.tag == "html",
-            Pseudo::Empty => doc.nodes[node].children.is_empty(),
+            Pseudo::Empty => doc.nodes[node].children.iter().all(|&c| match &doc.nodes[c].kind {
+                NodeKind::Comment(_) => true,
+                NodeKind::Element(e) => e.tag.starts_with("::"),
+                NodeKind::Text(t) => t.is_empty(),
+                NodeKind::Document => false,
+            }),
             Pseudo::Not(inner) => !compound_matches(doc, node, inner),
             Pseudo::NotAny(sels) => !sels.iter().any(|s| selector_matches(doc, node, s)),
             Pseudo::NthType(a, b, from_end) => {
@@ -799,6 +840,18 @@ fn compound_matches(doc: &Document, node: NodeId, c: &Compound) -> bool {
 }
 
 pub fn selector_matches(doc: &Document, node: NodeId, sel: &Selector) -> bool {
+    let pe = pseudo_kind(doc, node);
+    if pe != sel.pseudo_el {
+        return false;
+    }
+    // a generated box is styled by its element's selector + the pseudo-element
+    let node = if pe != 0 { doc.nodes[node].parent.unwrap_or(0) } else { node };
+    match_from(doc, node, &sel.parts, 0)
+}
+
+/// Whether a pseudo-element selector applies to `node` itself (its generated box
+/// doesn't exist yet).
+pub fn selector_matches_owner(doc: &Document, node: NodeId, sel: &Selector) -> bool {
     match_from(doc, node, &sel.parts, 0)
 }
 

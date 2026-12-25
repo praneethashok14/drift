@@ -418,6 +418,8 @@ pub struct Style {
     pub bg_repeat: (bool, bool),
     /// mask-image: the box (its background) shows only where this image is opaque
     pub mask_image: Option<String>,
+    /// `content` as written (for ::before / ::after); None = none / normal
+    pub content: Option<Arc<str>>,
     pub mask_size: BgSize,
     pub mask_pos: (Len, Len),
     pub mask_repeat: (bool, bool),
@@ -449,6 +451,7 @@ pub struct Style {
     pub justify_items: Align,
     /// Has a CSS animation. Drift doesn't run animations, so it paints their end state.
     pub animated: bool,
+    pub anim_infinite: bool,
     /// The translate part of `transform` / `translate`, as (x, y); percentages are of the box.
     pub translate: Option<(Len, Len)>,
     pub align_self: Option<Align>,
@@ -463,6 +466,10 @@ pub struct Style {
     /// `auto` means "use width" (or the content size).
     pub flex_basis: Len,
     pub overflow_hidden: bool,
+    /// starts its own block formatting context (overflow other than visible, flow-root)
+    pub new_bfc: bool,
+    /// clear: 0 none, 1 left, 2 right, 3 both
+    pub clear: u8,
     pub vertical_middle: bool,
     pub collapse: bool,
     pub decoration_inherited: (bool, bool, Color),
@@ -489,6 +496,7 @@ impl Default for Style {
             position: Position::Static,
             float: Float::None,
             background: Color::TRANSPARENT,
+            content: None,
             mask_image: None,
             mask_size: BgSize::Auto,
             mask_pos: (Len::Percent(0.0), Len::Percent(0.0)),
@@ -521,6 +529,7 @@ impl Default for Style {
             gap: 0.0,
             row_gap: 0.0,
             justify_items: Align::Stretch,
+            anim_infinite: false,
             animated: false,
             translate: None,
             align_self: None,
@@ -533,6 +542,8 @@ impl Default for Style {
             flex_shrink: 1.0,
             flex_basis: Len::Auto,
             flex_grow: 0.0,
+            new_bfc: false,
+            clear: 0,
             overflow_hidden: false,
             vertical_middle: false,
             collapse: false,
@@ -569,6 +580,96 @@ impl Style {
     }
     pub fn line_height_px(&self) -> f32 {
         self.line_height.unwrap_or(self.font_size * 1.3)
+    }
+}
+
+fn inherited_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "color" | "font" | "font-size" | "font-weight" | "font-style" | "font-family" | "line-height" | "text-align"
+            | "white-space" | "list-style" | "list-style-type" | "visibility" | "text-transform" | "letter-spacing" | "cursor"
+    )
+}
+
+/// Copies one CSS property's fields from `src` (keyword values: inherit / initial / unset).
+fn copy_prop(name: &str, st: &mut Style, src: &Style) {
+    let side = |n: &str| match n.rsplit('-').next() { Some("top") => Some(0), Some("right") => Some(1), Some("bottom") => Some(2), Some("left") => Some(3), _ => None };
+    match name {
+        "color" => st.color = src.color,
+        "font" => { st.font_size = src.font_size; st.font_weight = src.font_weight; st.italic = src.italic; st.family = src.family; st.line_height = src.line_height; }
+        "font-size" => st.font_size = src.font_size,
+        "font-weight" => st.font_weight = src.font_weight,
+        "font-style" => st.italic = src.italic,
+        "font-family" => st.family = src.family,
+        "line-height" => st.line_height = src.line_height,
+        "text-align" => st.text_align = src.text_align,
+        "white-space" => st.white_space = src.white_space,
+        "list-style" | "list-style-type" => st.list_style = src.list_style,
+        "visibility" => st.visible = src.visible,
+        "text-transform" => st.text_transform = src.text_transform,
+        "letter-spacing" => st.letter_spacing = src.letter_spacing,
+        "cursor" => st.cursor_pointer = src.cursor_pointer,
+        "display" => st.display = src.display,
+        "position" => st.position = src.position,
+        "float" => st.float = src.float,
+        "background" => { st.background = src.background; st.bg_image = src.bg_image.clone(); st.bg_size = src.bg_size; st.bg_pos = src.bg_pos; st.bg_repeat = src.bg_repeat; }
+        "background-color" => st.background = src.background,
+        "background-image" => st.bg_image = src.bg_image.clone(),
+        "background-size" => st.bg_size = src.bg_size,
+        "background-position" => st.bg_pos = src.bg_pos,
+        "background-repeat" => st.bg_repeat = src.bg_repeat,
+        "mask" | "-webkit-mask" => { st.mask_image = src.mask_image.clone(); st.mask_size = src.mask_size; st.mask_pos = src.mask_pos; st.mask_repeat = src.mask_repeat; }
+        "mask-image" | "-webkit-mask-image" => st.mask_image = src.mask_image.clone(),
+        "text-decoration" | "text-decoration-line" => { st.underline = src.underline; st.line_through = src.line_through; }
+        "margin" => st.margin = src.margin,
+        "padding" => st.padding = src.padding,
+        "border" => { st.border_w = src.border_w; st.border_c = src.border_c; }
+        "border-width" => st.border_w = src.border_w,
+        "border-color" => st.border_c = src.border_c,
+        "border-radius" => st.radius = src.radius,
+        "width" => st.width = src.width,
+        "height" => st.height = src.height,
+        "min-width" => st.min_width = src.min_width,
+        "max-width" => st.max_width = src.max_width,
+        "min-height" => st.min_height = src.min_height,
+        "max-height" => st.max_height = src.max_height,
+        "box-sizing" => st.border_box = src.border_box,
+        "opacity" => st.opacity = src.opacity,
+        "z-index" => st.z_index = src.z_index,
+        "inset" => st.offsets = src.offsets,
+        "top" => st.offsets[0] = src.offsets[0],
+        "right" => st.offsets[1] = src.offsets[1],
+        "bottom" => st.offsets[2] = src.offsets[2],
+        "left" => st.offsets[3] = src.offsets[3],
+        "flex-direction" => st.flex_column = src.flex_column,
+        "flex-wrap" => st.flex_wrap = src.flex_wrap,
+        "flex-flow" => { st.flex_column = src.flex_column; st.flex_wrap = src.flex_wrap; }
+        "justify-content" => st.justify = src.justify,
+        "align-items" => st.align_items = src.align_items,
+        "align-self" => st.align_self = src.align_self,
+        "justify-self" => st.justify_self = src.justify_self,
+        "justify-items" => st.justify_items = src.justify_items,
+        "gap" => { st.gap = src.gap; st.row_gap = src.row_gap; }
+        "column-gap" => st.gap = src.gap,
+        "row-gap" => st.row_gap = src.row_gap,
+        "flex" => { st.flex_grow = src.flex_grow; st.flex_shrink = src.flex_shrink; st.flex_basis = src.flex_basis; }
+        "flex-grow" => st.flex_grow = src.flex_grow,
+        "flex-shrink" => st.flex_shrink = src.flex_shrink,
+        "flex-basis" => st.flex_basis = src.flex_basis,
+        "grid-template-columns" => st.grid_cols = src.grid_cols.clone(),
+        "grid-template-rows" => st.grid_rows = src.grid_rows.clone(),
+        "grid-auto-rows" => st.grid_auto_rows = src.grid_auto_rows.clone(),
+        "grid-template-areas" => st.grid_areas = src.grid_areas.clone(),
+        "transform" | "translate" => st.translate = src.translate,
+        "overflow" | "overflow-x" | "overflow-y" => { st.overflow_hidden = src.overflow_hidden; st.new_bfc = src.new_bfc; }
+        "clear" => st.clear = src.clear,
+        "vertical-align" => st.vertical_middle = src.vertical_middle,
+        n if n.starts_with("margin-") => { if let Some(i) = side(n) { st.margin[i] = src.margin[i]; } }
+        n if n.starts_with("padding-") => { if let Some(i) = side(n) { st.padding[i] = src.padding[i]; } }
+        n if n.starts_with("border-") && n.ends_with("-width") => { if let Some(i) = side(n.trim_end_matches("-width")) { st.border_w[i] = src.border_w[i]; } }
+        n if n.starts_with("border-") && n.ends_with("-color") => { if let Some(i) = side(n.trim_end_matches("-color")) { st.border_c[i] = src.border_c[i]; } }
+        n if n.starts_with("border-") => { if let Some(i) = side(n) { st.border_w[i] = src.border_w[i]; st.border_c[i] = src.border_c[i]; } }
+        _ => {}
     }
 }
 
@@ -1160,24 +1261,24 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
     let em = st.font_size;
     let len = |s: &str| parse_len(s, em, cx.vw);
     let p = cx.parent;
-    if lv == "inherit" {
-        match name {
-            "color" => st.color = p.color,
-            "background-color" => st.background = p.background,
-            "font-size" => st.font_size = p.font_size,
-            "font-weight" => st.font_weight = p.font_weight,
-            "display" => st.display = p.display,
-            "text-align" => st.text_align = p.text_align,
-            _ => {}
+    if matches!(lv.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer") {
+        // inherit takes the parent's value; initial the property's own; unset and
+        // revert inherit the inherited properties and reset the rest (revert keeps
+        // display, whose browser default depends on the element)
+        let from_parent = lv == "inherit" || (lv != "initial" && inherited_prop(name));
+        if from_parent {
+            copy_prop(name, st, p);
+        } else if !(name == "display" && lv.starts_with("revert")) {
+            copy_prop(name, st, &Style::default());
         }
-        return;
-    }
-    if lv == "initial" || lv == "unset" || lv == "revert" {
         return;
     }
     match name {
         "display" => {
             let first = lv.split_whitespace().next().unwrap_or("");
+            if lv.contains("flow-root") {
+                st.new_bfc = true;
+            }
             st.display = match first {
                 "none" => Display::None,
                 "grid" | "-ms-grid" => Display::Grid,
@@ -1202,6 +1303,7 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
                 _ => st.display,
             }
         }
+        "content" => st.content = if lv == "none" || lv == "normal" { None } else { Some(Arc::from(v.trim())) },
         "position" => {
             st.position = match lv.as_str() {
                 "relative" => Position::Relative,
@@ -1499,7 +1601,20 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
         }
         "visibility" => st.visible = lv == "visible",
         "cursor" => st.cursor_pointer = lv == "pointer",
-        "animation" | "animation-name" => st.animated = !(lv == "none" || lv.is_empty() || lv.starts_with("none ")),
+        // shown in its end state, which an infinite animation (a pulse, a blink) doesn't
+        // have: those keep their own opacity
+        "animation" | "animation-name" => {
+            if name == "animation" {
+                st.anim_infinite = lv.split(|c: char| c == ' ' || c == ',').any(|w| w == "infinite");
+            }
+            st.animated = !(lv == "none" || lv.is_empty() || lv.starts_with("none ")) && !st.anim_infinite;
+        }
+        "animation-iteration-count" => {
+            st.anim_infinite = lv.contains("infinite");
+            if st.anim_infinite {
+                st.animated = false;
+            }
+        }
         "transform" | "translate" => st.translate = parse_translate(&lv, name == "translate", em, cx.vw),
         "z-index" => st.z_index = lv.trim().parse::<i32>().ok(),
         "opacity" => {
@@ -1740,7 +1855,11 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
         "flex-grow" => st.flex_grow = lv.parse().unwrap_or(0.0),
         "flex-shrink" => st.flex_shrink = lv.parse().unwrap_or(1.0),
         "flex-basis" => st.flex_basis = if lv == "content" { Len::Auto } else { len(&lv).unwrap_or(Len::Auto) },
-        "overflow" | "overflow-x" | "overflow-y" => st.overflow_hidden = lv == "hidden" || lv == "clip",
+        "overflow" | "overflow-x" | "overflow-y" => {
+            st.overflow_hidden = lv == "hidden" || lv == "clip";
+            st.new_bfc = !lv.split_whitespace().all(|v| v == "visible" || v == "clip");
+        }
+        "clear" => st.clear = match lv.as_str() { "left" | "inline-start" => 1, "right" | "inline-end" => 2, "both" | "all" => 3, _ => 0 },
         "vertical-align" => st.vertical_middle = lv == "middle",
         "border-collapse" => st.collapse = lv == "collapse",
         _ => {}
@@ -1786,7 +1905,21 @@ pub struct StyledDoc {
 
 /// Compute styles for every node. `sheets` are in cascade order (UA first).
 pub fn compute(doc: &Document, sheets: &[(Stylesheet, u8)], vw: f32) -> Vec<Arc<Style>> {
+    compute_full(doc, sheets, vw).1
+}
+
+/// Elements whose `::before` / `::after` browsers don't draw.
+fn no_generated_content(tag: &str) -> bool {
+    matches!(tag, "img" | "input" | "br" | "wbr" | "select" | "textarea" | "iframe" | "video" | "audio" | "canvas" | "svg" | "object" | "embed" | "picture" | "option" | "meter" | "progress")
+}
+
+/// Styles every node. When rules give elements `::before` / `::after` content, also
+/// returns a copy of the document with those boxes added (as `::before` / `::after`
+/// elements holding one text node, after every real node), styled at the end.
+pub fn compute_full(doc: &Document, sheets: &[(Stylesheet, u8)], vw: f32) -> (Option<Document>, Vec<Arc<Style>>) {
     let indices: Vec<RuleIndex> = sheets.iter().map(|(s, _)| build_index(s)).collect();
+    let pe_rules: Vec<Vec<bool>> = sheets.iter().map(|(s, _)| s.rules.iter().map(|r| r.selectors.iter().any(|x| x.pseudo_el != 0)).collect()).collect();
+    let any_pe = pe_rules.iter().any(|v| v.iter().any(|&b| b));
     let root_style = Arc::new(Style { display: Display::Block, ..Style::default() });
     let mut out: Vec<Option<Arc<Style>>> = vec![None; doc.nodes.len()];
     out[0] = Some(root_style);
@@ -1806,6 +1939,7 @@ pub fn compute(doc: &Document, sheets: &[(Stylesheet, u8)], vw: f32) -> Vec<Arc<
         stack.extend(doc.nodes[n].children.iter().rev().copied());
     }
     order.extend((1..doc.nodes.len()).filter(|&n| !seen[n]));
+    let mut want: Vec<(NodeId, u8)> = vec![];
     for n in order {
         let parent = doc.nodes[n].parent.unwrap_or(0);
         let pst = out[parent].clone().unwrap_or_else(|| out[0].clone().unwrap());
@@ -1814,87 +1948,235 @@ pub fn compute(doc: &Document, sheets: &[(Stylesheet, u8)], vw: f32) -> Vec<Arc<
                 out[n] = Some(pst);
             }
             NodeKind::Element(e) => {
-                let mut matched: Vec<(u8, u32, u32, u32, &Decl)> = vec![];
-                for (si, (sheet, level)) in sheets.iter().enumerate() {
-                    let idx = &indices[si];
-                    let mut cands: Vec<(u32, u32)> = vec![];
-                    if let Some(id) = &e.id {
-                        if let Some(v) = idx.by_id.get(id) {
-                            cands.extend_from_slice(v);
-                        }
-                    }
-                    for cl in &e.classes {
-                        if let Some(v) = idx.by_class.get(cl) {
-                            cands.extend_from_slice(v);
-                        }
-                    }
-                    if let Some(v) = idx.by_tag.get(&e.tag) {
-                        cands.extend_from_slice(v);
-                    }
-                    cands.extend_from_slice(&idx.universal);
-                    cands.sort_unstable();
-                    cands.dedup_by_key(|c| c.0);
-                    for (ri, _) in cands {
-                        let rule = &sheet.rules[ri as usize];
-                        let best = rule.selectors.iter().filter(|s| selector_matches(doc, n, s)).map(|s| s.specificity).max();
-                        if let Some(spec) = best {
-                            // unlayered rules beat layered ones at the same level
-                            let spec = if rule.layered { spec } else { spec + (1 << 24) };
-                            for d in rule.decls.iter() {
-                                let lvl = if d.important { 10 + level } else { *level };
-                                matched.push((lvl, spec, (si as u32) << 20 | ri, 0, d));
-                            }
-                        }
-                    }
-                }
-                let inline;
-                if let Some(s) = e.attr("style") {
-                    inline = parse_declarations(s);
-                    for d in &inline {
-                        let lvl = if d.important { 20 } else { 5 };
-                        matched.push((lvl, u32::MAX, u32::MAX, 0, d));
-                    }
-                }
-                matched.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
-                let mut st = Style::inherit_from(&pst);
-                // presentational attributes
-                presentational(e, &mut st);
-                // custom properties first
-                let mut vars: Option<HashMap<String, String>> = None;
-                for m in &matched {
-                    if m.4.name.starts_with("--") {
-                        vars.get_or_insert_with(HashMap::new).insert(m.4.name.clone(), m.4.value.clone());
-                    }
-                }
-                if let Some(mut v) = vars {
-                    // a value the element already inherits needs no layer of its own
-                    v.retain(|k, x| pst.vars.get(k) != Some(x));
-                    if !v.is_empty() {
-                        st.vars = Arc::new(Vars::over(&pst.vars, v));
-                    }
-                }
-                let cx = Ctx { parent: &pst, vw };
-                for m in &matched {
-                    if m.4.name == "font-size" || m.4.name == "font" {
-                        apply(&mut st, &m.4.name, &m.4.value, &cx);
-                    }
-                }
-                for m in &matched {
-                    if !m.4.name.starts_with("--") && m.4.name != "font-size" {
-                        apply(&mut st, &m.4.name, &m.4.value, &cx);
-                    }
-                }
-                if !pst.visible {
-                    // visibility inherits unless overridden
-                }
-                if pst.display == Display::None {
-                    st.display = Display::None;
+                let (st, pe) = style_one(doc, n, e, e, &pst, sheets, &indices, if any_pe { Some(&pe_rules) } else { None }, vw);
+                if pe != 0 && st.display != Display::None && !no_generated_content(&e.tag) && !doc.ancestors(n).any(|a| doc.tag(a) == "svg") {
+                    want.push((n, pe));
                 }
                 out[n] = Some(Arc::new(st));
             }
         }
     }
-    out.into_iter().map(|s| s.unwrap()).collect()
+    let mut out: Vec<Arc<Style>> = out.into_iter().map(|s| s.unwrap()).collect();
+    if want.is_empty() {
+        return (None, out);
+    }
+    let mut aug = doc.clone();
+    for (n, mask) in want {
+        let Some(owner) = doc.element(n) else { continue };
+        for pe in [PE_BEFORE, PE_AFTER] {
+            if mask & pe == 0 {
+                continue;
+            }
+            let tag = if pe == PE_BEFORE { "::before" } else { "::after" };
+            let el = super::dom::Element::new(tag.to_string(), vec![]);
+            let id = aug.add(n, NodeKind::Element(el.clone()));
+            if pe == PE_BEFORE {
+                let kids = &mut aug.nodes[n].children;
+                kids.pop();
+                kids.insert(0, id);
+            }
+            let tid = aug.add(id, NodeKind::Text(String::new()));
+            let pst = out[n].clone();
+            let (mut st, _) = style_one(&aug, id, &el, owner, &pst, sheets, &indices, None, vw);
+            match st.content.as_deref().and_then(|c| resolve_content(c, owner)) {
+                Some(text) => {
+                    if let NodeKind::Text(t) = &mut aug.nodes[tid].kind {
+                        *t = text;
+                    }
+                }
+                None => st.display = Display::None,
+            }
+            let st = Arc::new(st);
+            out.push(st.clone());
+            out.push(st);
+        }
+    }
+    (Some(aug), out)
+}
+
+/// The text a `content` value makes for `owner`'s generated box; None for none / normal.
+fn resolve_content(v: &str, owner: &super::dom::Element) -> Option<String> {
+    let v = v.trim();
+    if v.is_empty() || v == "none" || v == "normal" {
+        return None;
+    }
+    let mut out = String::new();
+    let c: Vec<char> = v.chars().collect();
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '"' | '\'' => {
+                let q = c[i];
+                i += 1;
+                while i < c.len() && c[i] != q {
+                    if c[i] == '\\' && i + 1 < c.len() {
+                        i += 1;
+                        let mut hex = String::new();
+                        while i < c.len() && hex.len() < 6 && c[i].is_ascii_hexdigit() {
+                            hex.push(c[i]);
+                            i += 1;
+                        }
+                        if hex.is_empty() {
+                            if c[i] != '\n' {
+                                out.push(c[i]);
+                            }
+                            i += 1;
+                        } else {
+                            if i < c.len() && c[i] == ' ' {
+                                i += 1;
+                            }
+                            if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                                out.push(ch);
+                            }
+                        }
+                        continue;
+                    }
+                    out.push(c[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            '/' => break, // alternative text follows
+            ch if ch.is_alphabetic() || ch == '-' => {
+                let st = i;
+                while i < c.len() && (c[i].is_alphanumeric() || c[i] == '-' || c[i] == '_') {
+                    i += 1;
+                }
+                let word: String = c[st..i].iter().collect::<String>().to_ascii_lowercase();
+                let mut arg = String::new();
+                if i < c.len() && c[i] == '(' {
+                    let mut depth = 0;
+                    i += 1;
+                    while i < c.len() {
+                        if c[i] == '(' { depth += 1; }
+                        if c[i] == ')' { if depth == 0 { break; } depth -= 1; }
+                        arg.push(c[i]);
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                match word.as_str() {
+                    "attr" => {
+                        let name = arg.split(|ch: char| ch == ',' || ch.is_whitespace()).next().unwrap_or("").trim().to_ascii_lowercase();
+                        out.push_str(owner.attr(&name).unwrap_or(""));
+                    }
+                    "open-quote" => out.push('\u{201c}'),
+                    "close-quote" => out.push('\u{201d}'),
+                    "none" | "normal" if out.is_empty() => return None,
+                    // counters and images: not drawn
+                    _ => {}
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    // private-use characters are icon-font glyphs; without the font they'd be boxes
+    out.retain(|ch| !matches!(ch as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF));
+    Some(out)
+}
+
+/// One element's style. `key` is the element whose id / classes / tag find the
+/// candidate rules (the owner, for a generated box). With `pe_rules`, also says which
+/// pseudo-elements (PE_BEFORE | PE_AFTER bits) the element's rules give it.
+#[allow(clippy::too_many_arguments)]
+fn style_one(
+    doc: &Document,
+    n: NodeId,
+    e: &super::dom::Element,
+    key: &super::dom::Element,
+    pst: &Arc<Style>,
+    sheets: &[(Stylesheet, u8)],
+    indices: &[RuleIndex],
+    pe_rules: Option<&Vec<Vec<bool>>>,
+    vw: f32,
+) -> (Style, u8) {
+    let generated = !std::ptr::eq(e, key);
+    let mut pe_mask = 0u8;
+    let mut matched: Vec<(u8, u32, u32, u32, &Decl)> = vec![];
+    for (si, (sheet, level)) in sheets.iter().enumerate() {
+        let idx = &indices[si];
+        let mut cands: Vec<(u32, u32)> = vec![];
+        if let Some(id) = &key.id {
+            if let Some(v) = idx.by_id.get(id) {
+                cands.extend_from_slice(v);
+            }
+        }
+        for cl in &key.classes {
+            if let Some(v) = idx.by_class.get(cl) {
+                cands.extend_from_slice(v);
+            }
+        }
+        if let Some(v) = idx.by_tag.get(&key.tag) {
+            cands.extend_from_slice(v);
+        }
+        cands.extend_from_slice(&idx.universal);
+        cands.sort_unstable();
+        cands.dedup_by_key(|c| c.0);
+        for (ri, _) in cands {
+            let rule = &sheet.rules[ri as usize];
+            if let Some(pr) = pe_rules {
+                if pr[si][ri as usize] {
+                    for sel in rule.selectors.iter().filter(|s| s.pseudo_el != 0) {
+                        if pe_mask & sel.pseudo_el == 0 && selector_matches_owner(doc, n, sel) {
+                            pe_mask |= sel.pseudo_el;
+                        }
+                    }
+                }
+            }
+            let best = rule.selectors.iter().filter(|s| selector_matches(doc, n, s)).map(|s| s.specificity).max();
+            if let Some(spec) = best {
+                // unlayered rules beat layered ones at the same level
+                let spec = if rule.layered { spec } else { spec + (1 << 24) };
+                for d in rule.decls.iter() {
+                    let lvl = if d.important { 10 + level } else { *level };
+                    matched.push((lvl, spec, (si as u32) << 20 | ri, 0, d));
+                }
+            }
+        }
+    }
+    let inline;
+    if let Some(s) = e.attr("style").filter(|_| !generated) {
+        inline = parse_declarations(s);
+        for d in &inline {
+            let lvl = if d.important { 20 } else { 5 };
+            matched.push((lvl, u32::MAX, u32::MAX, 0, d));
+        }
+    }
+    matched.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    let mut st = Style::inherit_from(pst);
+    if !generated {
+        // presentational attributes
+        presentational(e, &mut st);
+    }
+    // custom properties first
+    let mut vars: Option<HashMap<String, String>> = None;
+    for m in &matched {
+        if m.4.name.starts_with("--") {
+            vars.get_or_insert_with(HashMap::new).insert(m.4.name.clone(), m.4.value.clone());
+        }
+    }
+    if let Some(mut v) = vars {
+        // a value the element already inherits needs no layer of its own
+        v.retain(|k, x| pst.vars.get(k) != Some(x));
+        if !v.is_empty() {
+            st.vars = Arc::new(Vars::over(&pst.vars, v));
+        }
+    }
+    let cx = Ctx { parent: pst, vw };
+    for m in &matched {
+        if m.4.name == "font-size" || m.4.name == "font" {
+            apply(&mut st, &m.4.name, &m.4.value, &cx);
+        }
+    }
+    for m in &matched {
+        if !m.4.name.starts_with("--") && m.4.name != "font-size" {
+            apply(&mut st, &m.4.name, &m.4.value, &cx);
+        }
+    }
+    if pst.display == Display::None {
+        st.display = Display::None;
+    }
+    (st, pe_mask)
 }
 
 fn presentational(e: &Element, st: &mut Style) {
@@ -1957,5 +2239,55 @@ mod calc_tests {
         assert_eq!(l("min(10px, 2em)"), Some(Len::Px(10.0)));
         assert_eq!(l("clamp(10px, 5vw, 40px)"), Some(Len::Px(40.0)));
         assert_eq!(l("calc(1.5e1px)"), Some(Len::Px(15.0)));
+    }
+}
+
+#[cfg(test)]
+mod generated_tests {
+    use super::*;
+    fn styled(html: &str, css: &str) -> (Document, Vec<Arc<Style>>) {
+        let doc = crate::engine::html::parse(html);
+        let sheets = vec![(parse_stylesheet(css, 1000.0), 1u8)];
+        let (aug, st) = compute_full(&doc, &sheets, 1000.0);
+        (aug.unwrap_or(doc), st)
+    }
+    fn text_of(doc: &Document, styles: &[Arc<Style>], tag: &str) -> Vec<String> {
+        (0..doc.nodes.len())
+            .filter(|&n| doc.tag(n) == tag && styles[n].display != Display::None)
+            .map(|n| doc.text_content(n))
+            .collect()
+    }
+    #[test]
+    fn content_values() {
+        let e = super::super::dom::Element::new("a".into(), vec![("href".into(), "/x".into())]);
+        assert_eq!(resolve_content("\"(\" attr(href) \")\"", &e).as_deref(), Some("(/x)"));
+        assert_eq!(resolve_content("\"\\203A\"", &e).as_deref(), Some("\u{203a}"));
+        assert_eq!(resolve_content("open-quote", &e).as_deref(), Some("\u{201c}"));
+        assert_eq!(resolve_content("\"\\f015\"", &e).as_deref(), Some(""));
+        assert_eq!(resolve_content("none", &e), None);
+        assert_eq!(resolve_content("\"\"", &e).as_deref(), Some(""));
+        assert_eq!(resolve_content("\"x\" / \"alt\"", &e).as_deref(), Some("x"));
+    }
+    #[test]
+    fn before_and_after_boxes() {
+        let (doc, st) = styled(
+            r#"<p class=q>hi</p><ul><li id=a>A</li><li id=b>B</li></ul><img class=q src=x>"#,
+            r#".q::before{content:"<"} .q::after{content:">"} li+li::before{content:"/"} li:first-child{color:red} .none::after{content:none}"#,
+        );
+        assert_eq!(text_of(&doc, &st, "::before"), vec!["<", "/"]);
+        assert_eq!(text_of(&doc, &st, "::after"), vec![">"]);
+        // the generated box isn't a sibling for selectors
+        let a = doc.find_id("a").unwrap();
+        assert_eq!(st[a].color, Color::rgb(255, 0, 0));
+        let p = (0..doc.nodes.len()).find(|&n| doc.tag(n) == "p").unwrap();
+        assert_eq!(doc.tag(doc.nodes[p].children[0]), "::before");
+    }
+    #[test]
+    fn keyword_values() {
+        let (doc, st) = styled(r#"<div id=a class=b><span id=c>x</span></div>"#, "#a{position:absolute;color:red} #a.b{position:initial} #c{color:blue} #a #c{color:unset}");
+        let a = doc.find_id("a").unwrap();
+        let c = doc.find_id("c").unwrap();
+        assert_eq!(st[a].position, Position::Static);
+        assert_eq!(st[c].color, Color::rgb(255, 0, 0));
     }
 }

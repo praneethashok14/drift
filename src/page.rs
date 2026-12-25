@@ -555,6 +555,9 @@ pub struct Page {
     pub styled_w: f32,
     pub styled_h: f32,
     pub styles: Vec<Arc<Style>>,
+    /// The document layout reads: `doc` plus generated ::before / ::after boxes
+    /// (None when there are none). `styles` covers its nodes.
+    layout_doc: Option<(Arc<Document>, usize)>, // with the address of the doc it came from
     pub images: HashMap<String, Arc<Pixmap>>,
     pub image_dims: HashMap<String, (u32, u32)>,
     pub layout: Option<LayoutResult>,
@@ -604,6 +607,7 @@ impl Page {
             styled_w: 0.0,
             styled_h: 0.0,
             styles: vec![],
+            layout_doc: None,
             images: HashMap::new(),
             image_dims: HashMap::new(),
             layout: None,
@@ -750,7 +754,9 @@ impl Page {
             if let Some(b) = self.boost.stylesheet(vw) {
                 sheets.push((b, 3));
             }
-            self.styles = style::compute(doc, &sheets, vw);
+            let (ldoc, styles) = style::compute_full(doc, &sheets, vw);
+            self.styles = styles;
+            self.layout_doc = ldoc.map(|l| (Arc::new(l), Arc::as_ptr(doc) as usize));
             self.dirty = true;
         }
         self.fetch_backgrounds();
@@ -834,12 +840,32 @@ impl Page {
             self.restyle(lw);
         }
         let Some(doc) = &self.doc else { return };
-        if self.styles.len() != doc.nodes.len() {
+        let real = doc.nodes.len();
+        let ldoc = match &self.layout_doc {
+            Some((l, src)) if *src == Arc::as_ptr(doc) as usize && l.nodes.len() > real => l,
+            _ => doc,
+        };
+        if self.styles.len() != ldoc.nodes.len() {
             return;
         }
         let t0 = std::time::Instant::now();
-        let res = Layout::new(doc, &self.styles, fonts, &self.image_dims, &self.form).run(lw);
-        timing("layout", t0, doc.nodes.len());
+        let mut res = Layout::new(ldoc, &self.styles, fonts, &self.image_dims, &self.form).run(lw);
+        if ldoc.nodes.len() > real {
+            // generated boxes report as the element they belong to
+            let owner = |n: usize| if n < real { n } else { ldoc.ancestors(n).find(|&a| a < real).unwrap_or(0) };
+            for it in res.out.items.iter_mut() {
+                if let Item::Text { node, .. } | Item::Caret { node, .. } = it {
+                    *node = owner(*node);
+                }
+            }
+            for (_, n, _) in res.out.inputs.iter_mut() {
+                *n = owner(*n);
+            }
+            for (_, n) in res.out.boxes.iter_mut() {
+                *n = owner(*n);
+            }
+        }
+        timing("layout", t0, ldoc.nodes.len());
         if let Some(js) = &self.js {
             if let Ok(mut sh) = js.shared.lock() {
                 sh.rects.clear();
@@ -923,10 +949,38 @@ impl Page {
         cv.dy = -scroll;
         let boost = self.boost.clone();
         let col = |c: Color| boost.color(c);
+        let base_clip = cv.clip;
+        let mut clips: Vec<Option<(f32, f32, f32, f32)>> = vec![];
         for it in &l.out.items {
+            match it {
+                Item::Clip { r } => {
+                    clips.push(cv.clip);
+                    // in page coordinates, like the items (the canvas offsets by dy)
+                    let mut c = (r.x, r.y, r.w.max(0.0), r.h.max(0.0));
+                    if let Some((px, py, pw, ph)) = cv.clip {
+                        let x0 = c.0.max(px);
+                        let y0 = c.1.max(py);
+                        let x1 = (c.0 + c.2).min(px + pw);
+                        let y1 = (c.1 + c.3).min(py + ph);
+                        c = (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0));
+                    }
+                    cv.clip = Some(c);
+                    continue;
+                }
+                Item::Unclip => {
+                    cv.clip = clips.pop().unwrap_or(base_clip);
+                    continue;
+                }
+                _ => {}
+            }
             let (top, bot) = it.bounds();
             if bot < scroll - 50.0 || top > scroll + vh + 50.0 {
                 continue;
+            }
+            if let Some((_, _, cw, ch)) = cv.clip {
+                if cw <= 0.0 || ch <= 0.0 {
+                    continue;
+                }
             }
             match it {
                 Item::Rect { r, color, radius } => cv.fill_rrect(r.x, r.y, r.w, r.h, *radius, col(*color)),
@@ -1042,8 +1096,10 @@ impl Page {
                     }
                 }
                 Item::Caret { x, y, h, .. } => cv.fill_rect(*x, *y, 1.5, *h, Color::rgb(30, 90, 250)),
+                Item::Clip { .. } | Item::Unclip => {}
             }
         }
+        cv.clip = base_clip;
         // find highlights
         for (i, r) in self.find.iter().enumerate() {
             let c = if i == self.find_idx { Color::rgba(255, 150, 0, 150) } else { Color::rgba(255, 230, 0, 120) };

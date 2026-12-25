@@ -190,11 +190,13 @@ pub struct Canvas<'a> {
     pub dy: f32,
     /// set while blitting a source known to be opaque (web page frames)
     assume_opaque: bool,
+    /// `clip` as a mask, for shapes and images that cross its edge (device rect key)
+    mask_cache: Option<((i32, i32, i32, i32), tiny_skia::Mask)>,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(pm: &'a mut Pixmap, fonts: &'a Fonts, scale: f32) -> Self {
-        Canvas { pm, fonts, scale, clip: None, dx: 0.0, dy: 0.0, assume_opaque: false }
+        Canvas { pm, fonts, scale, clip: None, dx: 0.0, dy: 0.0, assume_opaque: false, mask_cache: None }
     }
     pub fn width(&self) -> f32 {
         self.pm.width() as f32 / self.scale
@@ -217,6 +219,33 @@ impl<'a> Canvas<'a> {
             }
         }
     }
+    /// The clip in device pixels (x0, y0, x1, y1).
+    fn device_clip(&self) -> Option<(i32, i32, i32, i32)> {
+        self.clip.map(|(cx, cy, cw, ch)| {
+            (((cx + self.dx) * self.scale).floor() as i32, ((cy + self.dy) * self.scale).floor() as i32, ((cx + cw + self.dx) * self.scale).ceil() as i32, ((cy + ch + self.dy) * self.scale).ceil() as i32)
+        })
+    }
+    /// Whether a shape covering (x, y, w, h) is wholly outside the clip.
+    fn outside_clip(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        self.clip.is_some_and(|(cx, cy, cw, ch)| x + w <= cx || y + h <= cy || x >= cx + cw || y >= cy + ch)
+    }
+    /// Readies the clip mask when a shape covering (x, y, w, h) pokes out of the clip;
+    /// false when it's wholly inside (or there's no clip), so no mask is needed.
+    fn need_mask(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let Some((cx, cy, cw, ch)) = self.clip else { return false };
+        if x >= cx && y >= cy && x + w <= cx + cw && y + h <= cy + ch {
+            return false;
+        }
+        let Some(key) = self.device_clip() else { return false };
+        if self.mask_cache.as_ref().map(|c| c.0) != Some(key) {
+            let Some(mut m) = tiny_skia::Mask::new(self.pm.width(), self.pm.height()) else { return false };
+            if let Some(r) = Rect::from_ltrb(key.0 as f32, key.1 as f32, key.2 as f32, key.3 as f32) {
+                m.fill_path(&PathBuilder::from_rect(r), FillRule::Winding, false, Transform::identity());
+            }
+            self.mask_cache = Some((key, m));
+        }
+        true
+    }
     pub fn clear(&mut self, c: Color) {
         self.pm.fill(tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a));
     }
@@ -236,39 +265,51 @@ impl<'a> Canvas<'a> {
         if c.a == 0 || w <= 0.0 || h <= 0.0 {
             return;
         }
-        if let Some((cx, cy, cw, ch)) = self.clip {
-            if x + w < cx || y + h < cy || x > cx + cw || y > cy + ch {
-                return;
-            }
+        if self.outside_clip(x, y, w, h) {
+            return;
         }
         if r <= 0.0 {
             return self.fill_rect(x, y, w, h, c);
         }
         if let Some(path) = rrect_path(x, y, w, h, r) {
             let tf = self.tf();
-            self.pm.fill_path(&path, &paint_of(c), FillRule::Winding, tf, None);
+            let m = self.need_mask(x, y, w, h);
+            self.pm.fill_path(&path, &paint_of(c), FillRule::Winding, tf, if m { self.mask_cache.as_ref().map(|c| &c.1) } else { None });
         }
     }
     pub fn stroke_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: Color) {
         if c.a == 0 {
             return;
         }
+        if self.outside_clip(x, y, w, h) {
+            return;
+        }
         if let Some(path) = rrect_path(x + width / 2.0, y + width / 2.0, w - width, h - width, r) {
             let stroke = Stroke { width, ..Stroke::default() };
             let tf = self.tf();
-            self.pm.stroke_path(&path, &paint_of(c), &stroke, tf, None);
+            let m = self.need_mask(x, y, w, h);
+            self.pm.stroke_path(&path, &paint_of(c), &stroke, tf, if m { self.mask_cache.as_ref().map(|c| &c.1) } else { None });
         }
     }
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, c: Color) {
+        if self.outside_clip(cx - r, cy - r, r * 2.0, r * 2.0) {
+            return;
+        }
         if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
             let tf = self.tf();
-            self.pm.fill_path(&p, &paint_of(c), FillRule::Winding, tf, None);
+            let m = self.need_mask(cx - r, cy - r, r * 2.0, r * 2.0);
+            self.pm.fill_path(&p, &paint_of(c), FillRule::Winding, tf, if m { self.mask_cache.as_ref().map(|c| &c.1) } else { None });
         }
     }
     pub fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, w: f32, c: Color) {
+        let e = r + w;
+        if self.outside_clip(cx - e, cy - e, e * 2.0, e * 2.0) {
+            return;
+        }
         if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
             let tf = self.tf();
-            self.pm.stroke_path(&p, &paint_of(c), &Stroke { width: w, ..Stroke::default() }, tf, None);
+            let m = self.need_mask(cx - e, cy - e, e * 2.0, e * 2.0);
+            self.pm.stroke_path(&p, &paint_of(c), &Stroke { width: w, ..Stroke::default() }, tf, if m { self.mask_cache.as_ref().map(|c| &c.1) } else { None });
         }
     }
     pub fn polyline(&mut self, pts: &[(f32, f32)], w: f32, c: Color) {
@@ -281,9 +322,15 @@ impl<'a> Canvas<'a> {
             pb.line_to(p.0, p.1);
         }
         if let Some(path) = pb.finish() {
+            let b = path.bounds();
+            let (bx, by, bw, bh) = (b.x() - w, b.y() - w, b.width() + w * 2.0, b.height() + w * 2.0);
+            if self.outside_clip(bx, by, bw, bh) {
+                return;
+            }
             let stroke = Stroke { width: w, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
             let tf = self.tf();
-            self.pm.stroke_path(&path, &paint_of(c), &stroke, tf, None);
+            let m = self.need_mask(bx, by, bw, bh);
+            self.pm.stroke_path(&path, &paint_of(c), &stroke, tf, if m { self.mask_cache.as_ref().map(|c| &c.1) } else { None });
         }
     }
     pub fn polygon(&mut self, pts: &[(f32, f32)], c: Color) {
@@ -444,9 +491,13 @@ impl<'a> Canvas<'a> {
         }
         let sx = w / img.width() as f32;
         let sy = h / img.height() as f32;
+        if self.outside_clip(x, y, w, h) {
+            return;
+        }
         let tf = Transform::from_row(sx * self.scale, 0.0, 0.0, sy * self.scale, (x + self.dx) * self.scale, (y + self.dy) * self.scale);
         let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
-        self.pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
+        let m = self.need_mask(x, y, w, h);
+        self.pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, if m { self.mask_cache.as_ref().map(|c| &c.1) } else { None });
     }
     /// Paint `img` scaled to (iw, ih) with its top-left at (ix, iy), tiled in x and/or y
     /// when `repeat` says so, clipped to the (rounded) box (x, y, w, h). This is how CSS
@@ -479,9 +530,13 @@ impl<'a> Canvas<'a> {
         } else {
             Rect::from_xywh(x0, y0, x1 - x0, y1 - y0).map(PathBuilder::from_rect)
         };
+        if self.outside_clip(x0, y0, x1 - x0, y1 - y0) {
+            return;
+        }
         if let Some(path) = path {
             let tf = self.tf();
-            self.pm.fill_path(&path, &paint, FillRule::Winding, tf, None);
+            let m = self.need_mask(x0, y0, x1 - x0, y1 - y0);
+            self.pm.fill_path(&path, &paint, FillRule::Winding, tf, if m { self.mask_cache.as_ref().map(|c| &c.1) } else { None });
         }
     }
     /// Blit a pixmap already at device scale, at logical position.
@@ -502,9 +557,15 @@ impl<'a> Canvas<'a> {
     fn blit_sub(&mut self, src: &Pixmap, sx: i32, sy: i32, w: i32, h: i32, dx: i32, dy: i32, op: u32) {
         let sw = src.width() as i32;
         let (dw, dh) = (self.pm.width() as i32, self.pm.height() as i32);
-        // clip against the destination
-        let (cx0, cy0) = ((-dx).max(0), (-dy).max(0));
-        let (cx1, cy1) = (w.min(dw - dx), h.min(dh - dy));
+        // clip against the destination, and the clip rect
+        let (mut cx0, mut cy0) = ((-dx).max(0), (-dy).max(0));
+        let (mut cx1, mut cy1) = (w.min(dw - dx), h.min(dh - dy));
+        if let Some((k0, k1, k2, k3)) = self.device_clip() {
+            cx0 = cx0.max(k0 - dx);
+            cy0 = cy0.max(k1 - dy);
+            cx1 = cx1.min(k2 - dx);
+            cy1 = cy1.min(k3 - dy);
+        }
         if cx1 <= cx0 || cy1 <= cy0 || w <= 0 || h <= 0 {
             return;
         }

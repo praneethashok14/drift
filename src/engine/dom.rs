@@ -276,7 +276,7 @@ impl Document {
         let Some(p) = self.nodes[id].parent else { return vec![] };
         let sibs = &self.nodes[p].children;
         let pos = sibs.iter().position(|&s| s == id).unwrap_or(0);
-        sibs[..pos].iter().rev().copied().filter(|&s| self.element(s).is_some()).collect()
+        sibs[..pos].iter().rev().copied().filter(|&s| self.is_real_element(s)).collect()
     }
     /// Position among siblings with the same tag, and how many there are.
     pub fn type_index(&self, id: NodeId) -> (usize, usize) {
@@ -288,7 +288,11 @@ impl Document {
 
     pub fn element_index(&self, id: NodeId) -> (usize, usize) {
         let Some(p) = self.nodes[id].parent else { return (0, 1) };
-        let els: Vec<NodeId> = self.nodes[p].children.iter().copied().filter(|&s| self.element(s).is_some()).collect();
+        let els: Vec<NodeId> = self.nodes[p].children.iter().copied().filter(|&s| self.is_real_element(s)).collect();
         (els.iter().position(|&s| s == id).unwrap_or(0), els.len())
+    }
+    /// An element that isn't a generated `::before` / `::after` box.
+    pub fn is_real_element(&self, id: NodeId) -> bool {
+        self.element(id).is_some_and(|e| !e.tag.starts_with("::"))
     }
 }
