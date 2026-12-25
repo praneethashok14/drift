@@ -292,6 +292,7 @@ fn main() {
         }
         return;
     }
+    gfx::prewarm_fonts();
     if args.iter().any(|a| a == "--headless") {
         let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
         let (w, h) = get("--size").and_then(|s| s.split_once('x').map(|(a, b)| (a.parse().unwrap_or(1280.0), b.parse().unwrap_or(800.0)))).unwrap_or((1280.0, 800.0));

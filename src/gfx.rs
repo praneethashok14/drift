@@ -35,11 +35,29 @@ static FONT_DATA: [&[u8]; 12] = [
     include_bytes!("../assets/fonts/InstrumentSerif-Regular.ttf"),
 ];
 
+/// Drift's own fonts, shared by every thread. Each takes ~20 ms to parse (all
+/// twelve, one after another, held up startup by a fifth of a second), so
+/// `prewarm_fonts` parses them side by side in the background at launch; a font
+/// asked for before it's ready is parsed (or waited for) right then.
+static BUILTIN: [std::sync::OnceLock<fontdue::Font>; 12] = [const { std::sync::OnceLock::new() }; 12];
+
+fn builtin_font(id: FontId) -> &'static fontdue::Font {
+    BUILTIN[id].get_or_init(|| fontdue::Font::from_bytes(FONT_DATA[id], fontdue::FontSettings::default()).expect("font"))
+}
+
+pub fn prewarm_fonts() {
+    for id in 0..FONT_DATA.len() {
+        let _ = std::thread::Builder::new().name("font".into()).spawn(move || {
+            builtin_font(id);
+        });
+    }
+}
+
 pub struct Fonts {
-    fonts: Vec<fontdue::Font>,
     /// The system's fonts for scripts the bundled ones lack (CJK, Arabic, Indic...),
     /// loaded the first time a page needs one. Their ids follow the bundled fonts.
-    system: std::cell::OnceCell<Vec<fontdue::Font>>,
+    /// which font draws a character the built-in fonts lack (None: no font has it)
+    fallback_of: RefCell<HashMap<char, Option<usize>>>,
     advance: RefCell<HashMap<(FontId, char, u32), f32>>,
     glyphs: RefCell<HashMap<(FontId, char, u32), (fontdue::Metrics, Vec<u8>)>>,
 }
@@ -60,31 +78,26 @@ pub fn pick_font(family: FontFamily, weight: u16, italic: bool) -> FontId {
 
 impl Fonts {
     pub fn load() -> Fonts {
-        let fonts = FONT_DATA
-            .iter()
-            .map(|d| fontdue::Font::from_bytes(*d, fontdue::FontSettings::default()).expect("font"))
-            .collect();
-        Fonts { fonts, system: std::cell::OnceCell::new(), advance: RefCell::new(HashMap::new()), glyphs: RefCell::new(HashMap::new()) }
+        Fonts { fallback_of: RefCell::new(HashMap::new()), advance: RefCell::new(HashMap::new()), glyphs: RefCell::new(HashMap::new()) }
     }
 
-    fn font(&self, id: FontId) -> &fontdue::Font {
-        match id.checked_sub(self.fonts.len()) {
-            Some(i) => &self.system.get().expect("system fonts")[i],
-            None => &self.fonts[id],
-        }
+    fn builtin(&self, id: FontId) -> &'static fontdue::Font {
+        builtin_font(id)
     }
 
     fn resolve(&self, font: FontId, c: char) -> FontId {
-        if self.fonts[font].lookup_glyph_index(c) != 0 || c.is_whitespace() || c.is_control() {
+        if self.builtin(font).lookup_glyph_index(c) != 0 || c.is_whitespace() || c.is_control() {
             font
-        } else if self.fonts[FALLBACK].lookup_glyph_index(c) != 0 {
+        } else if self.builtin(FALLBACK).lookup_glyph_index(c) != 0 {
             FALLBACK
         } else {
-            let sys = self.system.get_or_init(load_system_fonts);
-            match sys.iter().position(|f| f.lookup_glyph_index(c) != 0) {
-                Some(i) => self.fonts.len() + i,
-                None => font,
+            if let Some(&known) = self.fallback_of.borrow().get(&c) {
+                return known.map_or(font, |i| FONT_DATA.len() + i);
             }
+            // the first system font that has it, loaded only now that it's needed
+            let found = system_fonts().iter().position(|f| f.covers(c) && f.face().is_some());
+            self.fallback_of.borrow_mut().insert(c, found);
+            found.map_or(font, |i| FONT_DATA.len() + i)
         }
     }
 
@@ -94,7 +107,11 @@ impl Fonts {
             return *w;
         }
         let f = self.resolve(font, c);
-        let w = if c == '\u{a0}' { self.font(f).metrics(' ', size).advance_width } else { self.font(f).metrics(c, size).advance_width };
+        let c = if c == '\u{a0}' { ' ' } else { c };
+        let w = match f.checked_sub(FONT_DATA.len()) {
+            Some(i) => system_fonts()[i].advance(c, size),
+            None => self.builtin(f).metrics(c, size).advance_width,
+        };
         self.advance.borrow_mut().insert(key, w);
         w
     }
@@ -104,10 +121,10 @@ impl Fonts {
     }
 
     pub fn ascent(&self, font: FontId, size: f32) -> f32 {
-        self.fonts[font].horizontal_line_metrics(size).map(|m| m.ascent).unwrap_or(size * 0.8)
+        self.builtin(font).horizontal_line_metrics(size).map(|m| m.ascent).unwrap_or(size * 0.8)
     }
     pub fn descent(&self, font: FontId, size: f32) -> f32 {
-        self.fonts[font].horizontal_line_metrics(size).map(|m| -m.descent).unwrap_or(size * 0.2)
+        self.builtin(font).horizontal_line_metrics(size).map(|m| -m.descent).unwrap_or(size * 0.2)
     }
 
     /// Truncate text with ellipsis to fit width.
@@ -134,7 +151,10 @@ impl Fonts {
         let key = (font, c, (px * 4.0) as u32);
         if !self.glyphs.borrow().contains_key(&key) {
             let real = self.resolve(font, c);
-            let g = self.font(real).rasterize(c, px);
+            let g = match real.checked_sub(FONT_DATA.len()) {
+                Some(i) => system_fonts()[i].rasterize(c, px),
+                None => self.builtin(real).rasterize(c, px),
+            };
             let mut cache = self.glyphs.borrow_mut();
             if cache.len() > 20000 {
                 cache.clear();
@@ -677,6 +697,131 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// A CSS gradient filling the rounded box (x, y, w, h). `shape` gives the gradient
+    /// line (linear: start and end points; radial: centre and radii); `stops` are
+    /// (position along it, colour), positions in order but possibly outside 0..1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn css_gradient(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, shape: GradShape, stops: &[(f32, Color)], repeat: bool) {
+        if w <= 0.0 || h <= 0.0 || stops.is_empty() || self.outside_clip(x, y, w, h) {
+            return;
+        }
+        if stops.len() == 1 {
+            return self.fill_rrect(x, y, w, h, r, stops[0].1);
+        }
+        let p0 = stops[0].0;
+        let pn = stops[stops.len() - 1].0.max(p0 + 1e-4);
+        // tiny-skia wants stops in 0..1: stretch the gradient line over [p0, pn]
+        let remap = repeat || p0 < 0.0 || pn > 1.0;
+        let (a, b) = if remap { (p0, pn) } else { (0.0, 1.0) };
+        let gs: Vec<tiny_skia::GradientStop> = stops
+            .iter()
+            .map(|&(p, c)| tiny_skia::GradientStop::new(((p - a) / (b - a)).clamp(0.0, 1.0), tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a)))
+            .collect();
+        let mode = if repeat { tiny_skia::SpreadMode::Repeat } else { tiny_skia::SpreadMode::Pad };
+        let shader = match shape {
+            GradShape::Linear((sx, sy), (ex, ey)) => {
+                let (dx, dy) = (ex - sx, ey - sy);
+                let s0 = tiny_skia::Point::from_xy(sx + dx * a, sy + dy * a);
+                let s1 = tiny_skia::Point::from_xy(sx + dx * b, sy + dy * b);
+                tiny_skia::LinearGradient::new(s0, s1, gs, mode, Transform::identity())
+            }
+            GradShape::Radial((cx, cy), rx, ry) => {
+                let rx = rx.max(0.01);
+                let c = tiny_skia::Point::from_xy(cx, cy);
+                let tf = Transform::from_translate(cx, cy).pre_scale(1.0, ry.max(0.01) / rx).pre_translate(-cx, -cy);
+                if remap {
+                    // only the outer end can move for a radial gradient
+                    let gs2: Vec<tiny_skia::GradientStop> = stops
+                        .iter()
+                        .map(|&(p, c)| tiny_skia::GradientStop::new((p / pn).clamp(0.0, 1.0), tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a)))
+                        .collect();
+                    tiny_skia::RadialGradient::new(c, c, rx * pn, gs2, mode, tf)
+                } else {
+                    tiny_skia::RadialGradient::new(c, c, rx, gs, mode, tf)
+                }
+            }
+        };
+        let Some(shader) = shader else {
+            return self.fill_rrect(x, y, w, h, r, stops[stops.len() - 1].1);
+        };
+        let paint = Paint { shader, anti_alias: true, ..Paint::default() };
+        let path = if r > 0.0 { rrect_path(x, y, w, h, r) } else { Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect) };
+        if let Some(path) = path {
+            let tf = self.tf();
+            let m = self.need_mask(x, y, w, h);
+            self.pm.fill_path(&path, &paint, FillRule::Winding, tf, if m { self.mask_cache.as_ref().map(|c| &c.1) } else { None });
+        }
+    }
+
+    /// A CSS outer box-shadow of the rounded box (x, y, w, h): drawn only outside it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn box_shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, dx: f32, dy: f32, blur: f32, spread: f32, c: Color) {
+        if c.a == 0 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let s = self.scale;
+        let pad = blur * 1.5 + 1.0;
+        let (sx, sy, sw, sh) = (x + dx - spread, y + dy - spread, w + spread * 2.0, h + spread * 2.0);
+        if sw <= 0.0 || sh <= 0.0 {
+            return;
+        }
+        let (ox, oy) = (sx - pad, sy - pad);
+        if self.outside_clip(ox, oy, sw + pad * 2.0, sh + pad * 2.0) {
+            return;
+        }
+        let (pw, ph) = (((sw + pad * 2.0) * s).ceil() as u32, ((sh + pad * 2.0) * s).ceil() as u32);
+        if (pw as u64) * (ph as u64) > 6_000_000 {
+            // too big to blur every frame: the cheap rim
+            return self.shadow_ring(x, y, w, h, r, blur, c);
+        }
+        let key = (pw, ph, (r * 8.0) as i32, (blur * 8.0) as i32, (spread * 8.0) as i32, ((dx * 8.0) as i32, (dy * 8.0) as i32), (c.r, c.g, c.b, c.a), s.to_bits());
+        let cached = BOX_SHADOWS.with(|m| m.borrow().get(&key).cloned());
+        let spm = match cached {
+            Some(p) => p,
+            None => {
+                let Some(mut spm) = Pixmap::new(pw.max(1), ph.max(1)) else { return };
+                let tf = Transform::from_scale(s, s);
+                if let Some(path) = rrect_path(pad, pad, sw, sh, (r + spread).max(0.0)) {
+                    spm.fill_path(&path, &paint_of(Color::rgba(0, 0, 0, 255)), FillRule::Winding, tf, None);
+                }
+                // three box blurs make a Gaussian of sigma = blur / 2
+                let rad = ((blur / 2.0) * s).round() as usize;
+                let (wi, hi) = (pw as usize, ph as usize);
+                let mut a: Vec<u8> = spm.data().chunks_exact(4).map(|p| p[3]).collect();
+                if rad > 0 {
+                    let mut tmp = vec![0u8; a.len()];
+                    for _ in 0..3 {
+                        box_blur_h(&a, &mut tmp, wi, hi, rad);
+                        box_blur_v(&tmp, &mut a, wi, hi, rad);
+                    }
+                }
+                let data = spm.data_mut();
+                for (i, &al) in a.iter().enumerate() {
+                    let al = al as u32 * c.a as u32 / 255;
+                    data[i * 4] = (c.r as u32 * al / 255) as u8;
+                    data[i * 4 + 1] = (c.g as u32 * al / 255) as u8;
+                    data[i * 4 + 2] = (c.b as u32 * al / 255) as u8;
+                    data[i * 4 + 3] = al as u8;
+                }
+                // an outer shadow isn't drawn under the box itself
+                if let Some(path) = rrect_path(pad + spread - dx, pad + spread - dy, w, h, r) {
+                    let clear = Paint { blend_mode: tiny_skia::BlendMode::Clear, anti_alias: true, ..Paint::default() };
+                    spm.fill_path(&path, &clear, FillRule::Winding, tf, None);
+                }
+                let spm = std::rc::Rc::new(spm);
+                BOX_SHADOWS.with(|m| {
+                    let mut m = m.borrow_mut();
+                    if m.len() > 64 {
+                        m.clear();
+                    }
+                    m.insert(key, spm.clone());
+                });
+                spm
+            }
+        };
+        self.blit(&spm, ox, oy, 1.0);
+    }
+
     /// Multi-stop diagonal gradient (Arc/Zen style space background). With 3 stops the
     /// third colour blooms from the bottom-right corner as a soft radial wash.
     pub fn stops_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, stops: &[Color]) {
@@ -731,6 +876,67 @@ impl<'a> Canvas<'a> {
 }
 
 /// Build a 128x128 tile of monochrome noise for the grain overlay.
+/// The line a CSS gradient runs along.
+pub enum GradShape {
+    Linear((f32, f32), (f32, f32)),
+    Radial((f32, f32), f32, f32),
+}
+
+type BoxShadowKey = (u32, u32, i32, i32, i32, (i32, i32), (u8, u8, u8, u8), u32);
+thread_local! {
+    static BOX_SHADOWS: std::cell::RefCell<std::collections::HashMap<BoxShadowKey, std::rc::Rc<Pixmap>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// One horizontal box-blur pass of radius r over a w x h alpha image.
+fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let div = (2 * r + 1) as u32;
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let out = &mut dst[y * w..(y + 1) * w];
+        let mut sum: u32 = 0;
+        for i in 0..=r.min(w - 1) {
+            sum += row[i] as u32;
+        }
+        for x in 0..w {
+            out[x] = (sum / div) as u8;
+            if x + r + 1 < w {
+                sum += row[x + r + 1] as u32;
+            }
+            if x >= r {
+                sum -= row[x - r] as u32;
+            }
+        }
+    }
+}
+
+/// One vertical box-blur pass.
+fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let div = (2 * r + 1) as u32;
+    let mut sums = vec![0u32; w];
+    for y in 0..=r.min(h - 1) {
+        for x in 0..w {
+            sums[x] += src[y * w + x] as u32;
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            dst[y * w + x] = (sums[x] / div) as u8;
+        }
+        if y + r + 1 < h {
+            let o = (y + r + 1) * w;
+            for x in 0..w {
+                sums[x] += src[o + x] as u32;
+            }
+        }
+        if y >= r {
+            let o = (y - r) * w;
+            for x in 0..w {
+                sums[x] -= src[o + x] as u32;
+            }
+        }
+    }
+}
+
 pub fn noise_tile() -> Pixmap {
     let n = 128u32;
     let mut pm = Pixmap::new(n, n).unwrap();
@@ -776,7 +982,8 @@ pub fn color_wheel(size: u32, dark: bool) -> Pixmap {
 
 /// Fonts the system offers for scripts Drift's bundled fonts don't cover, best first.
 /// Only files that exist are loaded; a missing one is simply skipped.
-fn load_system_fonts() -> Vec<fontdue::Font> {
+/// Font files to fall back to for characters Drift's own fonts don't have, best first.
+fn system_font_files() -> Vec<(std::path::PathBuf, u32)> {
     let mut files: Vec<(std::path::PathBuf, u32)> = vec![];
     if cfg!(target_os = "windows") {
         let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts");
@@ -832,12 +1039,105 @@ fn load_system_fonts() -> Vec<fontdue::Font> {
         found.dedup_by(|a, b| a.0 == b.0);
         files.extend(found.into_iter().map(|(_, p)| (p, 0)));
     }
+    files.truncate(10);
     files
-        .into_iter()
-        .filter_map(|(p, idx)| {
-            let data = std::fs::read(&p).ok()?;
-            fontdue::Font::from_bytes(data, fontdue::FontSettings { collection_index: idx, ..Default::default() }).ok()
-        })
-        .take(8)
-        .collect()
+}
+
+/// A fallback font on disk. What characters it has is read from its character map
+/// when first asked, and its glyphs are drawn from its outlines one by one as
+/// they're needed: loading a CJK font whole (tens of thousands of glyphs) took
+/// half a second the first time a page showed a Chinese or Japanese word.
+struct SysFont {
+    path: std::path::PathBuf,
+    index: u32,
+    coverage: std::sync::OnceLock<std::collections::HashSet<u32>>,
+    face: std::sync::OnceLock<Option<ttf_parser::Face<'static>>>,
+}
+
+impl SysFont {
+    fn covers(&self, c: char) -> bool {
+        self.coverage
+            .get_or_init(|| {
+                let mut set = std::collections::HashSet::new();
+                if let Ok(data) = std::fs::read(&self.path) {
+                    if let Ok(face) = ttf_parser::Face::parse(&data, self.index) {
+                        if let Some(cmap) = face.tables().cmap {
+                            for st in cmap.subtables {
+                                if st.is_unicode() {
+                                    st.codepoints(|cp| {
+                                        if st.glyph_index(cp).map_or(false, |g| g.0 != 0) {
+                                            set.insert(cp);
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                set
+            })
+            .contains(&(c as u32))
+    }
+
+    /// The font's outlines, read straight from the file (kept for the rest of the run).
+    fn face(&self) -> Option<&ttf_parser::Face<'static>> {
+        self.face
+            .get_or_init(|| {
+                let data: &'static [u8] = Box::leak(std::fs::read(&self.path).ok()?.into_boxed_slice());
+                ttf_parser::Face::parse(data, self.index).ok()
+            })
+            .as_ref()
+    }
+
+    fn advance(&self, c: char, size: f32) -> f32 {
+        let Some(face) = self.face() else { return size * 0.5 };
+        let k = size / face.units_per_em() as f32;
+        face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).map_or(size * 0.5, |a| a as f32 * k)
+    }
+
+    /// The glyph's coverage bitmap at px, laid out the way fontdue lays out its own.
+    fn rasterize(&self, c: char, px: f32) -> (fontdue::Metrics, Vec<u8>) {
+        let mut m = fontdue::Metrics { advance_width: self.advance(c, px), ..Default::default() };
+        let Some(face) = self.face() else { return (m, vec![]) };
+        let Some(gid) = face.glyph_index(c) else { return (m, vec![]) };
+        let k = px / face.units_per_em() as f32;
+        struct Pb(PathBuilder, f32);
+        impl ttf_parser::OutlineBuilder for Pb {
+            fn move_to(&mut self, x: f32, y: f32) { self.0.move_to(x * self.1, -y * self.1) }
+            fn line_to(&mut self, x: f32, y: f32) { self.0.line_to(x * self.1, -y * self.1) }
+            fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) { self.0.quad_to(x1 * self.1, -y1 * self.1, x * self.1, -y * self.1) }
+            fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+                self.0.cubic_to(x1 * self.1, -y1 * self.1, x2 * self.1, -y2 * self.1, x * self.1, -y * self.1)
+            }
+            fn close(&mut self) { self.0.close() }
+        }
+        let mut pb = Pb(PathBuilder::new(), k);
+        if face.outline_glyph(gid, &mut pb).is_none() {
+            return (m, vec![]);
+        }
+        let Some(path) = pb.0.finish() else { return (m, vec![]) };
+        // the path is y-down: its top is the glyph's highest point
+        let b = path.bounds();
+        let (x0, y0) = (b.left().floor() as i32, b.top().floor() as i32);
+        let (w, h) = ((b.right().ceil() as i32 - x0).max(1) as u32, (b.bottom().ceil() as i32 - y0).max(1) as u32);
+        let Some(mut pm) = Pixmap::new(w, h) else { return (m, vec![]) };
+        pm.fill_path(&path, &paint_of(Color::rgba(0, 0, 0, 255)), FillRule::Winding, Transform::from_translate(-x0 as f32, -y0 as f32), None);
+        m.xmin = x0;
+        m.ymin = -(y0 + h as i32);
+        m.width = w as usize;
+        m.height = h as usize;
+        m.bounds = fontdue::OutlineBounds { xmin: b.left(), ymin: -b.bottom(), width: b.width(), height: b.height() };
+        (m, pm.data().chunks_exact(4).map(|p| p[3]).collect())
+    }
+}
+
+/// The fallback fonts, shared by every thread: each is loaded once per run.
+fn system_fonts() -> &'static [SysFont] {
+    static FONTS: std::sync::OnceLock<Vec<SysFont>> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        system_font_files()
+            .into_iter()
+            .map(|(path, index)| SysFont { path, index, coverage: std::sync::OnceLock::new(), face: std::sync::OnceLock::new() })
+            .collect()
+    })
 }

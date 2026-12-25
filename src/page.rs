@@ -5,7 +5,7 @@ use crate::engine::dom::{Document, NodeId, NodeKind};
 use crate::engine::layout::{FormState, InputKind, Item, Layout, LayoutResult, R};
 use crate::engine::style::{self, BgSize, Color, Len, Style};
 use crate::engine::html;
-use crate::gfx::{Canvas, Fonts};
+use crate::gfx::{Canvas, Fonts, GradShape};
 use crate::net::{self, Jar, Url};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
@@ -424,9 +424,9 @@ pub struct Fetcher {
     pub jar: Option<Jar>,
 }
 
-fn ua_sheet() -> Stylesheet {
-    static UA: std::sync::OnceLock<Stylesheet> = std::sync::OnceLock::new();
-    UA.get_or_init(|| css::parse_stylesheet(style::UA_CSS, 1000.0)).clone()
+fn ua_sheet() -> Arc<Stylesheet> {
+    static UA: std::sync::OnceLock<Arc<Stylesheet>> = std::sync::OnceLock::new();
+    UA.get_or_init(|| Arc::new(css::parse_stylesheet(style::UA_CSS, 1000.0))).clone()
 }
 
 /// Inline `<svg>` drawings become images: each gets a `src` holding its own markup as a
@@ -558,6 +558,8 @@ pub struct Page {
     /// The document layout reads: `doc` plus generated ::before / ::after boxes
     /// (None when there are none). `styles` covers its nodes.
     layout_doc: Option<(Arc<Document>, usize)>, // with the address of the doc it came from
+    /// parsed stylesheets by a hash of their text and the viewport
+    sheet_cache: HashMap<u64, Arc<Stylesheet>>,
     pub images: HashMap<String, Arc<Pixmap>>,
     pub image_dims: HashMap<String, (u32, u32)>,
     pub layout: Option<LayoutResult>,
@@ -608,6 +610,7 @@ impl Page {
             styled_h: 0.0,
             styles: vec![],
             layout_doc: None,
+            sheet_cache: HashMap::new(),
             images: HashMap::new(),
             image_dims: HashMap::new(),
             layout: None,
@@ -737,22 +740,35 @@ impl Page {
 
     fn restyle_inner(&mut self, vw: f32) {
         if let Some(doc) = &self.doc {
-            let mut sheets: Vec<(Stylesheet, u8)> = vec![(ua_sheet(), 0)];
+            let mut sheets: Vec<(Arc<Stylesheet>, u8)> = vec![(ua_sheet(), 0)];
             if self.js.is_some() {
-                sheets.push((css::parse_stylesheet("noscript { display: none }", vw), 0));
+                sheets.push((Arc::new(css::parse_stylesheet("noscript { display: none }", vw)), 0));
             }
             if !self.boost.reader {
+                // parsed once for each text and viewport: a page restyles again and
+                // again as scripts run, and its stylesheets rarely change between
+                let vh = style::view_h();
+                let mut used = std::collections::HashSet::new();
                 for c in &self.css {
-                    sheets.push((css::parse_stylesheet(c, vw), 1));
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    c.hash(&mut h);
+                    vw.to_bits().hash(&mut h);
+                    vh.to_bits().hash(&mut h);
+                    let key = h.finish();
+                    used.insert(key);
+                    let sheet = self.sheet_cache.entry(key).or_insert_with(|| Arc::new(css::parse_stylesheet(c, vw))).clone();
+                    sheets.push((sheet, 1));
                 }
+                self.sheet_cache.retain(|k, _| used.contains(k));
             }
             self.styled_w = vw;
             self.styled_h = style::view_h();
             if self.boost.reader {
-                sheets.push((css::parse_stylesheet(crate::internal::READER_CSS, vw), 2));
+                sheets.push((Arc::new(css::parse_stylesheet(crate::internal::READER_CSS, vw)), 2));
             }
             if let Some(b) = self.boost.stylesheet(vw) {
-                sheets.push((b, 3));
+                sheets.push((Arc::new(b), 3));
             }
             let (ldoc, styles) = style::compute_full(doc, &sheets, vw);
             self.styles = styles;
@@ -1004,12 +1020,30 @@ impl Page {
                         cv.fill_rect(*x, y - size * 0.3, w, (size / 14.0).max(1.0), c);
                     }
                 }
-                Item::Image { r, src, radius } => {
+                Item::Image { r, src, fit, .. } => {
                     if let Some(img) = self.images.get(src) {
-                        if *radius > 0.0 {
+                        let (nw, nh) = (img.width() as f32, img.height() as f32);
+                        if *fit == 0 || nw <= 0.0 || nh <= 0.0 {
                             cv.image(img, r.x, r.y, r.w, r.h);
                         } else {
-                            cv.image(img, r.x, r.y, r.w, r.h);
+                            // contain / cover / none / scale-down: the image keeps its shape, centred
+                            let (kc, kv) = ((r.w / nw).min(r.h / nh), (r.w / nw).max(r.h / nh));
+                            let k = match fit { 1 => kc, 2 => kv, 3 => 1.0, _ => kc.min(1.0) };
+                            let (iw, ih) = (nw * k, nh * k);
+                            let (ix, iy) = (r.x + (r.w - iw) / 2.0, r.y + (r.h - ih) / 2.0);
+                            if iw > r.w + 0.5 || ih > r.h + 0.5 {
+                                let saved = cv.clip;
+                                let mut c = (r.x, r.y, r.w, r.h);
+                                if let Some((px, py, pw, ph)) = saved {
+                                    let (x0, y0) = (c.0.max(px), c.1.max(py));
+                                    c = (x0, y0, ((c.0 + c.2).min(px + pw) - x0).max(0.0), ((c.1 + c.3).min(py + ph) - y0).max(0.0));
+                                }
+                                cv.clip = Some(c);
+                                cv.image(img, ix, iy, iw, ih);
+                                cv.clip = saved;
+                            } else {
+                                cv.image(img, ix, iy, iw, ih);
+                            }
                         }
                     } else {
                         cv.fill_rect(r.x, r.y, r.w, r.h, col(Color::rgba(0, 0, 0, 14)));
@@ -1097,6 +1131,19 @@ impl Page {
                 }
                 Item::Caret { x, y, h, .. } => cv.fill_rect(*x, *y, 1.5, *h, Color::rgb(30, 90, 250)),
                 Item::Clip { .. } | Item::Unclip => {}
+                Item::Shadow { r, radius, s } => {
+                    cv.box_shadow(r.x, r.y, r.w, r.h, *radius, s.dx, s.dy, s.blur, s.spread, col(s.color));
+                }
+                Item::Gradient { r, radius, g, tile } => {
+                    let t = tile.unwrap_or(*r);
+                    let (x0, y0, x1, y1) = (t.x.max(r.x), t.y.max(r.y), (t.x + t.w).min(r.x + r.w), (t.y + t.h).min(r.y + r.h));
+                    if x1 > x0 && y1 > y0 {
+                        let rad = if tile.is_some() { 0.0 } else { *radius };
+                        let (shape, len) = gradient_shape(g, t);
+                        let stops = gradient_stops(g, len, &col);
+                        cv.css_gradient(x0, y0, x1 - x0, y1 - y0, rad, shape, &stops, g.repeating);
+                    }
+                }
             }
         }
         cv.clip = base_clip;
@@ -1424,5 +1471,113 @@ pub fn timing(stage: &str, t0: std::time::Instant, n: usize) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("DRIFT_TIMING").is_some()) {
         eprintln!("[timing] {stage:6} {:7.1} ms  ({n})", t0.elapsed().as_secs_f64() * 1000.0);
+    }
+}
+
+
+/// The line a CSS gradient runs along in the box t, and that line's length.
+fn gradient_shape(g: &crate::engine::style::Gradient, t: crate::engine::layout::R) -> (GradShape, f32) {
+    if g.radial {
+        let cx = t.x + g.center.0.resolve(t.w);
+        let cy = t.y + g.center.1.resolve(t.h);
+        // farthest-corner, the default size
+        let dx = (cx - t.x).abs().max((t.x + t.w - cx).abs());
+        let dy = (cy - t.y).abs().max((t.y + t.h - cy).abs());
+        if g.circle {
+            let rr = (dx * dx + dy * dy).sqrt();
+            (GradShape::Radial((cx, cy), rr, rr), rr)
+        } else {
+            let k = std::f32::consts::SQRT_2;
+            (GradShape::Radial((cx, cy), dx * k, dy * k), dx * k)
+        }
+    } else {
+        let a = g.angle.to_radians();
+        let (sx, sy) = (a.sin(), -a.cos());
+        // the line is long enough that the corners get the end colours
+        let len = (t.w * sx).abs() + (t.h * sy).abs();
+        let (cx, cy) = (t.x + t.w / 2.0, t.y + t.h / 2.0);
+        let (hx, hy) = (sx * len / 2.0, sy * len / 2.0);
+        (GradShape::Linear((cx - hx, cy - hy), (cx + hx, cy + hy)), len)
+    }
+}
+
+/// The stops of g as (fraction of the line, colour): missing positions spread
+/// evenly between their neighbours, and none goes back before an earlier one.
+fn gradient_stops(g: &crate::engine::style::Gradient, len: f32, col: &dyn Fn(Color) -> Color) -> Vec<(f32, Color)> {
+    let n = g.stops.len();
+    let mut pos: Vec<Option<f32>> = g.stops.iter().map(|(_, p)| p.map(|l| if len > 0.0 { l.resolve(len) / len } else { 0.0 })).collect();
+    if pos[0].is_none() {
+        pos[0] = Some(0.0);
+    }
+    if pos[n - 1].is_none() {
+        pos[n - 1] = Some(if n == 1 { 0.0 } else { 1.0 });
+    }
+    let mut last = pos[0].unwrap();
+    for p in pos.iter_mut() {
+        if let Some(v) = p {
+            if *v < last {
+                *v = last;
+            }
+            last = *v;
+        }
+    }
+    let mut i = 0;
+    while i < n {
+        if pos[i].is_none() {
+            let a = i - 1;
+            let mut b = i;
+            while pos[b].is_none() {
+                b += 1;
+            }
+            let (pa, pb) = (pos[a].unwrap(), pos[b].unwrap());
+            for k in a + 1..b {
+                pos[k] = Some(pa + (pb - pa) * (k - a) as f32 / (b - a) as f32);
+            }
+            i = b;
+        }
+        i += 1;
+    }
+    g.stops.iter().zip(pos).map(|((c, _), p)| (p.unwrap(), col(*c))).collect()
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// Times style and layout of a saved page: DRIFT_BENCH_HTML and DRIFT_BENCH_CSS
+    /// name its HTML and its stylesheets. `cargo test --release bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn style_and_layout() {
+        let (Ok(h), Ok(c)) = (std::env::var("DRIFT_BENCH_HTML"), std::env::var("DRIFT_BENCH_CSS")) else { return };
+        let html = std::fs::read_to_string(h).unwrap();
+        let css = std::fs::read_to_string(c).unwrap();
+        let runs: usize = std::env::var("DRIFT_BENCH_RUNS").ok().and_then(|r| r.parse().ok()).unwrap_or(5);
+        let vw = 1150.0;
+        let t = std::time::Instant::now();
+        let doc = crate::engine::html::parse(&html);
+        eprintln!("parse html  {:7.1} ms  ({} nodes)", t.elapsed().as_secs_f64() * 1e3, doc.nodes.len());
+        let t = std::time::Instant::now();
+        let fonts = Fonts::load();
+        eprintln!("fonts       {:7.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        let images = HashMap::new();
+        let form = FormState { values: HashMap::new(), checked: HashMap::new(), focused: None };
+        for _ in 0..runs {
+            let t = std::time::Instant::now();
+            let sheets = vec![(ua_sheet(), 0u8), (Arc::new(css::parse_stylesheet(&css, vw)), 1)];
+            let t1 = t.elapsed();
+            let (ldoc, styles) = style::compute_full(&doc, &sheets, vw);
+            let t2 = t.elapsed();
+            let d = ldoc.as_ref().unwrap_or(&doc);
+            let res = Layout::new(d, &styles, &fonts, &images, &form).run(vw);
+            let t3 = t.elapsed();
+            eprintln!(
+                "css {:6.1}  style {:6.1}  layout {:6.1} ms  ({} items)",
+                t1.as_secs_f64() * 1e3,
+                (t2 - t1).as_secs_f64() * 1e3,
+                (t3 - t2).as_secs_f64() * 1e3,
+                res.out.items.len()
+            );
+        }
     }
 }

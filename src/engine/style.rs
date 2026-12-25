@@ -371,6 +371,126 @@ impl Vars {
 /// `background-size`
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BgSize { Auto, Cover, Contain, Len(Len, Len) }
+
+/// A CSS linear or radial gradient.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    pub radial: bool,
+    pub repeating: bool,
+    /// linear: degrees, 0 = to top, clockwise
+    pub angle: f32,
+    /// radial: a circle (else an ellipse fitted to the box), and its centre
+    pub circle: bool,
+    pub center: (Len, Len),
+    /// colour and position along the line (None = spread evenly)
+    pub stops: Vec<(Color, Option<Len>)>,
+}
+
+/// One outer `box-shadow`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shadow {
+    pub dx: f32,
+    pub dy: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Color,
+}
+
+fn parse_gradient(v: &str, current: Color, em: f32, vw: f32) -> Option<Gradient> {
+    let lv = v.trim().to_ascii_lowercase();
+    let open = lv.find('(')?;
+    let fname = lv[..open].trim();
+    let fname = fname.strip_prefix("-webkit-").unwrap_or(fname);
+    let (radial, repeating) = match fname {
+        "linear-gradient" => (false, false),
+        "repeating-linear-gradient" => (false, true),
+        "radial-gradient" => (true, false),
+        "repeating-radial-gradient" => (true, true),
+        _ => return None,
+    };
+    let close = lv.rfind(')')?;
+    let inner = &v.trim()[open + 1..close];
+    let parts = split_top(inner, ',');
+    let mut g = Gradient { radial, repeating, angle: 180.0, circle: false, center: (Len::Percent(50.0), Len::Percent(50.0)), stops: vec![] };
+    for (k, part) in parts.iter().enumerate() {
+        let toks = split_top(part.trim(), ' ');
+        let Some(first) = toks.first() else { continue };
+        if let Some(c) = parse_color(first, current) {
+            let pos = toks.get(1).and_then(|t| parse_len(t, em, vw));
+            g.stops.push((c, pos));
+            // "red 10% 20%": a second position repeats the colour there
+            if let Some(p2) = toks.get(2).and_then(|t| parse_len(t, em, vw)) {
+                g.stops.push((c, Some(p2)));
+            }
+            continue;
+        }
+        if k != 0 {
+            continue; // a colour hint: not drawn
+        }
+        let pl = part.trim().to_ascii_lowercase();
+        if radial {
+            g.circle = pl.contains("circle");
+            if let Some(at) = pl.find("at ") {
+                g.center = parse_bg_pos(&pl[at + 3..], em, vw);
+            }
+        } else if let Some(side) = pl.strip_prefix("to ") {
+            let has = |w: &str| side.split_whitespace().any(|x| x == w);
+            g.angle = match (has("top"), has("bottom"), has("left"), has("right")) {
+                (true, _, false, false) => 0.0,
+                (_, true, false, false) => 180.0,
+                (false, false, true, _) => 270.0,
+                (false, false, _, true) => 90.0,
+                (true, _, _, true) => 45.0,
+                (_, true, _, true) => 135.0,
+                (_, true, true, _) => 225.0,
+                (true, _, true, _) => 315.0,
+                _ => 180.0,
+            };
+        } else if let Some(a) = parse_angle(&pl) {
+            g.angle = a;
+        }
+    }
+    (g.stops.len() >= 1).then_some(g)
+}
+
+fn parse_angle(s: &str) -> Option<f32> {
+    let s = s.trim();
+    let num = |t: &str| t.trim().parse::<f32>().ok();
+    if let Some(v) = s.strip_suffix("deg") { return num(v); }
+    if let Some(v) = s.strip_suffix("grad") { return num(v).map(|x| x * 0.9); }
+    if let Some(v) = s.strip_suffix("rad") { return num(v).map(|x| x.to_degrees()); }
+    if let Some(v) = s.strip_suffix("turn") { return num(v).map(|x| x * 360.0); }
+    if s == "0" { return Some(0.0); }
+    None
+}
+
+/// The first outer shadow of a `box-shadow` list (inset shadows aren't drawn).
+fn parse_shadow(v: &str, current: Color, em: f32, vw: f32) -> Option<Shadow> {
+    for layer in split_top(v, ',') {
+        let toks = split_top(layer.trim(), ' ');
+        if toks.iter().any(|t| t.eq_ignore_ascii_case("inset")) {
+            continue;
+        }
+        let mut lens = vec![];
+        let mut color = None;
+        for t in &toks {
+            if let Some(c) = parse_color(t, current) {
+                color = Some(c);
+            } else if let Some(Len::Px(px)) = parse_len(t, em, vw) {
+                lens.push(px);
+            }
+        }
+        if lens.len() < 2 {
+            continue;
+        }
+        let color = color.unwrap_or(current);
+        if color.a == 0 {
+            continue;
+        }
+        return Some(Shadow { dx: lens[0], dy: lens[1], blur: lens.get(2).copied().unwrap_or(0.0).max(0.0), spread: lens.get(3).copied().unwrap_or(0.0), color });
+    }
+    None
+}
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FontFamily { Sans, Serif, Mono }
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -418,6 +538,13 @@ pub struct Style {
     pub bg_repeat: (bool, bool),
     /// mask-image: the box (its background) shows only where this image is opaque
     pub mask_image: Option<String>,
+    pub bg_gradient: Option<Arc<Gradient>>,
+    pub shadow: Option<Shadow>,
+    /// text-overflow: ellipsis
+    pub ellipsis: bool,
+    /// object-fit: 0 fill, 1 contain, 2 cover, 3 none, 4 scale-down
+    pub object_fit: u8,
+    pub text_indent: Len,
     /// `content` as written (for ::before / ::after); None = none / normal
     pub content: Option<Arc<str>>,
     pub mask_size: BgSize,
@@ -497,6 +624,11 @@ impl Default for Style {
             float: Float::None,
             background: Color::TRANSPARENT,
             content: None,
+            bg_gradient: None,
+            shadow: None,
+            ellipsis: false,
+            object_fit: 0,
+            text_indent: Len::Px(0.0),
             mask_image: None,
             mask_size: BgSize::Auto,
             mask_pos: (Len::Percent(0.0), Len::Percent(0.0)),
@@ -562,6 +694,7 @@ impl Style {
             family: p.family,
             line_height: p.line_height.map(|l| l), // already px; factor-based handled at apply
             text_align: p.text_align,
+            text_indent: p.text_indent,
             white_space: p.white_space,
             list_style: p.list_style,
             visible: p.visible,
@@ -612,9 +745,13 @@ fn copy_prop(name: &str, st: &mut Style, src: &Style) {
         "display" => st.display = src.display,
         "position" => st.position = src.position,
         "float" => st.float = src.float,
-        "background" => { st.background = src.background; st.bg_image = src.bg_image.clone(); st.bg_size = src.bg_size; st.bg_pos = src.bg_pos; st.bg_repeat = src.bg_repeat; }
+        "background" => { st.background = src.background; st.bg_image = src.bg_image.clone(); st.bg_gradient = src.bg_gradient.clone(); st.bg_size = src.bg_size; st.bg_pos = src.bg_pos; st.bg_repeat = src.bg_repeat; }
         "background-color" => st.background = src.background,
-        "background-image" => st.bg_image = src.bg_image.clone(),
+        "background-image" => { st.bg_image = src.bg_image.clone(); st.bg_gradient = src.bg_gradient.clone(); }
+        "box-shadow" => st.shadow = src.shadow,
+        "text-indent" => st.text_indent = src.text_indent,
+        "text-overflow" => st.ellipsis = src.ellipsis,
+        "object-fit" => st.object_fit = src.object_fit,
         "background-size" => st.bg_size = src.bg_size,
         "background-position" => st.bg_pos = src.bg_pos,
         "background-repeat" => st.bg_repeat = src.bg_repeat,
@@ -844,6 +981,24 @@ pub fn parse_color(s: &str, current: Color) -> Option<Color> {
 
 /// Parse a length. `em` = font-size, `rem` = root font size, `vw` uses viewport.
 /// Where `url(` ... `)` ends in `s` (which starts with `url(`), quotes respected.
+/// Where the function call starting at s (name then parentheses) ends, nesting included.
+fn call_end(s: &str) -> usize {
+    let mut depth = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    s.len()
+}
+
 fn url_end(s: &str) -> usize {
     let b = s.as_bytes();
     let mut i = 4;
@@ -1303,6 +1458,14 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
                 _ => st.display,
             }
         }
+        "box-shadow" | "-webkit-box-shadow" => st.shadow = if lv == "none" { None } else { parse_shadow(v, st.color, em, cx.vw) },
+        "text-overflow" => st.ellipsis = lv.contains("ellipsis"),
+        "object-fit" => st.object_fit = match lv.as_str() { "contain" => 1, "cover" => 2, "none" => 3, "scale-down" => 4, _ => 0 },
+        "text-indent" => {
+            if let Some(l) = len(v.split_whitespace().next().unwrap_or("")) {
+                st.text_indent = l;
+            }
+        }
         "content" => st.content = if lv == "none" || lv == "normal" { None } else { Some(Arc::from(v.trim())) },
         "position" => {
             st.position = match lv.as_str() {
@@ -1330,22 +1493,67 @@ fn apply(st: &mut Style, name: &str, raw: &str, cx: &Ctx) {
                     st.background = Color::TRANSPARENT;
                 }
                 st.bg_image = None;
+                st.bg_gradient = None;
                 return;
             }
-            // gradient → average first color
-            if lv.contains("gradient(") {
-                let inner = &v[v.find('(').unwrap() + 1..];
-                for part in split_top(inner.trim_end_matches(')'), ',') {
-                    let tok = part.trim();
-                    let c = tok.split_whitespace().next().unwrap_or("");
-                    let c = if c.contains('(') { tok.split(')').next().map(|x| format!("{})", x)).unwrap_or_default() } else { c.to_string() };
-                    if let Some(col) = parse_color(&c, st.color) {
-                        st.background = col;
-                        break;
+            // the top layer decides: a gradient, or an image
+            let layers = split_top(v, ',');
+            let top = layers.first().cloned().unwrap_or_default();
+            let top_l = top.to_ascii_lowercase();
+            if top_l.trim_start().contains("gradient(") && !top_l.trim_start().starts_with("url(") {
+                // back from "gradient(" to the start of the function's name
+                let gi = top_l.find("gradient(").unwrap_or(0);
+                let gs = top_l[..gi].rfind(|c: char| !(c.is_ascii_alphabetic() || c == '-')).map(|i| i + 1).unwrap_or(0);
+                let gend = gs + call_end(&top_l[gs..]).max(1);
+                let gtext = &top[gs..gend.min(top.len())];
+                st.bg_gradient = parse_gradient(gtext, st.color, em, cx.vw).map(Arc::new);
+                st.bg_image = None;
+                if name == "background" {
+                    st.background = Color::TRANSPARENT;
+                    st.bg_size = BgSize::Auto;
+                    st.bg_pos = (Len::Percent(0.0), Len::Percent(0.0));
+                    st.bg_repeat = (true, true);
+                    let rest = format!("{} {}", &top_l[..gs], &top_l[gend.min(top_l.len())..]);
+                    let (pos_part, size_part) = match rest.split_once('/') {
+                        Some((a, b)) => (a.to_string(), Some(b.to_string())),
+                        None => (rest.clone(), None),
+                    };
+                    let mut pos_toks = vec![];
+                    for t in pos_part.split_whitespace() {
+                        match t {
+                            "no-repeat" => st.bg_repeat = (false, false),
+                            "repeat-x" => st.bg_repeat = (true, false),
+                            "repeat-y" => st.bg_repeat = (false, true),
+                            "left" | "right" | "top" | "bottom" | "center" => pos_toks.push(t.to_string()),
+                            _ if t.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.') => pos_toks.push(t.to_string()),
+                            _ => {}
+                        }
+                    }
+                    if !pos_toks.is_empty() {
+                        st.bg_pos = parse_bg_pos(&pos_toks.join(" "), em, cx.vw);
+                    }
+                    if let Some(sz) = size_part {
+                        let toks: Vec<&str> = sz.split_whitespace().take(2).collect();
+                        if let Some(b) = parse_bg_size(&toks.join(" "), em, cx.vw) {
+                            st.bg_size = b;
+                        }
+                    }
+                    // the colour comes with the last layer
+                    if let Some(last) = layers.last() {
+                        for part in split_top(last, ' ') {
+                            if !part.contains('(') || part.starts_with("rgb") || part.starts_with("hsl") {
+                                if let Some(c) = parse_color(&part, st.color) {
+                                    if layers.len() > 1 || !part.contains('(') {
+                                        st.background = c;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 return;
             }
+            st.bg_gradient = None;
             if let Some(u) = v.find("url(") {
                 if let Some(url) = extract_url(&v[u..]) {
                     st.bg_image = Some(url);
@@ -1871,7 +2079,69 @@ pub struct RuleIndex {
     by_id: HashMap<String, Vec<(u32, u32)>>,
     by_class: HashMap<String, Vec<(u32, u32)>>,
     by_tag: HashMap<String, Vec<(u32, u32)>>,
+    /// selectors whose subject needs an attribute (`[data-mode=dark]`, `[hidden]`)
+    by_attr: HashMap<String, Vec<(u32, u32)>>,
     universal: Vec<(u32, u32)>,
+    /// for each rule's selectors, the tags, ids and classes its ancestors must
+    /// have, as a Bloom filter (see `Bloom`)
+    anc: Vec<Vec<Bloom>>,
+}
+
+/// A 256-bit Bloom filter of tag, id and class names. An element keeps one of all
+/// its ancestors' names; a selector like `.menu a` one of the names its ancestor
+/// parts need (`menu`). If the selector's bits aren't all in the element's, no
+/// ancestor can match and the tree walk is skipped: that walk was most of the
+/// time spent styling a page.
+pub type Bloom = [u64; 4];
+
+fn bloom_add(b: &mut Bloom, kind: u8, name: &str) {
+    // FNV-1a
+    let mut h: u64 = 0xcbf29ce484222325 ^ kind as u64;
+    h = h.wrapping_mul(0x100000001b3);
+    for &c in name.as_bytes() {
+        h ^= c as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for bit in [h & 255, (h >> 8) & 255] {
+        b[(bit >> 6) as usize] |= 1 << (bit & 63);
+    }
+}
+
+fn bloom_element(b: &mut Bloom, e: &Element) {
+    bloom_add(b, b'T', &e.tag);
+    if let Some(id) = &e.id {
+        bloom_add(b, b'#', id);
+    }
+    for c in &e.classes {
+        bloom_add(b, b'.', c);
+    }
+}
+
+fn bloom_selector(sel: &Selector) -> Bloom {
+    let mut b = [0; 4];
+    for k in 1..sel.parts.len() {
+        // an ancestor of the subject when it's reached through a parent link
+        // (`A > B + C`: A is B's parent, so C's too; in `A + B C`, A is only B's sibling)
+        if !matches!(sel.parts[k - 1].1, Combinator::Child | Combinator::Descendant) {
+            continue;
+        }
+        let c = &sel.parts[k].0;
+        if let Some(t) = &c.tag {
+            bloom_add(&mut b, b'T', t);
+        }
+        if let Some(id) = &c.id {
+            bloom_add(&mut b, b'#', id);
+        }
+        for cl in &c.classes {
+            bloom_add(&mut b, b'.', cl);
+        }
+    }
+    b
+}
+
+#[inline]
+fn bloom_has(have: &Bloom, need: &Bloom) -> bool {
+    (0..4).all(|i| need[i] & !have[i] == 0)
 }
 
 pub struct Origin<'a> {
@@ -1879,22 +2149,102 @@ pub struct Origin<'a> {
     pub level: u8,
 }
 
+enum Key {
+    Id(String),
+    Class(String),
+    Tag(String),
+    Attr(String),
+}
+
+/// Names an element must have for the compound to match it: one of them is
+/// enough to make it a candidate. None: any element may match.
+fn compound_keys(c: &Compound) -> Option<Vec<Key>> {
+    if let Some(id) = &c.id {
+        return Some(vec![Key::Id(id.clone())]);
+    }
+    if let Some(cl) = c.classes.first() {
+        return Some(vec![Key::Class(cl.clone())]);
+    }
+    if let Some(t) = &c.tag {
+        return Some(vec![Key::Tag(t.clone())]);
+    }
+    if let Some((a, _)) = c.attrs.first() {
+        return Some(vec![Key::Attr(a.clone())]);
+    }
+    for p in &c.pseudos {
+        match p {
+            // matched as the html element
+            Pseudo::Root => return Some(vec![Key::Tag("html".into())]),
+            // :is(.a, .b) needs what one of its selectors needs
+            Pseudo::Is(list) | Pseudo::Where(list) if !list.is_empty() => {
+                let mut keys = vec![];
+                let mut all = true;
+                for sel in list {
+                    if list.len() > 8 {
+                        all = false;
+                        break;
+                    }
+                    match sel.parts.first().and_then(|(c, _)| compound_keys(c)) {
+                        Some(k) if sel.pseudo_el == 0 => keys.extend(k),
+                        _ => {
+                            all = false;
+                            break;
+                        }
+                    }
+                }
+                // a long list (often nested CSS repeating its parents) stays universal
+                if all && keys.len() <= 8 {
+                    return Some(keys);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A stylesheet's index, built once for each parsed sheet (pages keep their
+/// parsed sheets between restyles; GitHub's takes 20 ms to index).
+fn index_of(sheet: &Arc<Stylesheet>) -> Arc<RuleIndex> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(std::sync::Weak<Stylesheet>, Arc<RuleIndex>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.retain(|(w, _)| w.strong_count() > 0);
+        if let Some((_, i)) = c.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(sheet))) {
+            return i.clone();
+        }
+        let i = Arc::new(build_index(sheet));
+        c.push((Arc::downgrade(sheet), i.clone()));
+        i
+    })
+}
+
 pub fn build_index(sheet: &Stylesheet) -> RuleIndex {
-    let mut idx = RuleIndex { by_id: HashMap::new(), by_class: HashMap::new(), by_tag: HashMap::new(), universal: vec![] };
+    let mut idx = RuleIndex { by_id: HashMap::new(), by_class: HashMap::new(), by_tag: HashMap::new(), by_attr: HashMap::new(), universal: vec![], anc: vec![] };
+    idx.anc = sheet.rules.iter().map(|r| r.selectors.iter().map(bloom_selector).collect()).collect();
     for (ri, r) in sheet.rules.iter().enumerate() {
         for (si, s) in r.selectors.iter().enumerate() {
-            let c = &s.parts[0].0;
             let e = (ri as u32, si as u32);
-            if let Some(id) = &c.id {
-                idx.by_id.entry(id.clone()).or_default().push(e);
-            } else if let Some(cl) = c.classes.first() {
-                idx.by_class.entry(cl.clone()).or_default().push(e);
-            } else if let Some(t) = &c.tag {
-                idx.by_tag.entry(t.clone()).or_default().push(e);
-            } else {
-                idx.universal.push(e);
+            match compound_keys(&s.parts[0].0) {
+                None => idx.universal.push(e),
+                Some(keys) => {
+                    for k in keys {
+                        match k {
+                            Key::Id(x) => idx.by_id.entry(x).or_default().push(e),
+                            Key::Class(x) => idx.by_class.entry(x).or_default().push(e),
+                            Key::Tag(x) => idx.by_tag.entry(x).or_default().push(e),
+                            Key::Attr(x) => idx.by_attr.entry(x).or_default().push(e),
+                        }
+                    }
+                }
             }
         }
+    }
+    // a selector under two keys (`:is(.a, .b)`) must be listed once in each
+    for v in idx.by_id.values_mut().chain(idx.by_class.values_mut()).chain(idx.by_tag.values_mut()).chain(idx.by_attr.values_mut()) {
+        v.dedup();
     }
     idx
 }
@@ -1904,7 +2254,7 @@ pub struct StyledDoc {
 }
 
 /// Compute styles for every node. `sheets` are in cascade order (UA first).
-pub fn compute(doc: &Document, sheets: &[(Stylesheet, u8)], vw: f32) -> Vec<Arc<Style>> {
+pub fn compute(doc: &Document, sheets: &[(Arc<Stylesheet>, u8)], vw: f32) -> Vec<Arc<Style>> {
     compute_full(doc, sheets, vw).1
 }
 
@@ -1916,8 +2266,8 @@ fn no_generated_content(tag: &str) -> bool {
 /// Styles every node. When rules give elements `::before` / `::after` content, also
 /// returns a copy of the document with those boxes added (as `::before` / `::after`
 /// elements holding one text node, after every real node), styled at the end.
-pub fn compute_full(doc: &Document, sheets: &[(Stylesheet, u8)], vw: f32) -> (Option<Document>, Vec<Arc<Style>>) {
-    let indices: Vec<RuleIndex> = sheets.iter().map(|(s, _)| build_index(s)).collect();
+pub fn compute_full(doc: &Document, sheets: &[(Arc<Stylesheet>, u8)], vw: f32) -> (Option<Document>, Vec<Arc<Style>>) {
+    let indices: Vec<Arc<RuleIndex>> = sheets.iter().map(|(s, _)| index_of(s)).collect();
     let pe_rules: Vec<Vec<bool>> = sheets.iter().map(|(s, _)| s.rules.iter().map(|r| r.selectors.iter().any(|x| x.pseudo_el != 0)).collect()).collect();
     let any_pe = pe_rules.iter().any(|v| v.iter().any(|&b| b));
     let root_style = Arc::new(Style { display: Display::Block, ..Style::default() });
@@ -1940,15 +2290,37 @@ pub fn compute_full(doc: &Document, sheets: &[(Stylesheet, u8)], vw: f32) -> (Op
     }
     order.extend((1..doc.nodes.len()).filter(|&n| !seen[n]));
     let mut want: Vec<(NodeId, u8)> = vec![];
+    // each element's ancestors' names; a parent's is ready before its children's
+    // except for detached nodes, whose ancestors are walked
+    let mut blooms: Vec<Bloom> = vec![[0; 4]; doc.nodes.len()];
+    let mut bloomed = vec![false; doc.nodes.len()];
+    bloomed[0] = true;
     for n in order {
         let parent = doc.nodes[n].parent.unwrap_or(0);
         let pst = out[parent].clone().unwrap_or_else(|| out[0].clone().unwrap());
+        let mut b = if bloomed[parent] {
+            blooms[parent]
+        } else {
+            let mut b = [0; 4];
+            for a in doc.ancestors(parent) {
+                if let Some(e) = doc.element(a) {
+                    bloom_element(&mut b, e);
+                }
+            }
+            b
+        };
+        if let Some(e) = doc.element(parent) {
+            bloom_element(&mut b, e);
+        }
+        blooms[n] = b;
+        bloomed[n] = true;
+        let bloom = &blooms[n];
         match &doc.nodes[n].kind {
             NodeKind::Text(_) | NodeKind::Comment(_) | NodeKind::Document => {
                 out[n] = Some(pst);
             }
             NodeKind::Element(e) => {
-                let (st, pe) = style_one(doc, n, e, e, &pst, sheets, &indices, if any_pe { Some(&pe_rules) } else { None }, vw);
+                let (st, pe) = style_one(doc, n, e, e, &pst, sheets, &indices, if any_pe { Some(&pe_rules) } else { None }, vw, bloom);
                 if pe != 0 && st.display != Display::None && !no_generated_content(&e.tag) && !doc.ancestors(n).any(|a| doc.tag(a) == "svg") {
                     want.push((n, pe));
                 }
@@ -1977,7 +2349,7 @@ pub fn compute_full(doc: &Document, sheets: &[(Stylesheet, u8)], vw: f32) -> (Op
             }
             let tid = aug.add(id, NodeKind::Text(String::new()));
             let pst = out[n].clone();
-            let (mut st, _) = style_one(&aug, id, &el, owner, &pst, sheets, &indices, None, vw);
+            let (mut st, _) = style_one(&aug, id, &el, owner, &pst, sheets, &indices, None, vw, &blooms[n]);
             match st.content.as_deref().and_then(|c| resolve_content(c, owner)) {
                 Some(text) => {
                     if let NodeKind::Text(t) = &mut aug.nodes[tid].kind {
@@ -2085,45 +2457,84 @@ fn style_one(
     e: &super::dom::Element,
     key: &super::dom::Element,
     pst: &Arc<Style>,
-    sheets: &[(Stylesheet, u8)],
-    indices: &[RuleIndex],
+    sheets: &[(Arc<Stylesheet>, u8)],
+    indices: &[Arc<RuleIndex>],
     pe_rules: Option<&Vec<Vec<bool>>>,
     vw: f32,
+    bloom: &Bloom,
 ) -> (Style, u8) {
     let generated = !std::ptr::eq(e, key);
     let mut pe_mask = 0u8;
     let mut matched: Vec<(u8, u32, u32, u32, &Decl)> = vec![];
     for (si, (sheet, level)) in sheets.iter().enumerate() {
         let idx = &indices[si];
-        let mut cands: Vec<(u32, u32)> = vec![];
+        // Each selector is filed under one name only, so these lists never share
+        // one and need no merging: the cascade sorts what matches afterwards.
+        // (Sorting or merging them for every element was most of the time spent
+        // on pages with big stylesheets.) Two selectors of one rule can still match
+        // from different lists; their declarations then go in twice, and the
+        // higher specificity, sorted later, wins as it should.
+        let mut lists: Vec<&[(u32, u32)]> = Vec::with_capacity(8);
         if let Some(id) = &key.id {
             if let Some(v) = idx.by_id.get(id) {
-                cands.extend_from_slice(v);
+                lists.push(v);
             }
         }
-        for cl in &key.classes {
+        for (i, cl) in key.classes.iter().enumerate() {
+            if key.classes[..i].contains(cl) {
+                continue; // class="a a"
+            }
             if let Some(v) = idx.by_class.get(cl) {
-                cands.extend_from_slice(v);
+                lists.push(v);
             }
         }
         if let Some(v) = idx.by_tag.get(&key.tag) {
-            cands.extend_from_slice(v);
+            lists.push(v);
         }
-        cands.extend_from_slice(&idx.universal);
-        cands.sort_unstable();
-        cands.dedup_by_key(|c| c.0);
-        for (ri, _) in cands {
+        if !idx.by_attr.is_empty() {
+            for (i, (a, _)) in key.attrs.iter().enumerate() {
+                if key.attrs[..i].iter().any(|(b, _)| b == a) {
+                    continue;
+                }
+                if let Some(v) = idx.by_attr.get(a) {
+                    lists.push(v);
+                }
+            }
+        }
+        if !idx.universal.is_empty() {
+            lists.push(&idx.universal);
+        }
+
+        for cands in lists {
+        // only the selectors filed under this element's id, classes or tag can
+        // match (a rule's other selectors need a name it doesn't have)
+        let mut k = 0;
+        while k < cands.len() {
+            let ri = cands[k].0;
+            let mut end = k;
+            while end < cands.len() && cands[end].0 == ri {
+                end += 1;
+            }
+            let group = &cands[k..end];
+            k = end;
             let rule = &sheet.rules[ri as usize];
+            let anc = &idx.anc[ri as usize];
+            let usable = |sj: u32| bloom_has(bloom, &anc[sj as usize]);
             if let Some(pr) = pe_rules {
                 if pr[si][ri as usize] {
-                    for sel in rule.selectors.iter().filter(|s| s.pseudo_el != 0) {
-                        if pe_mask & sel.pseudo_el == 0 && selector_matches_owner(doc, n, sel) {
+                    for &(_, sj) in group {
+                        let sel = &rule.selectors[sj as usize];
+                        if sel.pseudo_el != 0 && pe_mask & sel.pseudo_el == 0 && usable(sj) && selector_matches_owner(doc, n, sel) {
                             pe_mask |= sel.pseudo_el;
                         }
                     }
                 }
             }
-            let best = rule.selectors.iter().filter(|s| selector_matches(doc, n, s)).map(|s| s.specificity).max();
+            let best = group
+                .iter()
+                .filter(|&&(_, sj)| usable(sj) && selector_matches(doc, n, &rule.selectors[sj as usize]))
+                .map(|&(_, sj)| rule.selectors[sj as usize].specificity)
+                .max();
             if let Some(spec) = best {
                 // unlayered rules beat layered ones at the same level
                 let spec = if rule.layered { spec } else { spec + (1 << 24) };
@@ -2132,6 +2543,7 @@ fn style_one(
                     matched.push((lvl, spec, (si as u32) << 20 | ri, 0, d));
                 }
             }
+        }
         }
     }
     let inline;
@@ -2247,7 +2659,7 @@ mod generated_tests {
     use super::*;
     fn styled(html: &str, css: &str) -> (Document, Vec<Arc<Style>>) {
         let doc = crate::engine::html::parse(html);
-        let sheets = vec![(parse_stylesheet(css, 1000.0), 1u8)];
+        let sheets = vec![(Arc::new(parse_stylesheet(css, 1000.0)), 1u8)];
         let (aug, st) = compute_full(&doc, &sheets, 1000.0);
         (aug.unwrap_or(doc), st)
     }

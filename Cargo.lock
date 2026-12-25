@@ -1611,6 +1611,7 @@ dependencies = [
  "softbuffer",
  "surfman",
  "tiny-skia 0.11.4",
+ "ttf-parser",
  "url",
  "webpki-roots",
  "winit",

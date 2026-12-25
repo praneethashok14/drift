@@ -34,7 +34,8 @@ pub enum Item {
     Rect { r: R, color: Color, radius: f32 },
     Border { r: R, w: [f32; 4], c: [Color; 4], radius: f32 },
     Text { x: f32, y: f32, text: String, font: FontId, size: f32, color: Color, underline: bool, strike: bool, node: NodeId },
-    Image { r: R, src: String, radius: f32 },
+    /// fit: object-fit (0 fill, 1 contain, 2 cover, 3 none, 4 scale-down)
+    Image { r: R, src: String, radius: f32, fit: u8 },
     /// A CSS background image over the box `r` (its border box).
     BgImage { r: R, src: String, size: BgSize, pos: (Len, Len), repeat: (bool, bool), radius: f32, mask: Option<Color> },
     Bullet { cx: f32, cy: f32, r: f32, color: Color, kind: u8 },
@@ -44,12 +45,23 @@ pub enum Item {
     /// (an `overflow: hidden` box's padding box).
     Clip { r: R },
     Unclip,
+    /// A CSS gradient over the box `r`; `tile` is the area it fills when
+    /// background-size / position say so (else the whole box).
+    Gradient { r: R, radius: f32, g: Arc<Gradient>, tile: Option<R> },
+    /// An outer box-shadow of the border box `r`.
+    Shadow { r: R, radius: f32, s: Shadow },
 }
 
 impl Item {
     fn shift(&mut self, dx: f32, dy: f32) {
         match self {
-            Item::Rect { r, .. } | Item::Border { r, .. } | Item::Image { r, .. } | Item::BgImage { r, .. } | Item::Check { r, .. } | Item::Clip { r } => r.shift(dx, dy),
+            Item::Rect { r, .. } | Item::Border { r, .. } | Item::Image { r, .. } | Item::BgImage { r, .. } | Item::Check { r, .. } | Item::Clip { r } | Item::Shadow { r, .. } => r.shift(dx, dy),
+            Item::Gradient { r, tile, .. } => {
+                r.shift(dx, dy);
+                if let Some(t) = tile {
+                    t.shift(dx, dy);
+                }
+            }
             Item::Unclip => {}
             Item::Text { x, y, .. } | Item::Caret { x, y, .. } => {
                 *x += dx;
@@ -64,7 +76,11 @@ impl Item {
     pub fn bounds(&self) -> (f32, f32) {
         // vertical extent for culling
         match self {
-            Item::Rect { r, .. } | Item::Border { r, .. } | Item::Image { r, .. } | Item::BgImage { r, .. } | Item::Check { r, .. } | Item::Clip { r } => (r.y, r.y + r.h),
+            Item::Rect { r, .. } | Item::Border { r, .. } | Item::Image { r, .. } | Item::BgImage { r, .. } | Item::Check { r, .. } | Item::Clip { r } | Item::Gradient { r, .. } => (r.y, r.y + r.h),
+            Item::Shadow { r, s, .. } => {
+                let e = s.blur + s.spread.max(0.0);
+                (r.y + s.dy - e, r.y + r.h + s.dy + e)
+            }
             Item::Unclip => (0.0, 0.0),
             Item::Text { y, size, .. } => (y - size * 1.2, y + size * 0.5),
             Item::Caret { y, h, .. } => (*y, y + h),
@@ -212,7 +228,7 @@ struct Deco {
 }
 
 enum AtomKind {
-    Image(String, f32),
+    Image(String, f32, u8),
     Laid(Output),
     Empty,
 }
@@ -232,6 +248,22 @@ impl II {
             II::Break { .. } => 0.0,
         }
     }
+}
+
+/// The area a gradient background fills: its background-size tile at its position
+/// when it doesn't repeat, else the whole box.
+fn gradient_tile(st: &Style, full: R) -> Option<R> {
+    let BgSize::Len(lw, lh) = st.bg_size else { return None };
+    if st.bg_repeat.0 && st.bg_repeat.1 {
+        return None;
+    }
+    let tw = if lw.is_auto() { full.w } else { lw.resolve(full.w) };
+    let th = if lh.is_auto() { full.h } else { lh.resolve(full.h) };
+    let px = match st.bg_pos.0 { Len::Percent(p) => (full.w - tw) * p / 100.0, l => l.resolve(full.w) };
+    let py = match st.bg_pos.1 { Len::Percent(p) => (full.h - th) * p / 100.0, l => l.resolve(full.h) };
+    let (x, w) = if st.bg_repeat.0 { (full.x, full.w) } else { (full.x + px, tw) };
+    let (y, h) = if st.bg_repeat.1 { (full.y, full.h) } else { (full.y + py, th) };
+    Some(R::new(x, y, w, h))
 }
 
 fn len_px(l: Len, base: f32) -> f32 {
@@ -433,12 +465,18 @@ impl<'a> Layout<'a> {
         let cx = bx + bl + pl;
         let cy = by + bt + pt;
         // reserve background
+        let paint_idx = self.out.items.len();
+        if let Some(sh) = st.shadow {
+            self.out.items.push(Item::Shadow { r: R::default(), radius: st.radius, s: sh });
+        }
         let bg_idx = self.out.items.len();
-        let has_bg = !st.background.is_transparent() || st.bg_image.is_some() || st.mask_image.is_some();
+        let has_bg = !st.background.is_transparent() || st.bg_image.is_some() || st.mask_image.is_some() || st.bg_gradient.is_some();
         let has_border = bt + br + bb + bl > 0.0;
         if has_bg {
             self.out.items.push(Item::Rect { r: R::default(), color: st.background, radius: st.radius });
-            if let Some(m) = &st.mask_image {
+            if let Some(g) = &st.bg_gradient {
+                self.out.items.push(Item::Gradient { r: R::default(), radius: st.radius, g: g.clone(), tile: None });
+            } else if let Some(m) = &st.mask_image {
                 // the background colour, shown through the mask
                 self.out.items.push(Item::BgImage { r: R::default(), src: m.clone(), size: st.mask_size, pos: st.mask_pos, repeat: st.mask_repeat, radius: st.radius, mask: Some(st.background) });
             } else if let Some(src) = &st.bg_image {
@@ -471,7 +509,7 @@ impl<'a> Layout<'a> {
                 _ => st.height.resolve_opt(0.0).unwrap_or(ratio_h),
             };
             let src = self.paint_src(n, &st);
-            self.out.items.push(Item::Image { r: R::new(cx, cy, w, h), src, radius: st.radius });
+            self.out.items.push(Item::Image { r: R::new(cx, cy, w, h), src, radius: st.radius, fit: st.object_fit });
             h
         } else {
             match st.display {
@@ -513,7 +551,19 @@ impl<'a> Layout<'a> {
         if has_bg {
             let fill = if st.mask_image.is_some() { Color::TRANSPARENT } else { st.background };
             self.out.items[bg_idx] = Item::Rect { r: R::new(bx, by, bw, bh), color: fill, radius: st.radius };
-            if let Some(Item::BgImage { r, .. }) = self.out.items.get_mut(bg_idx + 1) {
+            let full = R::new(bx, by, bw, bh);
+            let tile = gradient_tile(&st, full);
+            match self.out.items.get_mut(bg_idx + 1) {
+                Some(Item::BgImage { r, .. }) => *r = full,
+                Some(Item::Gradient { r, tile: t, .. }) => {
+                    *r = full;
+                    *t = tile;
+                }
+                _ => {}
+            }
+        }
+        if st.shadow.is_some() {
+            if let Some(Item::Shadow { r, .. }) = self.out.items.get_mut(paint_idx) {
                 *r = R::new(bx, by, bw, bh);
             }
         }
@@ -537,19 +587,19 @@ impl<'a> Layout<'a> {
             let dx = st.offsets[3].resolve_opt(cb_w).or(st.offsets[1].resolve_opt(cb_w).map(|v| -v)).unwrap_or(0.0);
             let dy = st.offsets[0].resolve_opt(0.0).unwrap_or(0.0);
             if dx != 0.0 || dy != 0.0 {
-                self.out.shift_from(Mark(bg_idx, mark.1, mark.2, mark.3), dx, dy);
+                self.out.shift_from(Mark(paint_idx, mark.1, mark.2, mark.3), dx, dy);
             }
         }
         if let Some((tx, ty)) = st.translate {
             let dx = tx.resolve(bw);
             let dy = ty.resolve(bh);
             if dx != 0.0 || dy != 0.0 {
-                self.out.shift_from(Mark(bg_idx, mark.1, mark.2, mark.3), dx, dy);
+                self.out.shift_from(Mark(paint_idx, mark.1, mark.2, mark.3), dx, dy);
             }
         }
         if st.opacity <= 0.01 && !st.animated {
             // invisible but still in the flow: keep the space, drop what it painted
-            self.out.items.truncate(bg_idx);
+            self.out.items.truncate(paint_idx);
             self.out.links.truncate(mark.1);
             self.out.inputs.truncate(mark.2);
             self.out.boxes.truncate(mark.3);
@@ -557,7 +607,7 @@ impl<'a> Layout<'a> {
             return (ml + bw + mr, mt + bh + mb);
         }
         if !st.visible {
-            for it in &mut self.out.items[bg_idx..] {
+            for it in &mut self.out.items[paint_idx..] {
                 if let Item::Rect { color, .. } = it {
                     *color = Color::TRANSPARENT;
                 }
@@ -568,7 +618,7 @@ impl<'a> Layout<'a> {
         }
         if matches!(st.position, Position::Relative | Position::Sticky) {
             if let (Some(z), Some(f)) = (st.z_index.filter(|&z| z > 0), self.raised.last_mut()) {
-                f.push((bg_idx, self.out.items.len(), z));
+                f.push((paint_idx, self.out.items.len(), z));
             }
         }
         self.depth -= 1;
@@ -972,7 +1022,7 @@ impl<'a> Layout<'a> {
                     if ml > 0.0 {
                         items.push(II::Edge { w: ml, boxes: boxes.clone() });
                     }
-                    items.push(II::Atom { w, h, baseline: h, kind: AtomKind::Image(src, st.radius), link, boxes: boxes.clone(), node: n, input: None });
+                    items.push(II::Atom { w, h, baseline: h, kind: AtomKind::Image(src, st.radius, st.object_fit), link, boxes: boxes.clone(), node: n, input: None });
                     if mr > 0.0 {
                         items.push(II::Edge { w: mr, boxes });
                     }
@@ -1182,6 +1232,21 @@ impl<'a> Layout<'a> {
         if items.is_empty() {
             return 0.0;
         }
+        // text-indent: the block's first line starts further in
+        let indent = len_px(cst.text_indent, w);
+        if indent != 0.0 {
+            let first = nodes.first().copied();
+            let starts_block = first.map_or(false, |f| {
+                let Some(p) = self.doc.nodes[f].parent else { return false };
+                let sibs = &self.doc.nodes[p].children;
+                let k = sibs.iter().position(|&c| c == f).unwrap_or(0);
+                sibs[..k].iter().all(|&c| self.text_is_blank(c) || matches!(self.doc.nodes[c].kind, NodeKind::Comment(_)))
+            });
+            if starts_block {
+                let at = items.iter().position(|i| !matches!(i, II::Space { keep: false, .. })).unwrap_or(0);
+                items.insert(at, II::Edge { w: indent, boxes: empty.clone() });
+            }
+        }
         let strut_font = pick_font(cst.family, cst.font_weight, cst.italic);
         let s_asc = self.fonts.ascent(strut_font, cst.font_size);
         let s_desc = self.fonts.descent(strut_font, cst.font_size);
@@ -1220,7 +1285,7 @@ impl<'a> Layout<'a> {
             }
             split_items.push(it);
         }
-        let items = split_items;
+        let mut items = split_items;
         let nowrap_container = cst.white_space == WhiteSpace::NoWrap || cst.white_space == WhiteSpace::Pre;
         let mut prev_keep = false;
         // Floats beside the lines: each line gets the band they leave free at its
@@ -1328,6 +1393,38 @@ impl<'a> Layout<'a> {
                 }
             }
             idx += 1;
+        }
+        // text-overflow: ellipsis cuts what overflows its line and ends it with "…"
+        if cst.ellipsis && cst.overflow_hidden {
+            for (li, line) in lines.iter_mut().enumerate() {
+                let lwid = line_w[li];
+                let end = line.last().map(|&(i, x)| x + items[i].width()).unwrap_or(0.0);
+                if end <= lwid + 0.5 {
+                    continue;
+                }
+                // the last text item that starts inside the line
+                let Some(pos) = line.iter().rposition(|&(i, x)| x < lwid && matches!(items[i], II::Text { .. })) else { continue };
+                let (ti, tx) = line[pos];
+                if let II::Text { text, w: tw, font, size, .. } = &mut items[ti] {
+                    let dots = self.fonts.measure(*font, *size, "\u{2026}");
+                    let room = lwid - tx - dots;
+                    let mut cut = String::new();
+                    let mut cw = 0.0;
+                    for c in text.chars() {
+                        let a = self.fonts.char_width(*font, *size, c);
+                        if cw + a > room {
+                            break;
+                        }
+                        cut.push(c);
+                        cw += a;
+                    }
+                    let cut = cut.trim_end().to_string();
+                    let cw = self.fonts.measure(*font, *size, &cut);
+                    *text = format!("{cut}\u{2026}");
+                    *tw = cw + dots;
+                }
+                line.truncate(pos + 1);
+            }
         }
         // place lines
         let mut ly = y;
@@ -1441,8 +1538,8 @@ impl<'a> Layout<'a> {
                     II::Atom { w: aw, h, baseline: ab, kind, link, node, input, .. } => {
                         let top = baseline - ab;
                         match kind {
-                            AtomKind::Image(src, radius) => {
-                                self.out.items.push(Item::Image { r: R::new(ix, top, *aw, *h), src: src.clone(), radius: *radius });
+                            AtomKind::Image(src, radius, fit) => {
+                                self.out.items.push(Item::Image { r: R::new(ix, top, *aw, *h), src: src.clone(), radius: *radius, fit: *fit });
                                 self.out.boxes.push((R::new(ix, top, *aw, *h), *node));
                             }
                             AtomKind::Laid(_) => {}
@@ -1974,12 +2071,13 @@ impl<'a> Layout<'a> {
             return;
         }
         let st = self.st(c);
-        let has_bg = !st.background.is_transparent() || st.bg_image.is_some() || st.mask_image.is_some();
+        let has_img = st.bg_image.is_some() || st.mask_image.is_some() || st.bg_gradient.is_some();
+        let has_bg = !st.background.is_transparent() || has_img;
         let has_border = st.border_w.iter().any(|&b| b > 0.0);
-        let n = has_bg as usize + (has_bg && (st.bg_image.is_some() || st.mask_image.is_some())) as usize + has_border as usize;
+        let n = st.shadow.is_some() as usize + has_bg as usize + (has_bg && has_img) as usize + has_border as usize;
         for k in m.0..(m.0 + n).min(self.out.items.len()) {
             match self.out.items.get_mut(k) {
-                Some(Item::Rect { r, .. }) | Some(Item::Border { r, .. }) | Some(Item::BgImage { r, .. }) => r.h += dh,
+                Some(Item::Rect { r, .. }) | Some(Item::Border { r, .. }) | Some(Item::BgImage { r, .. }) | Some(Item::Gradient { r, .. }) | Some(Item::Shadow { r, .. }) => r.h += dh,
                 _ => {}
             }
         }
